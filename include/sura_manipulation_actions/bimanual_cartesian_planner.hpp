@@ -124,6 +124,8 @@ struct Options
   double facing_phase_max_distance = 0.0;
   double facing_phase_pointing_margin = 0.35;
   double facing_phase_roll_margin = 0.35;
+  // Distance-dependent relaxation of the pointing and roll tolerances.
+  facing::ToleranceRamp facing_ramp;
   double position_epsilon = 1.0e-6;
   double orientation_epsilon = 1.0e-6;
   bool optimize_trajectory = true;

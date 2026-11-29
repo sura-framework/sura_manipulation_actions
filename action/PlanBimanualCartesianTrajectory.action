@@ -39,6 +39,10 @@ float64 facing_orientation_fraction -1.0
 # of the path then goes from it to `distance`. Negative keeps the measured distance.
 # Ignored when the orientation fraction is 0.
 float64 orientation_phase_distance -1.0
+# Relaxes the pointing and roll tolerances while the tools are close, in [0, 1]: at
+# planning.facing_ramp_near_distance they are multiplied by 1 + 99 * tolerance_ramp, falling
+# to 1 at planning.facing_ramp_far_distance. Zero keeps them equal at every distance.
+float64 tolerance_ramp 0.0
 ---
 bool success
 string message

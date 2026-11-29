@@ -480,6 +480,31 @@ TEST(BimanualFacingPlanner, JointSpaceOrientationPhaseReachesItsDistanceThenFoll
   EXPECT_NE(error.find("facing_phase_max_distance"), std::string::npos) << error;
 }
 
+TEST(BimanualFacingGeometry, ToleranceRampRelaxesOnlyCloseToolsAndEndsStrict)
+{
+  facing::ToleranceRamp ramp;
+  EXPECT_DOUBLE_EQ(ramp.apply(0.01, 0.03, 0.5), 0.01);
+  ramp.ramp = 1.0;
+  ramp.max_tolerance = 2.0;
+  EXPECT_NEAR(ramp.apply(0.01, 0.03, 0.5), 1.0, 1e-12);
+  EXPECT_NEAR(ramp.apply(0.01, 0.01, 0.5), 1.0, 1e-12);
+  EXPECT_NEAR(ramp.apply(0.01, 0.165, 0.5), 0.505, 1e-12);
+  EXPECT_NEAR(ramp.apply(0.01, 0.3, 0.5), 0.01, 1e-12);
+  EXPECT_NEAR(ramp.apply(0.01, 0.03, 1.0), 0.01, 1e-12);
+  EXPECT_NEAR(ramp.apply(0.01, 0.03, 0.95), 0.505, 1e-12);
+  ramp.ramp = 0.5;
+  EXPECT_NEAR(ramp.apply(0.01, 0.03, 0.5), 0.505, 1e-12);
+  ramp.max_tolerance = 0.2;
+  EXPECT_DOUBLE_EQ(ramp.apply(0.01, 0.03, 0.5), 0.2);
+  // A base above the ceiling is never reduced; the distance row never changes.
+  EXPECT_DOUBLE_EQ(ramp.apply(0.4, 0.03, 0.5), 0.4);
+  const auto rows = ramp.apply(facing::Vector6::Constant(0.01), 0.03, 0.5, 5);
+  EXPECT_DOUBLE_EQ(rows(4), 0.2);
+  EXPECT_DOUBLE_EQ(rows(5), 0.01);
+  ramp.ramp = 1.5;
+  EXPECT_FALSE(ramp.valid());
+}
+
 TEST(BimanualFacingGeometry, StagedKnotsReachTheRequestedStageDistance)
 {
   facing::Reference from, to;

@@ -162,6 +162,15 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
       error = "planning.facing_phase_* limits must be finite and non-negative"; return false;
     }
   }
+  auto & ramp = p.facing_ramp;
+  ramp.near_distance = parameter<double>(*this, "planning.facing_ramp_near_distance", 0.03);
+  ramp.far_distance = parameter<double>(*this, "planning.facing_ramp_far_distance", 0.3);
+  ramp.max_tolerance = parameter<double>(*this, "planning.facing_ramp_max_tolerance", 0.5);
+  ramp.final_window = parameter<double>(*this, "planning.facing_ramp_final_window", 0.1);
+  if (!ramp.valid()) {
+    error = "planning.facing_ramp_*: need 0 <= near < far, max_tolerance > 0 and final_window in [0, 1]";
+    return false;
+  }
   const auto limit_names = parameter<std::vector<std::string>>(*this, "planning.limit_joint_names", {});
   const auto lower = parameter<std::vector<double>>(*this, "planning.lower_limits", {});
   const auto upper = parameter<std::vector<double>>(*this, "planning.upper_limits", {});
@@ -457,6 +466,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
     error = "orientation_phase_distance must be negative or at least planning.facing_min_distance";
     return false;
   }
+  if (!std::isfinite(goal.tolerance_ramp) || goal.tolerance_ramp < 0.0 || goal.tolerance_ramp > 1.0) {
+    error = "tolerance_ramp must be in [0, 1]"; return false;
+  }
+  pending.options.facing_ramp.ramp = goal.tolerance_ramp;
   auto & spec = pending.goal;
   spec.reference_frame = relative_reference_frame_;
   auto & facing_goal = spec.facing;
@@ -691,7 +704,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
   std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
   goal.goal_time_tolerance = goal_time_tolerance_;
-  goal.facing_path = facing::toMessage(left_goal, right_goal, knots);
+  goal.facing_path = facing::toMessage(left_goal, right_goal, knots, pending->options.facing_ramp);
   goal.nominal_activation = armsOnlyMask(
     pending->arm_a.joint_names.size() + pending->arm_b.joint_names.size());
   goal.facing_disabled_tasks = facing_.disabled_tasks;
@@ -899,7 +912,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   goal.trajectory.header.frame_id = context_->model()->getModelFrame();
   goal.task_id = facing_.facing_task;
   goal.facing_path = facing::toMessage(pending->plan.facing_left_goal,
-    pending->plan.facing_right_goal, pending->plan.facing_path);
+    pending->plan.facing_right_goal, pending->plan.facing_path, pending->options.facing_ramp);
   if (!wholeBodyNominal(*pending, goal.nominal_joints, goal.nominal_base, error)) {return false;}
   goal.nominal_progress = pending->plan.progress_values;
   goal.nominal_activation = armsOnlyMask(goal.nominal_joints.joint_names.size());
@@ -1008,11 +1021,10 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
       tracking = rows.error;
       return true;
     };
-  const auto within = [](const facing::Vector6 & value, const std::vector<double> & tolerance) {
-      for (Eigen::Index i = 0; i < value.size(); ++i) {
-        if (std::abs(value(i)) > tolerance[static_cast<std::size_t>(i)]) {return false;}
-      }
-      return true;
+  const auto within = [&](const facing::Vector6 & value, const std::vector<double> & base, double s) {
+      const auto tolerance = pending->options.facing_ramp.apply(
+        facing::Vector6(Eigen::Map<const facing::Vector6>(base.data())), path.sample(s).distance, s, 5);
+      return (value.cwiseAbs().array() <= tolerance.array()).all();
     };
   // Both references of one tick share the progress, the stamp and the stop condition.
   const auto publish = [&](double elapsed, const rclcpp::Time & stamp, bool moving) {
@@ -1049,10 +1061,10 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
       if (!publish(elapsed, time, advancing && elapsed < duration)) {break;}
       published = true;
       last_elapsed = elapsed;
-      if (elapsed >= duration && within(tracking, facing_goal_tolerance_)) {
+      if (elapsed >= duration && within(tracking, facing_goal_tolerance_, s)) {
         success = true; error = "Facing goal reached"; break;
       }
-      if (elapsed < duration && !within(tracking, facing_path_tolerance_)) {
+      if (elapsed < duration && !within(tracking, facing_path_tolerance_, s)) {
         error = "Facing path tracking tolerance violated"; break;
       }
       if (elapsed > duration + goal_time_tolerance_) {
@@ -1150,7 +1162,7 @@ void PlanBimanualCartesianTrajectoryActionServer::finish(
   result->nominal_progress = pending->plan.progress_values;
   if (!pending->plan.facing_path.empty()) {
     result->facing_path = facing::toMessage(pending->plan.facing_left_goal,
-      pending->plan.facing_right_goal, pending->plan.facing_path);
+      pending->plan.facing_right_goal, pending->plan.facing_path, pending->options.facing_ramp);
   }
   result->left_path = pending->views.arm_a_path;
   result->right_path = pending->views.arm_b_path;

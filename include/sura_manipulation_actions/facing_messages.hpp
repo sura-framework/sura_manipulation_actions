@@ -20,9 +20,15 @@ inline geometry_msgs::msg::Vector3 toMessage(const Eigen::Vector3d & value)
 }
 
 inline msg::FacingPath toMessage(
-  const PureAxis & left_goal, const PureAxis & right_goal, const std::vector<Knot> & knots)
+  const PureAxis & left_goal, const PureAxis & right_goal, const std::vector<Knot> & knots,
+  const ToleranceRamp & ramp = {})
 {
   msg::FacingPath message;
+  message.tolerance_ramp = ramp.ramp;
+  message.ramp_near_distance = ramp.near_distance;
+  message.ramp_far_distance = ramp.far_distance;
+  message.ramp_max_tolerance = ramp.max_tolerance;
+  message.ramp_final_window = ramp.final_window;
   message.left_goal_axis = toMessage(left_goal.vector());
   message.right_goal_axis = toMessage(right_goal.vector());
   for (const auto & knot : knots) {
@@ -37,12 +43,19 @@ inline msg::FacingPath toMessage(
   return message;
 }
 
+inline ToleranceRamp rampFromMessage(const msg::FacingPath & message)
+{
+  return {message.tolerance_ramp, message.ramp_near_distance, message.ramp_far_distance,
+    message.ramp_max_tolerance, message.ramp_final_window};
+}
+
 inline bool fromMessage(
   const msg::FacingPath & message, PureAxis & left_goal, PureAxis & right_goal, Path & path,
   std::string & error)
 {
   if (!pureAxis(fromMessage(message.left_goal_axis), left_goal, error) ||
     !pureAxis(fromMessage(message.right_goal_axis), right_goal, error)) {return false;}
+  if (!rampFromMessage(message).valid()) {error = "Invalid facing tolerance ramp"; return false;}
   std::vector<Knot> knots;
   for (const auto & point : message.points) {
     Knot knot;

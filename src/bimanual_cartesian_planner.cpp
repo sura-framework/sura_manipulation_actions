@@ -372,15 +372,16 @@ public:
     const auto between = [](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
         return std::atan2(a.cross(b).norm(), a.dot(b));
       };
+    const double stage_pointing = options.facing_ramp.apply(goal.facing.pointing_tolerance, target, fraction);
     phase_left_angle = options.facing_phase_pointing_margin +
-      std::max(between(facing_start.left_axis, facing_goal.left_axis), goal.facing.pointing_tolerance);
+      std::max(between(facing_start.left_axis, facing_goal.left_axis), stage_pointing);
     phase_right_angle = options.facing_phase_pointing_margin +
-      std::max(between(facing_start.right_axis, facing_goal.right_axis), goal.facing.pointing_tolerance);
+      std::max(between(facing_start.right_axis, facing_goal.right_axis), stage_pointing);
     // Roll errors between the initial one and zero, the short way round.
     const double initial = facing::wrapAngle(facing_goal.roll - facing_start.roll);
     phase_roll_center = 0.5 * initial;
     phase_roll_half = 0.5 * std::abs(initial) + options.facing_phase_roll_margin +
-      goal.facing.roll_tolerance;
+      options.facing_ramp.apply(goal.facing.roll_tolerance, target, fraction);
     return true;
   }
 
@@ -415,7 +416,7 @@ public:
   }
 
   // Row tolerances and weights of the six task rows (slack/merit form).
-  Vector6 rowTolerances() const
+  Vector6 rowTolerances(double progress) const
   {
     Vector6 out;
     if (single_arm) {
@@ -425,6 +426,7 @@ public:
       out.head<4>().setConstant(goal.facing.pointing_tolerance / std::sqrt(2.0));
       out(4) = goal.facing.roll_tolerance;
       out(5) = goal.facing.distance_tolerance;
+      out = options.facing_ramp.apply(out, facing_path.sample(progress).distance, progress, 5);
     }
     return out;
   }
@@ -527,9 +529,13 @@ public:
       const auto rows = facingRows(current, progress, false);
       if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
       if (!rows.roll_valid) {error = "Facing roll is undefined along the path"; return false;}
-      const double pointing = goal.facing.pointing_tolerance + options.orientation_epsilon;
+      const double distance = facing_path.sample(progress).distance;
+      const double pointing = options.facing_ramp.apply(goal.facing.pointing_tolerance, distance, progress) +
+        options.orientation_epsilon;
+      const double roll = options.facing_ramp.apply(goal.facing.roll_tolerance, distance, progress) +
+        options.orientation_epsilon;
       if (rows.left_angle > pointing || rows.right_angle > pointing ||
-        std::abs(rows.error(4)) > goal.facing.roll_tolerance + options.orientation_epsilon ||
+        std::abs(rows.error(4)) > roll ||
         std::abs(rows.error(5)) > goal.facing.distance_tolerance + options.position_epsilon)
       {error = "Facing geometry is outside the tolerances"; return false;}
     }
@@ -612,7 +618,7 @@ public:
         l(row) = std::max(lower(i) - q(i), -step);
         u(row) = std::min(upper(i) - q(i), step);
       }
-      const Vector6 tolerances = rowTolerances();
+      const Vector6 tolerances = rowTolerances(progress);
       for (int axis = 0; axis < 6; ++axis) {
         a.block(row, 0, 1, n) = task_jacobian.row(axis);
         a(row, n + axis) = 1.0;
@@ -720,7 +726,7 @@ public:
           (final_deadline - now) / 4, std::chrono::seconds(1)));
       const Eigen::VectorXd seed = attempt == 0 ? q0 : randomPosture(random);
       Eigen::VectorXd boundary;
-      if (!solveWaypoint(facing_stage, seed, seed, boundary, posture_error)) {continue;}
+      if (!boundaryPosture(seed, boundary, posture_error)) {continue;}
       ++postures;
       std::vector<Waypoint> second{{boundary, facing_stage}};
       bool reached = true;
@@ -748,6 +754,59 @@ public:
       reason + "; candidate postures " + std::to_string(postures) + ", completing the distance phase " +
       std::to_string(completed);
     return false;
+  }
+
+  // Damped least squares from a distant seed onto the stage-boundary reference. Joints
+  // pushed against a limit are frozen for that step. The local QP of solveWaypoint is
+  // meant for small residuals and does not converge from arbitrary postures.
+  bool boundaryPosture(const Eigen::VectorXd & seed, Eigen::VectorXd & solution, std::string & error) const
+  {
+    Eigen::VectorXd q = seed.cwiseMax(lower).cwiseMin(upper);
+    const Vector6 weights = rowWeights().cwiseSqrt();
+    const Vector6 tolerances = rowTolerances(facing_stage);
+    double damping = 1.0e-2;
+    for (int iteration = 0; iteration < options.max_iterations; ++iteration) {
+      if (stopped(error)) {return false;}
+      const auto rows = facingRows(evaluate(q, true), facing_stage, true);
+      if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
+      // Aim well inside the tolerances, so the stage reference has almost no offset.
+      if ((rows.error.cwiseAbs().array() <= 0.25 * tolerances.array() + options.position_epsilon).all()) {break;}
+      const Eigen::MatrixXd jacobian = weights.asDiagonal() * rows.jacobian;
+      const Vector6 residual = weights.asDiagonal() * rows.error;
+      std::vector<bool> frozen(static_cast<std::size_t>(q.size()), false);
+      Eigen::VectorXd delta;
+      for (int pass = 0; pass < 3; ++pass) {
+        Eigen::MatrixXd free = jacobian;
+        for (Eigen::Index i = 0; i < q.size(); ++i) {
+          if (frozen[static_cast<std::size_t>(i)]) {free.col(i).setZero();}
+        }
+        Eigen::MatrixXd gram = free * free.transpose();
+        gram.diagonal().array() += damping;
+        delta = free.transpose() * gram.ldlt().solve(residual);
+        bool changed = false;
+        for (Eigen::Index i = 0; i < q.size(); ++i) {
+          if ((q(i) <= lower(i) + 1.0e-9 && delta(i) < 0.0) || (q(i) >= upper(i) - 1.0e-9 && delta(i) > 0.0)) {
+            frozen[static_cast<std::size_t>(i)] = true; changed = true;
+          }
+        }
+        if (!changed) {break;}
+      }
+      if (!delta.allFinite()) {break;}
+      const double largest = delta.cwiseAbs().maxCoeff();
+      if (largest > 0.2) {delta *= 0.2 / largest;}
+      const Eigen::VectorXd next = (q + delta).cwiseMax(lower).cwiseMin(upper);
+      const auto after = facingRows(evaluate(next), facing_stage, false);
+      if (after.valid && (weights.asDiagonal() * after.error).squaredNorm() < residual.squaredNorm()) {
+        q = next;
+        damping = std::max(1.0e-6, 0.5 * damping);
+      } else {
+        damping *= 4.0;
+        if (damping > 1.0e4) {break;}
+      }
+    }
+    if (!valid(q, facing_stage, error)) {return false;}
+    solution = std::move(q);
+    return true;
   }
 
   Eigen::VectorXd randomPosture(std::mt19937 & random) const
@@ -1536,7 +1595,7 @@ private:
     for (Eigen::Index i = 0; i < q.size(); ++i) {
       result += joint_weights(i) * std::pow(q(i) - q0(i), 2);
     }
-    const Vector6 excess = (residual.cwiseAbs() - rowTolerances()).cwiseMax(0.0);
+    const Vector6 excess = (residual.cwiseAbs() - rowTolerances(s)).cwiseMax(0.0);
     return result + penalty * excess.squaredNorm();
   }
 
@@ -1562,6 +1621,7 @@ bool validOptions(
     if (!std::isfinite(request.orientation_phase_distance) || (request.orientation_phase_distance >= 0.0 &&
       request.orientation_phase_distance < options.facing_min_distance))
     {error = "Orientation-phase distance must be negative or at least the minimum distance"; return false;}
+    if (!options.facing_ramp.valid()) {error = "Invalid facing tolerance ramp"; return false;}
     for (const double value : {options.facing_phase_distance_margin, options.facing_phase_max_distance,
       options.facing_phase_pointing_margin, options.facing_phase_roll_margin})
     {

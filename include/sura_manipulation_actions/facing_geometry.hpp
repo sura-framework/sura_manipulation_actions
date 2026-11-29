@@ -34,6 +34,43 @@ using Vector6 = Eigen::Matrix<double, 6, 1>;
 
 inline double wrapAngle(double angle) {return std::atan2(std::sin(angle), std::cos(angle));}
 
+// Relaxes the pointing and roll tolerances while the tools are close. With
+// w = (far - distance) / (far - near) in [0, 1], a base tolerance is multiplied by
+// 1 + 99 * ramp * w, never beyond max_tolerance (nor below the base). Over the last
+// final_window of progress w fades to zero, so the path ends at the base tolerance;
+// zero disables that fade. The distance tolerance never changes.
+struct ToleranceRamp
+{
+  double ramp = 0.0;
+  double near_distance = 0.03;
+  double far_distance = 0.3;
+  double max_tolerance = 0.5;
+  double final_window = 0.1;
+
+  bool valid() const
+  {
+    return std::isfinite(ramp) && ramp >= 0.0 && ramp <= 1.0 && std::isfinite(near_distance) &&
+           std::isfinite(far_distance) && near_distance >= 0.0 && far_distance > near_distance &&
+           std::isfinite(max_tolerance) && max_tolerance > 0.0 && std::isfinite(final_window) &&
+           final_window >= 0.0 && final_window <= 1.0;
+  }
+
+  double apply(double base, double distance, double progress) const
+  {
+    if (!(ramp > 0.0)) {return base;}
+    double w = std::clamp((far_distance - distance) / (far_distance - near_distance), 0.0, 1.0);
+    if (final_window > 0.0) {w *= std::clamp((1.0 - progress) / final_window, 0.0, 1.0);}
+    return std::max(base, std::min(base * (1.0 + 99.0 * ramp * w), max_tolerance));
+  }
+
+  // Rows [left pointing(2), right pointing(2), roll, distance].
+  Vector6 apply(Vector6 base, double distance, double progress, int rows) const
+  {
+    for (int i = 0; i < rows; ++i) {base(i) = apply(base(i), distance, progress);}
+    return base;
+  }
+};
+
 struct PureAxis
 {
   int index = 2;
