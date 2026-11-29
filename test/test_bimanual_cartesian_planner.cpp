@@ -431,6 +431,41 @@ TEST(BimanualFacingPlanner, ReferenceStartsAtMeasuredGeometryAndReachesTheGoal)
     goal, options, plan, error)) << error;
 }
 
+TEST(BimanualFacingPlanner, SlowTimingWithTrackingInterpolationKeepsWaypointsStrict)
+{
+  SyntheticRobot robot(6, 6);
+  auto & start = robot.scene->getCurrentStateNonConst();
+  start.setVariablePosition(robot.left.joint_names[3], 0.15);
+  start.setVariablePosition(robot.right.joint_names[4], -0.1);
+  start.update();
+  const auto goal = robot.goal(-0.03);
+  auto options = robot.options();
+  // Slow timing must not change the geometric validation, and the timed curve between
+  // waypoints may use the tracking tolerances of the facing backend.
+  options.velocity_scaling = 0.02;
+  options.acceleration_scaling = 0.02;
+  options.facing_interpolation_tolerance = {0.1, 0.1, 0.1, 0.1, 0.15, 0.02};
+  BimanualCartesianPlanner planner;
+  PlannedTrajectory plan;
+  std::string error;
+  ASSERT_TRUE(planner.plan(robot.scene, start, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+  facing::Path path;
+  ASSERT_TRUE(path.init(plan.facing_path, error)) << error;
+  for (std::size_t i = 0; i < plan.progress_values.size(); ++i) {
+    if (plan.progress_values[i] <= options.facing_orientation_fraction) {continue;}
+    const auto & state = plan.trajectory->getWayPoint(i);
+    const auto rows = facing::evaluate(state.getGlobalLinkTransform(robot.left.tip_frame),
+      state.getGlobalLinkTransform(robot.right.tip_frame), {}, {}, plan.facing_left_goal,
+      plan.facing_right_goal, path.sample(plan.progress_values[i]), options.facing_min_distance);
+    EXPECT_LE(rows.left_angle, goal.facing.pointing_tolerance + 1e-6);
+    EXPECT_LE(rows.right_angle, goal.facing.pointing_tolerance + 1e-6);
+    EXPECT_LE(std::abs(rows.error(5)), goal.facing.distance_tolerance + 1e-6);
+  }
+  ASSERT_TRUE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+}
+
 TEST(BimanualFacingPlanner, JointSpaceOrientationPhaseReachesItsDistanceThenFollowsTheFinalOne)
 {
   SyntheticRobot robot(6, 6);

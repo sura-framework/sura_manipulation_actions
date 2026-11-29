@@ -454,6 +454,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
   pending.options = planner_options_;
   if (goal.velocity_scaling > 0.0) {pending.options.velocity_scaling = goal.velocity_scaling;}
   if (goal.acceleration_scaling > 0.0) {pending.options.acceleration_scaling = goal.acceleration_scaling;}
+  // The facing controller tracks the facing reference and only uses the joint trajectory as
+  // its nominal, so between waypoints the plan needs its tracking tolerances, not the goal ones.
+  if (pending.backend == "facing") {pending.options.facing_interpolation_tolerance = facing_path_tolerance_;}
   if (!std::isfinite(goal.facing_orientation_fraction) || goal.facing_orientation_fraction >= 1.0) {
     error = "facing_orientation_fraction must be in [0, 1); negative uses the server default"; return false;
   }

@@ -510,7 +510,9 @@ public:
     return error;
   }
 
-  bool valid(const Eigen::VectorXd & q, double progress, std::string & error) const
+  // interpolated: a sample of the timed curve between waypoints, which may use the facing
+  // interpolation tolerances instead of the goal ones.
+  bool valid(const Eigen::VectorXd & q, double progress, std::string & error, bool interpolated = false) const
   {
     if (q.size() != q0.size() || !q.allFinite() ||
       (q.array() < lower.array() - 1.0e-9).any() || (q.array() > upper.array() + 1.0e-9).any())
@@ -534,10 +536,19 @@ public:
         options.orientation_epsilon;
       const double roll = options.facing_ramp.apply(goal.facing.roll_tolerance, distance, progress) +
         options.orientation_epsilon;
-      if (rows.left_angle > pointing || rows.right_angle > pointing ||
-        std::abs(rows.error(4)) > roll ||
-        std::abs(rows.error(5)) > goal.facing.distance_tolerance + options.position_epsilon)
-      {error = "Facing geometry is outside the tolerances"; return false;}
+      const bool strict = rows.left_angle <= pointing && rows.right_angle <= pointing &&
+        std::abs(rows.error(4)) <= roll &&
+        std::abs(rows.error(5)) <= goal.facing.distance_tolerance + options.position_epsilon;
+      const auto & relaxed = options.facing_interpolation_tolerance;
+      const bool tracking = interpolated && relaxed.size() == 6 &&
+        (rows.error.cwiseAbs().array() <= options.facing_ramp.apply(
+          Vector6(Eigen::Map<const Vector6>(relaxed.data())), distance, progress, 5).array()).all();
+      if (!strict && !tracking) {
+        error = interpolated && relaxed.size() == 6 ?
+          "Facing interpolation is outside the tracking tolerances" :
+          "Facing geometry is outside the tolerances";
+        return false;
+      }
     }
     auto state = stateAt(q);
     if (scene->isStateColliding(state)) {error = "Trajectory intersects the planning scene"; return false;}
@@ -1291,8 +1302,9 @@ public:
           b.velocities.size() != order.size() || b.accelerations.size() != order.size())
         {error = "Time parameterization omitted velocity/acceleration values"; return false;}
         const double span = seconds(b.time_from_start) - seconds(a.time_from_start);
+        // Geometric resolution only: the joint displacement bound below fixes the samples,
+        // so a slower timing of the same curve does not multiply the collision checks.
         int samples = 4;
-        if (!growSampleCount(span / options.validation_time_step, 20000, samples, error)) {return false;}
         for (std::size_t j = 0; j < order.size(); ++j) {
           const auto c = polynomial(a, b, j, span);
           const auto position_extrema = extrema(c, 1);
@@ -1328,7 +1340,7 @@ public:
           const double s = sample_index == 0 ? points[segment - 1].progress :
             (sample_index == samples ? points[segment].progress :
             projectedProgress(q, points[segment - 1].progress, points[segment].progress));
-          if (!valid(q, s, error)) {bad_segment = segment; break;}
+          if (!valid(q, s, error, true)) {bad_segment = segment; break;}
         }
         if (bad_segment != points.size()) {break;}
       }
@@ -1368,9 +1380,13 @@ public:
     return false;
   }
 
-  bool validateTimed(const PlannedTrajectory & plan, std::string & error) const
+  // geometry=false keeps the consistency and dynamic-bound checks but skips the samples:
+  // right after timeAndValidate they repeat the pass it already made, because its uniform
+  // time dilation leaves every curve unchanged in normalized time.
+  bool validateTimed(const PlannedTrajectory & plan, std::string & error, bool geometry = true) const
   {
-    if (base_offset) {return validateWholeBodyTimed(plan, error);}
+    // timeWholeBody already ends with this complete validation.
+    if (base_offset) {return !geometry || validateWholeBodyTimed(plan, error);}
     const auto & msg = plan.joint_trajectory;
     if (!validMessage(msg, error) || plan.progress_values.size() != msg.points.size() ||
       plan.progress_values.size() < 2 || seconds(msg.points.front().time_from_start) != 0.0 ||
@@ -1398,7 +1414,7 @@ public:
         a.accelerations.size() != order.size() || b.accelerations.size() != order.size())
       {error = "Stored plan is missing quintic boundary derivatives"; return false;}
       int samples = 4;
-      if (!growSampleCount(span / options.validation_time_step, 20000, samples, error)) {return false;}
+      // Geometric resolution only, as in timeAndValidate.
       for (std::size_t j = 0; j < order.size(); ++j) {
         const auto c = polynomial(a, b, j, span);
         const auto p_roots = extrema(c, 1), v_roots = extrema(c, 2), a_roots = extrema(c, 3);
@@ -1429,6 +1445,7 @@ public:
         if (!growSampleCount(peak * span / resolution, 20000, samples, error)) {return false;}
       }
       if (samples > 20000) {error = "Stored segment exceeds the bounded validation budget"; return false;}
+      if (!geometry) {continue;}
       trajectory_msgs::msg::JointTrajectoryPoint sample;
       for (int k = 0; k <= samples; ++k) {
         if (stopped(error)) {return false;}
@@ -1442,7 +1459,7 @@ public:
         const double s = k == 0 ? plan.progress_values[segment - 1] :
           (k == samples ? plan.progress_values[segment] :
           projectedProgress(q, plan.progress_values[segment - 1], plan.progress_values[segment]));
-        if (!valid(q, s, error)) {return false;}
+        if (!valid(q, s, error, true)) {return false;}
       }
     }
     return true;
@@ -1791,7 +1808,7 @@ bool planCartesian(
     if (progress) {progress(0.9, "time_parameterization_and_interpolation_validation");}
     PlannedTrajectory completed;
     if (!context.timeAndValidate(waypoints, completed, message)) {return false;}
-    if (!context.validateTimed(completed, message)) {return false;}
+    if (!context.validateTimed(completed, message, false)) {return false;}
     if (context.stopped(message)) {return false;}
     completed.initial_arm_a_pose = context.arm_a0;
     completed.reference_frame = context.reference_frame;

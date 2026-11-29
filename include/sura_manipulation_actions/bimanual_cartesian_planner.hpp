@@ -126,6 +126,12 @@ struct Options
   double facing_phase_roll_margin = 0.35;
   // Distance-dependent relaxation of the pointing and roll tolerances.
   facing::ToleranceRamp facing_ramp;
+  // Facing rows [left pointing (2), right pointing (2), roll, distance] accepted on the
+  // timed interpolation between waypoints, ramped like the goal tolerances. Waypoints keep
+  // the goal tolerances. Empty keeps the goal tolerances everywhere; the facing backend
+  // sets its tracking tolerances because the controller follows the facing reference
+  // and the joint trajectory is only its nominal.
+  std::vector<double> facing_interpolation_tolerance;
   double position_epsilon = 1.0e-6;
   double orientation_epsilon = 1.0e-6;
   bool optimize_trajectory = true;
