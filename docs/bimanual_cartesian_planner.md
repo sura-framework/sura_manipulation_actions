@@ -42,7 +42,7 @@ La acción por defecto es `/cirtesub/manipulation/plan_bimanual_cartesian_trajec
 | `velocity_scaling`, `acceleration_scaling` | Factores de límites articulares en `(0, 1]`; cero usa el YAML. |
 | `execute` | `false`: publicar y esperar el servicio de ejecución. |
 | `execution_backend` | `controller`, `task` o `facing`; vacío usa el parámetro del servidor. |
-| `use_stpik` | Solo backend `facing`: simular con STPIK antes de ejecutar. |
+| `use_stpik` | Solo backend `facing`: simular con STPIK antes de ejecutar. Obligatorio con `optimize_trajectory_nominal`, como en el planner de un brazo. |
 
 El goal no elige brazos: son `pairs.<active_pair>.arms`, en orden `[izquierdo, derecho]`; `active_pair` es por defecto el primero de `pair_names`.
 
@@ -71,7 +71,7 @@ Con este campo (casilla **Optimize whole trajectory (robot_nominal)** en RQT), e
 3. La base no se planifica: la máscara de `robot_nominal` anula sus filas y el optimizador congela esas coordenadas. La postura inicial es siempre la medida.
 4. En la primera fase articular, el optimizador impone sus límites en los nudos y reconstruye ese tramo de `facing_path` por cinemática directa. STPIK valida la misma referencia que se usa al ejecutar. Si el plan se rechaza por velocidad, el servidor reintenta con el doble de duración, hasta tres intentos en total.
 
-Requisitos: backend `facing`. El optimizador usa una copia de la jerarquía con facing y `robot_nominal` habilitadas, `robot_nominal` por debajo de facing y las tareas de `pairs.<nombre>.disabled_tasks` deshabilitadas. La jerarquía del backend `facing` (abajo) sigue siendo obligatoria para ejecutar. Las tolerancias del goal se aplican al plan local. El optimizador usa las de ejecución (`execution.facing_path_tolerance` y `execution.facing_goal_tolerance`) y mantiene cada fila en un cuarto de la tolerancia de camino en los tramos que siguen la referencia. La revalidación antes de ejecutar comprueba el estado inicial y repite STPIK si `use_stpik` está activo. `facing.prepare_timeout` (120 s) limita la espera por intento del controlador.
+Requisitos: backend `facing` y `use_stpik` activo (el goal se rechaza sin él). El optimizador usa una copia de la jerarquía con facing y `robot_nominal` habilitadas, `robot_nominal` por debajo de facing y las tareas de `pairs.<nombre>.disabled_tasks` deshabilitadas. La jerarquía del backend `facing` (abajo) sigue siendo obligatoria para ejecutar. Las tolerancias del goal se aplican al plan local. El optimizador usa las de ejecución (`execution.facing_path_tolerance` y `execution.facing_goal_tolerance`) y mantiene cada fila en un cuarto de la tolerancia de camino en los tramos que siguen la referencia. La revalidación antes de ejecutar comprueba el estado inicial y repite STPIK. `facing.prepare_timeout` (120 s) limita la espera por intento del controlador.
 
 ## Pesos articulares
 

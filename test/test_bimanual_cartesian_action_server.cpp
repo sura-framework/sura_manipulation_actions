@@ -21,6 +21,7 @@
 #include "sura_manipulation_actions/base_trajectory_sampling.hpp"
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include "sura_manipulation_actions/action/prepare_cartesian_posture.hpp"
+#include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 
 namespace sura_manipulation_actions
 {
@@ -33,6 +34,8 @@ using FollowHandle = rclcpp_action::ServerGoalHandle<FollowAction>;
 using Trigger = std_srvs::srv::Trigger;
 using PrepareAction = sura_manipulation_actions::action::PrepareCartesianPosture;
 using PrepareHandle = rclcpp_action::ServerGoalHandle<PrepareAction>;
+using CheckAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
+using CheckHandle = rclcpp_action::ServerGoalHandle<CheckAction>;
 
 const char * kUrdf = R"(
 <robot name="cartesian_action_fixture">
@@ -215,6 +218,18 @@ protected:
         }
         handle->succeed(result);
       });
+    checker_ = rclcpp_action::create_server<CheckAction>(
+      fake_, tasks + "/check_cartesian_trajectory",
+      [](const rclcpp_action::GoalUUID &, std::shared_ptr<const CheckAction::Goal>) {
+        return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+      },
+      [](std::shared_ptr<CheckHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+      [this](std::shared_ptr<CheckHandle> handle) {
+        ++stpik_checks_;
+        auto result = std::make_shared<CheckAction::Result>();
+        result->outcome = CheckAction::Result::SUCCESS;
+        handle->succeed(result);
+      });
     // A fake robot: the measured joints follow the robot_nominal reference when asked to.
     nominal_sub_ = fake_->create_subscription<msg::RobotNominalReference>(
       tasks + "/tasks/robot_nominal/reference", rclcpp::QoS(10).reliable(),
@@ -323,6 +338,8 @@ protected:
   rclcpp::Subscription<msg::RobotNominalReference>::SharedPtr nominal_sub_;
   rclcpp_action::Server<PrepareAction>::SharedPtr preparer_;
   std::vector<PrepareAction::Goal> prepared_;
+  rclcpp_action::Server<CheckAction>::SharedPtr checker_;
+  std::atomic_int stpik_checks_{0};
   bool local_seed_failed_ = false;
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
@@ -708,12 +725,16 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   auto rejected = client_->async_send_goal(invalid);
   ASSERT_EQ(rejected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   EXPECT_FALSE(rejected.get());
+  invalid.execution_backend = "facing";
+  invalid.use_stpik = false;
+  auto unchecked = client_->async_send_goal(invalid);
+  ASSERT_EQ(unchecked.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  EXPECT_FALSE(unchecked.get());
 
   facing_ready_.store(true);
   auto request = goal(true);
   request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
-  request.use_stpik = false;
   request.orientation_phase_distance = 2.004;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -722,6 +743,7 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   const auto finished = result.get();
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
+  EXPECT_EQ(stpik_checks_.load(), 1);
   EXPECT_EQ(finished.result->nominal_progress, (std::vector<double>{0.0, 0.25, 0.5, 0.75, 1.0}));
   ASSERT_EQ(finished.result->facing_path.points.size(), 2u);
   EXPECT_NEAR(finished.result->facing_path.points.back().distance, 2.0105, 1e-9);
@@ -761,7 +783,6 @@ TEST_F(CartesianActionServerTest, OptimizedFacingFallsBackWhenTheLocalSeedFails)
   auto request = goal(true);
   request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
-  request.use_stpik = false;
   request.cartesian_step = 1e-8;  // Exceeds the local planner's waypoint budget.
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);

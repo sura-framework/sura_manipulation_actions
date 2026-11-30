@@ -435,8 +435,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
     error = "execution_backend must be empty, controller, task or facing"; return false;
   }
   pending.optimized = goal.optimize_trajectory_nominal;
-  if (pending.optimized && pending.backend != "facing") {
-    error = "optimize_trajectory_nominal requires the facing backend"; return false;
+  if (pending.optimized && (pending.backend != "facing" || !goal.use_stpik)) {
+    error = "Whole-trajectory nominal optimization requires the facing backend and STPIK"; return false;
   }
   const auto pair = pairs_.find(active_pair_);
   if (pair == pairs_.end()) {error = "No active arm pair is configured"; return false;}
