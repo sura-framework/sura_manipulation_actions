@@ -32,10 +32,11 @@ public:
     const std::string & scene_output_topic, const std::string & display_topic,
     double scene_publish_rate, std::string & error);
   const moveit::core::RobotModelConstPtr & model() const {return model_;}
+  // joint_stamp returns the oldest observation stamp among the requested joints.
   bool snapshot(
     const std::vector<std::string> & joint_names, double timeout, double max_age,
     planning_scene::PlanningScenePtr & scene, std::string & error,
-    const std::function<bool()> & canceled = {}) const;
+    const std::function<bool()> & canceled = {}, rclcpp::Time * joint_stamp = nullptr) const;
   // Latest observed positions, without copying the planning scene. For supervision.
   bool jointPositions(
     const std::vector<std::string> & joint_names, double max_age,

@@ -145,6 +145,19 @@ struct Options
   std::vector<double> base_weights{10.0, 10.0, 10.0, 20.0, 20.0, 10.0};
 };
 
+struct InitialPostureOptions
+{
+  double movement_weight = 0.05;
+  double joint_weight = 1.0;
+  double clearance_weight = 1.0;
+  double joint_buffer = 0.20;
+  double clearance_buffer = 0.06;
+  double budget = 30.0;
+  int candidates = 24;
+
+  bool valid() const;
+};
+
 msg::FacingPhases facingPhases(
   const facing::Reference & from, const facing::Reference & to, double stage,
   double stage_distance, const FacingGoal & goal, const Options & options);
@@ -169,6 +182,19 @@ struct PlannedTrajectory
   facing::Reference facing_start, facing_target;
   std::vector<facing::Knot> facing_path;
   msg::FacingPhases facing_phases;
+  bool facing_repositioning = false;
+};
+
+struct InitialPostureProposal
+{
+  PlannedTrajectory facing, repositioning;
+  double measured_cost = std::numeric_limits<double>::infinity();
+  double proposed_cost = std::numeric_limits<double>::infinity();
+  double largest_joint_move = 0.0;
+  double minimum_joint_margin = std::numeric_limits<double>::infinity();
+  double minimum_clearance = std::numeric_limits<double>::infinity();
+
+  std::string summary() const;
 };
 
 class BimanualCartesianPlanner
@@ -176,6 +202,19 @@ class BimanualCartesianPlanner
 public:
   using CancelCheck = std::function<bool()>;
   using Progress = std::function<void(double, const std::string &)>;
+
+  bool optimizeInitialPosture(
+    const planning_scene::PlanningSceneConstPtr & scene, const moveit::core::RobotState & start,
+    const Arm & arm_a, const Arm & arm_b, const Pair & pair, const GoalSpec & goal,
+    const Options & options, const InitialPostureOptions & search,
+    InitialPostureProposal & output, std::string & message,
+    const CancelCheck & canceled = {}, const Progress & progress = {}) const;
+
+  // Validate the measured state during repositioning against the original phase limits.
+  static bool validateRepositioningState(
+    const planning_scene::PlanningSceneConstPtr & scene, const Arm & arm_a, const Arm & arm_b,
+    const FacingGoal & goal, const Options & options, const PlannedTrajectory & plan,
+    std::string & error);
 
   bool plan(
     const planning_scene::PlanningSceneConstPtr & scene,

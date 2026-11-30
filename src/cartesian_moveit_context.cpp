@@ -1,5 +1,6 @@
 #include "sura_manipulation_actions/cartesian_moveit_context.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <set>
@@ -79,7 +80,7 @@ bool CartesianMoveItContext::start(
 bool CartesianMoveItContext::snapshot(
   const std::vector<std::string> & joint_names, double timeout, double max_age,
   planning_scene::PlanningScenePtr & scene, std::string & error,
-  const std::function<bool()> & canceled) const
+  const std::function<bool()> & canceled, rclcpp::Time * joint_stamp) const
 {
   // Uncommanded joints still affect collision geometry. Do not use unobserved
   // default positions for a gripper, torso, or another arm in the scene.
@@ -95,6 +96,7 @@ bool CartesianMoveItContext::snapshot(
     if (canceled && canceled()) {error = "State acquisition canceled"; return false;}
     std::map<std::string, double> positions;
     std::ostringstream missing;
+    rclcpp::Time oldest_joint_stamp(0, 0, node_->get_clock()->get_clock_type());
     {
       std::lock_guard<std::mutex> lock(observation_mutex_);
       const auto current = node_->now();
@@ -107,6 +109,12 @@ bool CartesianMoveItContext::snapshot(
           missing << name << " ";
         } else {
           positions[name] = it->second.position;
+        }
+      }
+      if (joint_stamp && positions.size() == required.size()) {
+        oldest_joint_stamp = current;
+        for (const auto & name : joint_names) {
+          oldest_joint_stamp = std::min(oldest_joint_stamp, observations_.at(name).stamp);
         }
       }
     }
@@ -146,6 +154,7 @@ bool CartesianMoveItContext::snapshot(
           }
         }
         state.update();
+        if (joint_stamp) {*joint_stamp = oldest_joint_stamp;}
         error.clear();
         return true;
       }

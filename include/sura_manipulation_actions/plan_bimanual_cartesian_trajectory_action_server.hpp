@@ -60,6 +60,9 @@ private:
     bool use_stpik{true};
     // Whole trajectory optimized by the controller (robot_nominal knots, no quintic timing).
     bool optimized{false};
+    bool optimize_initial_posture{false};
+    std::string initial_posture_summary;
+    bimanual_cartesian::PlannedTrajectory repositioning;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
     bimanual_cartesian::PlannedTrajectory plan;
     CartesianViews views;
@@ -84,15 +87,23 @@ private:
     std::string & error);
   void executePlan(const std::shared_ptr<PendingPlan> & pending);
   void executeFacingPlan(const std::shared_ptr<PendingPlan> & pending);
+  bool repositionAndReplan(const std::shared_ptr<PendingPlan> & pending, std::string & error);
+  bool streamFacing(
+    const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    std::string & error, planning_scene::PlanningScenePtr * settled_scene = nullptr);
   bool facingTasksReady(const PendingPlan & pending, std::string & error);
   // Planned joints plus the constant measured base, as streamed to robot_nominal.
   bool wholeBodyNominal(
-    const PendingPlan & pending, trajectory_msgs::msg::JointTrajectory & joints,
+    const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    trajectory_msgs::msg::JointTrajectory & joints,
     trajectory_msgs::msg::MultiDOFJointTrajectory & base, std::string & error) const;
   bool checkFacingStpik(
-    const std::shared_ptr<PendingPlan> & pending, bool & retryable, std::string & error);
+    const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    bool & retryable, std::string & error);
   bool backendReady(const PendingPlan & pending, std::string & error);
-  bool validatePending(const PendingPlan & pending, std::string & error) const;
+  bool validatePending(
+    const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    std::string & error) const;
   void executeTrigger(
     const std::shared_ptr<std_srvs::srv::Trigger::Request>,
     std::shared_ptr<std_srvs::srv::Trigger::Response> response);
@@ -123,6 +134,7 @@ private:
   double stpik_timeout_{35.0};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
+  bimanual_cartesian::InitialPostureOptions initial_posture_options_;
   ExecutionOptions execution_options_;
   std::map<std::string, bimanual_cartesian::Arm> arms_;
   std::map<std::string, bimanual_cartesian::Pair> pairs_;

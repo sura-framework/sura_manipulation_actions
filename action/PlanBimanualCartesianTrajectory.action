@@ -31,13 +31,16 @@ bool use_stpik true
 # solver. Requires the facing backend; the tracking tolerances are the server's
 # execution.facing_*_tolerance and the timing follows velocity_scaling.
 bool optimize_trajectory_nominal false
+# Propose an arms-only starting posture before the facing path. Requires facing and STPIK.
+# Mutually exclusive with optimize_trajectory_nominal.
+bool optimize_initial_posture false
 # Progress share in [0, 1) used to reach the pointing axes and the roll before the
 # distance changes; 0 changes everything simultaneously. Negative uses the server's
 # planning.facing_orientation_fraction.
 float64 facing_orientation_fraction -1.0
 # Distance between both tools [m] to reach at the end of the orientation phase; the rest
 # of the path then goes from it to `distance`. Negative keeps the measured distance.
-# Ignored when the orientation fraction is 0.
+# With orientation fraction 0, only optimize_initial_posture uses this distance.
 float64 orientation_phase_distance -1.0
 # Relaxes the pointing and roll tolerances while the tools are close, in [0, 1]: at
 # planning.facing_ramp_near_distance they are multiplied by 1 + 99 * tolerance_ramp, falling

@@ -19,9 +19,35 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 namespace sura_manipulation_actions::bimanual_cartesian
 {
+bool InitialPostureOptions::valid() const
+{
+  for (double weight : {movement_weight, joint_weight, clearance_weight}) {
+    if (!std::isfinite(weight) || weight < 0.0) {return false;}
+  }
+  for (double value : {joint_buffer, clearance_buffer, budget}) {
+    if (!std::isfinite(value) || value <= 0.0) {return false;}
+  }
+  const double max_budget = std::chrono::duration<double>(
+    std::chrono::steady_clock::duration::max() / 2).count();
+  return candidates > 0 && budget < max_budget;
+}
+
+std::string InitialPostureProposal::summary() const
+{
+  std::ostringstream out;
+  out.precision(5);
+  out << "Measured cost " << measured_cost << ", proposed cost " << proposed_cost
+      << ", largest joint move " << largest_joint_move
+      << ", minimum joint margin " << minimum_joint_margin
+      << ", minimum clearance " << minimum_clearance << " m";
+  if (facing.trajectory && !repositioning.trajectory) {out << " (measured posture selected)";}
+  return out.str();
+}
+
 msg::FacingPhases facingPhases(
   const facing::Reference & from, const facing::Reference & to, double stage,
   double stage_distance, const FacingGoal & goal, const Options & options)
@@ -91,6 +117,48 @@ struct Evaluation
   Eigen::MatrixXd arm_b_jacobian;
   Eigen::MatrixXd relative_jacobian;
 };
+
+struct PostureMargins
+{
+  double joints = std::numeric_limits<double>::infinity();
+  double clearance = std::numeric_limits<double>::infinity();
+};
+
+std::pair<double, double> positionBounds(
+  const moveit::core::VariableBounds & bounds, const Options & options, const std::string & name)
+{
+  double lower = bounds.position_bounded_ ? bounds.min_position_ : -OSQP_INFTY;
+  double upper = bounds.position_bounded_ ? bounds.max_position_ : OSQP_INFTY;
+  const auto tightened = options.tightened_limits.find(name);
+  if (tightened != options.tightened_limits.end()) {
+    lower = std::max(lower, tightened->second.first);
+    upper = std::min(upper, tightened->second.second);
+  }
+  return {lower, upper};
+}
+
+bool insidePhaseLimits(
+  const Eigen::Isometry3d & left, const Eigen::Isometry3d & right,
+  const facing::PureAxis & left_goal, const facing::PureAxis & right_goal, double roll,
+  const msg::FacingPhases & phases, const Options & options, std::string & error)
+{
+  const auto distance = (right.translation() - left.translation()).norm();
+  facing::Reference reference{left_goal.vector(), right_goal.vector(), roll, distance};
+  const auto rows = facing::evaluate(left, right, {}, {},
+    left_goal, right_goal, reference, options.facing_min_distance);
+  if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
+  if (!rows.roll_valid) {error = "Facing roll is undefined along the path"; return false;}
+  if (distance < phases.min_distance - options.position_epsilon ||
+    distance > phases.max_distance + options.position_epsilon)
+  {error = "Tool distance leaves the orientation-phase limits"; return false;}
+  if (rows.left_angle > phases.left_angle || rows.right_angle > phases.right_angle) {
+    error = "Tool pointing leaves the orientation-phase limits"; return false;
+  }
+  if (std::abs(facing::wrapAngle(rows.error(4) - phases.roll_center)) > phases.roll_half) {
+    error = "Relative roll leaves the orientation-phase limits"; return false;
+  }
+  return true;
+}
 
 class PlanningContext
 {
@@ -300,16 +368,13 @@ public:
       const auto & name = joint_names[static_cast<std::size_t>(joint_index)];
       const auto & bounds = model->getVariableBounds(name);
       q0(i) = start.getVariablePosition(name);
-      lower(i) = bounds.position_bounded_ ? bounds.min_position_ : -OSQP_INFTY;
-      upper(i) = bounds.position_bounded_ ? bounds.max_position_ : OSQP_INFTY;
       const auto tightened = options.tightened_limits.find(name);
-      if (tightened != options.tightened_limits.end()) {
-        if (!std::isfinite(tightened->second.first) || !std::isfinite(tightened->second.second)) {
-          error = "Non-finite configured position bounds: " + name; return false;
-        }
-        lower(i) = std::max(lower(i), tightened->second.first);
-        upper(i) = std::min(upper(i), tightened->second.second);
+      if (tightened != options.tightened_limits.end() &&
+        (!std::isfinite(tightened->second.first) || !std::isfinite(tightened->second.second)))
+      {
+        error = "Non-finite configured position bounds: " + name; return false;
       }
+      std::tie(lower(i), upper(i)) = positionBounds(bounds, options, name);
       if (lower(i) > upper(i) || !std::isfinite(q0(i)) || q0(i) < lower(i) || q0(i) > upper(i)) {
         error = "Initial state is outside the effective position bounds: " + name; return false;
       }
@@ -397,26 +462,17 @@ public:
     return true;
   }
 
-  bool insidePhaseLimits(const Evaluation & current, std::string & error) const
+  void prepareRepositioning()
   {
-    static const Eigen::MatrixXd empty;
-    auto reference = facing_goal;
-    reference.distance = phaseDistance();
-    const auto rows = facing::evaluate(current.arm_a, current.arm_b, empty, empty,
-      left_goal, right_goal, reference, options.facing_min_distance);
-    if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
-    if (!rows.roll_valid) {error = "Facing roll is undefined along the path"; return false;}
-    const double distance = reference.distance - rows.error(5);
-    if (distance < phases.min_distance - options.position_epsilon ||
-      distance > phases.max_distance + options.position_epsilon)
-    {error = "Tool distance leaves the orientation-phase limits"; return false;}
-    if (rows.left_angle > phases.left_angle || rows.right_angle > phases.right_angle) {
-      error = "Tool pointing leaves the orientation-phase limits"; return false;
+    repositioning = true;
+    const double stage = options.facing_orientation_fraction > 0.0 ?
+      options.facing_orientation_fraction : 1.0;
+    phases = facingPhases(facing_start, facing_goal, stage, phaseDistance(), goal.facing, options);
+    if (options.facing_phase_max_distance > 0.0) {
+      phases.max_distance = std::min(phases.max_distance, options.facing_phase_max_distance);
     }
-    if (std::abs(facing::wrapAngle(rows.error(4) - phases.roll_center)) > phases.roll_half) {
-      error = "Relative roll leaves the orientation-phase limits"; return false;
-    }
-    return true;
+    facing_stage = phases.stage = 1.0;
+    phases.joint_phase = true;
   }
 
   facing::Rows facingRows(const Evaluation & current, double progress, bool jacobians) const
@@ -537,8 +593,9 @@ public:
         (residual.tail<3>().cwiseAbs().array() >
         goal.relative_orientation_tolerance.array() + options.orientation_epsilon).any())
       {error = "Tool pose is outside the Cartesian tolerances"; return false;}
-    } else if (phases.joint_phase && progress < facing_stage - 1.0e-9) {
-      if (!insidePhaseLimits(current, error)) {return false;}
+    } else if (repositioning || (phases.joint_phase && progress < facing_stage - 1.0e-9)) {
+      if (!insidePhaseLimits(current.arm_a, current.arm_b, left_goal, right_goal,
+          facing_goal.roll, phases, options, error)) {return false;}
     } else {
       const auto rows = facingRows(current, progress, false);
       if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
@@ -985,7 +1042,7 @@ public:
         if (!out.empty() && s <= out.back().progress + 1.0e-9) {continue;}
         interpolateSegment(msg.points[i - 1], msg.points[i], u, span, sample);
         auto reference = measured(sample);
-        const double w = std::clamp((s / facing_stage - 0.8) / 0.2, 0.0, 1.0);
+        const double w = repositioning ? 0.0 : std::clamp((s / facing_stage - 0.8) / 0.2, 0.0, 1.0);
         reference.left_axis = (reference.left_axis + w * (exact.left_axis - boundary.left_axis)).normalized();
         reference.right_axis = (reference.right_axis + w * (exact.right_axis - boundary.right_axis)).normalized();
         reference.roll = facing::wrapAngle(reference.roll + w * facing::wrapAngle(exact.roll - boundary.roll));
@@ -993,10 +1050,35 @@ public:
         out.push_back({s, reference});
       }
     }
+    if (repositioning) {
+      out.push_back({1.0, measured(msg.points.back())});
+      return out;
+    }
     for (const auto & knot : facing_path.knots()) {
       if (knot.progress >= facing_stage - 1.0e-9) {out.push_back(knot);}
     }
     return out;
+  }
+
+  void recordReferences(PlannedTrajectory & plan) const
+  {
+    plan.initial_arm_a_pose = arm_a0;
+    plan.reference_frame = reference_frame;
+    plan.model_from_reference = model_from_reference;
+    plan.initial_relative_pose = relative0;
+    plan.relative_target = goal.relative_target;
+    if (single_arm) {
+      plan.available_dofs = available_dofs;
+      plan.base_reference_pose = base_reference_pose;
+      return;
+    }
+    plan.facing_left_goal = left_goal;
+    plan.facing_right_goal = right_goal;
+    plan.facing_start = facing_start;
+    plan.facing_phases = phases;
+    plan.facing_path = phases.joint_phase ? derivedFacingPath(plan) : facing_path.knots();
+    plan.facing_repositioning = repositioning;
+    plan.facing_target = repositioning ? plan.facing_path.back().reference : facing_goal;
   }
 
   void smooth(std::vector<Waypoint> & points, std::string & error) const
@@ -1395,7 +1477,9 @@ public:
   // geometry=false keeps the consistency and dynamic-bound checks but skips the samples:
   // right after timeAndValidate they repeat the pass it already made, because its uniform
   // time dilation leaves every curve unchanged in normalized time.
-  bool validateTimed(const PlannedTrajectory & plan, std::string & error, bool geometry = true) const
+  bool validateTimed(
+    const PlannedTrajectory & plan, std::string & error, bool geometry = true,
+    PostureMargins * margins = nullptr) const
   {
     // timeWholeBody already ends with this complete validation.
     if (base_offset) {return !geometry || validateWholeBodyTimed(plan, error);}
@@ -1438,6 +1522,11 @@ public:
           if (q < lower(order[j]) - 1.0e-9 || q > upper(order[j]) + 1.0e-9) {
             error = "Stored quintic curve violates joint position bounds"; return false;
           }
+          if (margins) {
+            margins->joints = std::min({margins->joints,
+              lower(order[j]) > -OSQP_INFTY ? q - lower(order[j]) : margins->joints,
+              upper(order[j]) < OSQP_INFTY ? upper(order[j]) - q : margins->joints});
+          }
         }
         double peak = 0.0;
         for (double u : v_roots) {
@@ -1457,7 +1546,7 @@ public:
         if (!growSampleCount(peak * span / resolution, 20000, samples, error)) {return false;}
       }
       if (samples > 20000) {error = "Stored segment exceeds the bounded validation budget"; return false;}
-      if (!geometry) {continue;}
+      if (!geometry && !margins) {continue;}
       trajectory_msgs::msg::JointTrajectoryPoint sample;
       for (int k = 0; k <= samples; ++k) {
         if (stopped(error)) {return false;}
@@ -1468,10 +1557,21 @@ public:
         if (segment == 1 && k == 0 && (q - q0).cwiseAbs().maxCoeff() > 1.0e-10) {
           error = "Stored trajectory does not begin at its recorded initial state"; return false;
         }
-        const double s = k == 0 ? plan.progress_values[segment - 1] :
-          (k == samples ? plan.progress_values[segment] :
-          projectedProgress(q, plan.progress_values[segment - 1], plan.progress_values[segment]));
-        if (!valid(q, s, error, true)) {return false;}
+        if (geometry) {
+          const double s = k == 0 ? plan.progress_values[segment - 1] :
+            (k == samples ? plan.progress_values[segment] :
+            projectedProgress(q, plan.progress_values[segment - 1], plan.progress_values[segment]));
+          if (!valid(q, s, error, true)) {return false;}
+        }
+        if (margins) {
+          auto state = stateAt(q);
+          state.updateCollisionBodyTransforms();
+          const double clearance = std::min(scene->distanceToCollision(state),
+            scene->getCollisionEnvUnpadded()->distanceSelf(state, scene->getAllowedCollisionMatrix()));
+          if (clearance < std::numeric_limits<double>::max()) {
+            margins->clearance = std::min(margins->clearance, clearance);
+          }
+        }
       }
     }
     return true;
@@ -1487,6 +1587,7 @@ public:
   const BimanualCartesianPlanner::CancelCheck & canceled;
   const BimanualCartesianPlanner::Progress & feedback;
   bool single_arm;
+  bool repositioning = false;
   Eigen::Index base_offset = 0;
   const moveit::core::JointModel * base_joint = nullptr;
   const moveit::core::LinkModel * base_link = nullptr;
@@ -1517,7 +1618,9 @@ private:
     const auto current = evaluate(q);
     if (!single_arm) {
       // The whole joint-space phase has the same limits; keep its progress below the stage.
-      if (phases.joint_phase && before < facing_stage - 1.0e-9 && after <= facing_stage + 1.0e-9) {return before;}
+      if (repositioning ||
+        (phases.joint_phase && before < facing_stage - 1.0e-9 && after <= facing_stage + 1.0e-9))
+      {return before;}
       return projectedFacingProgress(current, before, after);
     }
     const Eigen::Vector3d translation = goal.relative_target.translation() - relative0.translation();
@@ -1770,7 +1873,8 @@ bool planCartesian(
   const Arm & arm_a, const Arm & arm_b, const Pair & pair, const GoalSpec & goal,
   const Options & options, PlannedTrajectory & output, std::string & message,
   const BimanualCartesianPlanner::CancelCheck & canceled,
-  const BimanualCartesianPlanner::Progress & progress, bool single_arm)
+  const BimanualCartesianPlanner::Progress & progress, bool single_arm,
+  PostureMargins * margins = nullptr)
 {
   output = PlannedTrajectory();
   if (!validOptions(goal, options, single_arm, message)) {return false;}
@@ -1817,27 +1921,9 @@ bool planCartesian(
     if (progress) {progress(0.9, "time_parameterization_and_interpolation_validation");}
     PlannedTrajectory completed;
     if (!context.timeAndValidate(waypoints, completed, message)) {return false;}
-    if (!context.validateTimed(completed, message, false)) {return false;}
+    if (!context.validateTimed(completed, message, false, margins)) {return false;}
     if (context.stopped(message)) {return false;}
-    completed.initial_arm_a_pose = context.arm_a0;
-    completed.reference_frame = context.reference_frame;
-    completed.model_from_reference = context.model_from_reference;
-    completed.initial_relative_pose = context.relative0;
-    completed.relative_target = goal.relative_target;
-    if (single_arm) {
-      completed.available_dofs = context.available_dofs;
-      completed.base_reference_pose = context.base_reference_pose;
-    }
-    if (!single_arm) {
-      completed.facing_left_goal = context.left_goal;
-      completed.facing_right_goal = context.right_goal;
-      completed.facing_start = context.facing_start;
-      completed.facing_target = context.facing_goal;
-      // The exact reference of the plan, as a function of progress.
-      completed.facing_phases = context.phases;
-      completed.facing_path = context.phases.joint_phase ?
-        context.derivedFacingPath(completed) : context.facing_path.knots();
-    }
+    context.recordReferences(completed);
     output = std::move(completed);
     message = single_arm ? "Valid single-arm Cartesian joint trajectory planned" :
       "Valid end-effectors facing joint trajectory planned";
@@ -1915,12 +2001,18 @@ bool validateCartesian(
       // resolves to that measured value.
       auto expected_goal = context.facing_goal;
       if (std::isnan(goal.facing.roll)) {expected_goal.roll = plan.facing_start.roll;}
-      if (differs(context.facing_start, plan.facing_start) || differs(expected_goal, plan.facing_target))
+      if (differs(context.facing_start, plan.facing_start) ||
+        (!plan.facing_repositioning && differs(expected_goal, plan.facing_target)))
       {message = "Stored facing references no longer match the initial state or goal"; return false;}
       context.facing_start = plan.facing_start;
-      context.facing_goal = plan.facing_target;
-      context.buildFacingPath();
-      if (!context.preparePhase(message)) {return false;}
+      if (plan.facing_repositioning) {
+        context.facing_goal = expected_goal;
+        context.prepareRepositioning();
+      } else {
+        context.facing_goal = plan.facing_target;
+        context.buildFacingPath();
+        if (!context.preparePhase(message)) {return false;}
+      }
     }
     // Keep the original nominal path while checking FK/collisions with the live
     // non-commanded joints and the current transform of the reference frame.
@@ -1935,6 +2027,162 @@ bool validateCartesian(
 }
 
 }  // namespace
+
+bool BimanualCartesianPlanner::optimizeInitialPosture(
+  const planning_scene::PlanningSceneConstPtr & scene, const moveit::core::RobotState & start,
+  const Arm & arm_a, const Arm & arm_b, const Pair & pair, const GoalSpec & goal,
+  const Options & options, const InitialPostureOptions & search, InitialPostureProposal & output,
+  std::string & message, const CancelCheck & canceled, const Progress & progress) const
+{
+  output = InitialPostureProposal();
+  if (!search.valid()) {message = "Invalid initial posture search parameters"; return false;}
+  if (!validOptions(goal, options, false, message)) {return false;}
+  try {
+    auto target = goal;
+    target.planning_time = std::min(goal.planning_time, search.budget);
+    PlanningContext context(scene, start, arm_a, arm_b, pair, target, options, canceled, progress);
+    const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(search.budget));
+    context.deadline = deadline;
+    if (context.stopped(message) || !context.initialize(message)) {return false;}
+    target.facing.roll = context.facing_goal.roll;
+    const auto penalty = [](double margin, double buffer) {
+        const double deficit = std::max(0.0, 1.0 - margin / buffer);
+        return deficit * deficit;
+      };
+    const auto evaluate = [&](const Eigen::VectorXd & posture, PlannedTrajectory repositioning,
+        PostureMargins margins, bool measured, std::string & error) {
+        auto trial_goal = target;
+        trial_goal.planning_time = std::min(goal.planning_time,
+          std::chrono::duration<double>(context.deadline - std::chrono::steady_clock::now()).count());
+        PlannedTrajectory facing_plan;
+        if (trial_goal.planning_time <= 0.0 ||
+          !planCartesian(scene, context.stateAt(posture), arm_a, arm_b, pair, trial_goal, options,
+            facing_plan, error, canceled, {}, false, &margins) || context.stopped(error)) {return;}
+        const Eigen::VectorXd movement = (posture - context.q0).cwiseAbs();
+        double normalized = 0.0;
+        for (Eigen::Index i = 0; i < movement.size(); ++i) {
+          const double range = context.lower(i) > -OSQP_INFTY && context.upper(i) < OSQP_INFTY ?
+            context.upper(i) - context.lower(i) : 2.0 * std::acos(-1.0);
+          if (range > 0.0) {normalized += std::pow(movement(i) / range, 2);}
+        }
+        const double cost = search.movement_weight * normalized +
+          search.joint_weight * penalty(margins.joints, search.joint_buffer) +
+          search.clearance_weight * penalty(margins.clearance, search.clearance_buffer);
+        if (measured) {output.measured_cost = cost;}
+        if (cost + 1.0e-9 >= output.proposed_cost) {return;}
+        output.proposed_cost = cost;
+        output.largest_joint_move = movement.maxCoeff();
+        output.minimum_joint_margin = margins.joints;
+        output.minimum_clearance = margins.clearance;
+        output.facing = std::move(facing_plan);
+        output.repositioning = std::move(repositioning);
+      };
+
+    if (progress) {progress(0.0, "evaluating_measured_posture");}
+    std::string baseline_error = "Planning time budget exhausted";
+    if (search.candidates > 1) {
+      const auto now = std::chrono::steady_clock::now();
+      context.deadline = now + (deadline - now) / 2;
+    }
+    evaluate(context.q0, PlannedTrajectory(), PostureMargins(), true, baseline_error);
+    context.deadline = deadline;
+    if (output.proposed_cost > 1.0e-9 && search.candidates > 1) {
+      context.prepareRepositioning();
+      std::string error;
+      // A start outside the protection envelope rules out every repositioning path.
+      if (context.valid(context.q0, 0.0, error)) {
+        std::mt19937 random(7U), path_random(7U);
+        const auto local_slice = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(std::min(search.budget, std::max(1.0, 0.5 * goal.planning_time))));
+        for (int i = 1; i < search.candidates && output.proposed_cost > 1.0e-9; ++i) {
+          context.deadline = deadline;
+          if (context.stopped(error)) {break;}
+          if (progress) {progress(static_cast<double>(i) / search.candidates, "searching_initial_posture");}
+          const auto now = std::chrono::steady_clock::now();
+          // Leave room for later candidates while giving the local planner time to
+          // finish a path even when the configured number of samples is large.
+          context.deadline = std::min(deadline,
+            now + std::max(local_slice, (deadline - now) / (search.candidates - i)));
+          const Eigen::VectorXd sampled = context.randomPosture(random);
+          Eigen::VectorXd posture = context.q0 + (sampled - context.q0) * (i % 2 ? 0.15 : 0.45);
+          if (i == 1) {
+            // First try a small step towards the interior of the effective joint limits.
+            Eigen::VectorXd inward = context.q0;
+            for (Eigen::Index j = 0; j < posture.size(); ++j) {
+              if (context.lower(j) > -OSQP_INFTY && context.upper(j) < OSQP_INFTY) {
+                const double middle = 0.5 * (context.lower(j) + context.upper(j));
+                const double step = context.is_prismatic[static_cast<std::size_t>(j)] ? 0.01 : 0.10;
+                inward(j) += std::clamp(middle - context.q0(j), -step, step);
+              }
+            }
+            if ((inward - context.q0).cwiseAbs().maxCoeff() > 1.0e-6) {posture = std::move(inward);}
+          } else if (i % 4 == 0) {
+            // Project a seed onto the requested orientation-phase boundary, then try
+            // part of that move as a start for the full Cartesian planner.
+            const double saved_stage = context.facing_stage;
+            // The staged path and boundary solver use the original stage reference.
+            context.buildFacingPath();
+            context.repositioning = false;
+            Eigen::VectorXd boundary;
+            if (context.facing_stage > 0.0 && context.boundaryPosture(sampled, boundary, error)) {
+              posture = context.q0 + 0.5 * (boundary - context.q0);
+            }
+            context.repositioning = true;
+            context.facing_stage = saved_stage;
+          }
+          if ((posture - context.q0).cwiseAbs().maxCoeff() <= 1.0e-6 ||
+            !context.valid(posture, 1.0, error)) {continue;}
+          std::vector<Eigen::VectorXd> path;
+          std::vector<Waypoint> waypoints;
+          PlannedTrajectory repositioning;
+          PostureMargins margins;
+          if (!context.connectJoints(context.q0, posture, path_random, path, error) ||
+            !context.phaseWaypoints(path, waypoints, error) ||
+            !context.timeAndValidate(waypoints, repositioning, error) ||
+            !context.validateTimed(repositioning, error, false, &margins)) {continue;}
+          context.recordReferences(repositioning);
+          evaluate(posture, std::move(repositioning), margins, false, error);
+        }
+      } else if (!output.facing.trajectory) {
+        baseline_error += ". Repositioning unavailable: " + error;
+      }
+    }
+    if (canceled && canceled()) {
+      output = InitialPostureProposal();
+      message = "Initial posture planning canceled";
+      return false;
+    }
+    message = output.summary();
+    if (output.facing.trajectory) {return true;}
+    message = "No feasible initial posture found. Measured posture: " + baseline_error + ". " + message;
+    return false;
+  } catch (const std::exception & exception) {
+    output = InitialPostureProposal();
+    message = std::string("Initial posture planning failed: ") + exception.what();
+    return false;
+  }
+}
+
+bool BimanualCartesianPlanner::validateRepositioningState(
+  const planning_scene::PlanningSceneConstPtr & scene, const Arm & arm_a, const Arm & arm_b,
+  const FacingGoal & goal, const Options & options, const PlannedTrajectory & plan, std::string & error)
+{
+  auto state = scene->getCurrentState();
+  for (const auto & name : plan.joint_trajectory.joint_names) {
+    const auto [lower, upper] = positionBounds(state.getRobotModel()->getVariableBounds(name), options, name);
+    const double value = state.getVariablePosition(name);
+    if (!std::isfinite(value) || value < lower - 1.0e-9 || value > upper + 1.0e-9) {
+      error = "Measured joint position limits exceeded: " + name; return false;
+    }
+  }
+  const double roll = std::isnan(goal.roll) ? plan.facing_start.roll : facing::wrapAngle(goal.roll);
+  if (!insidePhaseLimits(state.getGlobalLinkTransform(arm_a.tip_frame),
+      state.getGlobalLinkTransform(arm_b.tip_frame), plan.facing_left_goal, plan.facing_right_goal,
+      roll, plan.facing_phases, options, error)) {return false;}
+  if (scene->isStateColliding(state)) {error = "Measured posture intersects the planning scene"; return false;}
+  return true;
+}
 
 bool BimanualCartesianPlanner::plan(
   const planning_scene::PlanningSceneConstPtr & scene, const moveit::core::RobotState & start,
