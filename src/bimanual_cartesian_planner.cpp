@@ -22,6 +22,39 @@
 
 namespace sura_manipulation_actions::bimanual_cartesian
 {
+msg::FacingPhases facingPhases(
+  const facing::Reference & from, const facing::Reference & to, double stage,
+  double stage_distance, const FacingGoal & goal, const Options & options)
+{
+  msg::FacingPhases phases;
+  phases.stage = stage;
+  if (stage <= 0.0) {return phases;}
+  const double margin = options.facing_phase_distance_margin;
+  phases.min_distance = std::max(options.facing_min_distance,
+    std::min(from.distance, stage_distance) - margin);
+  phases.max_distance = std::max(from.distance, stage_distance) + margin;
+  if (options.facing_phase_max_distance > 0.0) {
+    phases.max_distance = std::max(options.facing_min_distance,
+      std::min(phases.max_distance, options.facing_phase_max_distance));
+    phases.min_distance = std::min(phases.min_distance, phases.max_distance);
+  }
+  const auto between = [](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
+      return std::atan2(a.cross(b).norm(), a.dot(b));
+    };
+  const auto & ramp = options.facing_ramp;
+  const double pointing = ramp.apply(goal.pointing_tolerance, stage_distance, stage);
+  phases.left_angle = options.facing_phase_pointing_margin +
+    std::max(between(from.left_axis, to.left_axis), pointing);
+  phases.right_angle = options.facing_phase_pointing_margin +
+    std::max(between(from.right_axis, to.right_axis), pointing);
+  // Roll errors between the initial one and zero, the short way round.
+  const double initial = facing::wrapAngle(to.roll - from.roll);
+  phases.roll_center = 0.5 * initial;
+  phases.roll_half = 0.5 * std::abs(initial) + options.facing_phase_roll_margin +
+    ramp.apply(goal.roll_tolerance, stage_distance, stage);
+  return phases;
+}
+
 namespace
 {
 using Vector6 = Eigen::Matrix<double, 6, 1>;
@@ -346,42 +379,21 @@ public:
       goal.facing.orientation_phase_distance : facing_start.distance;
   }
 
-  // Limits of the joint-space orientation phase, from the start and goal references.
   bool preparePhase(std::string & error)
   {
-    joint_phase = false;
-    const double fraction = options.facing_orientation_fraction;
-    if (!options.facing_joint_phase || !(fraction > 0.0 && fraction < 1.0)) {return true;}
+    const double target = phaseDistance();
+    phases = facingPhases(facing_start, facing_goal, facing_stage, target, goal.facing, options);
+    if (!options.facing_joint_phase || facing_stage <= 0.0) {return true;}
     double unused = 0.0, angle = 0.0;
     facing::changes(facing_start, facing_goal, unused, angle);
-    const double target = phaseDistance();
     if (angle < options.angular_step && std::abs(target - facing_start.distance) < 0.002) {return true;}
-    joint_phase = true;
-    facing_stage = fraction;
-    const double margin = options.facing_phase_distance_margin;
-    phase_min_distance = std::max(options.facing_min_distance,
-      std::min(facing_start.distance, target) - margin);
-    phase_max_distance = std::max(facing_start.distance, target) + margin;
-    if (options.facing_phase_max_distance > 0.0) {
-      if (std::max(facing_start.distance, target) > options.facing_phase_max_distance) {
-        error = "The start or orientation-phase distance exceeds planning.facing_phase_max_distance";
-        return false;
-      }
-      phase_max_distance = std::min(phase_max_distance, options.facing_phase_max_distance);
+    if (options.facing_phase_max_distance > 0.0 &&
+      std::max(facing_start.distance, target) > options.facing_phase_max_distance)
+    {
+      error = "The start or orientation-phase distance exceeds planning.facing_phase_max_distance";
+      return false;
     }
-    const auto between = [](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
-        return std::atan2(a.cross(b).norm(), a.dot(b));
-      };
-    const double stage_pointing = options.facing_ramp.apply(goal.facing.pointing_tolerance, target, fraction);
-    phase_left_angle = options.facing_phase_pointing_margin +
-      std::max(between(facing_start.left_axis, facing_goal.left_axis), stage_pointing);
-    phase_right_angle = options.facing_phase_pointing_margin +
-      std::max(between(facing_start.right_axis, facing_goal.right_axis), stage_pointing);
-    // Roll errors between the initial one and zero, the short way round.
-    const double initial = facing::wrapAngle(facing_goal.roll - facing_start.roll);
-    phase_roll_center = 0.5 * initial;
-    phase_roll_half = 0.5 * std::abs(initial) + options.facing_phase_roll_margin +
-      options.facing_ramp.apply(goal.facing.roll_tolerance, target, fraction);
+    phases.joint_phase = true;
     return true;
   }
 
@@ -395,13 +407,13 @@ public:
     if (!rows.valid) {error = "Tools are closer than the facing minimum distance"; return false;}
     if (!rows.roll_valid) {error = "Facing roll is undefined along the path"; return false;}
     const double distance = reference.distance - rows.error(5);
-    if (distance < phase_min_distance - options.position_epsilon ||
-      distance > phase_max_distance + options.position_epsilon)
+    if (distance < phases.min_distance - options.position_epsilon ||
+      distance > phases.max_distance + options.position_epsilon)
     {error = "Tool distance leaves the orientation-phase limits"; return false;}
-    if (rows.left_angle > phase_left_angle || rows.right_angle > phase_right_angle) {
+    if (rows.left_angle > phases.left_angle || rows.right_angle > phases.right_angle) {
       error = "Tool pointing leaves the orientation-phase limits"; return false;
     }
-    if (std::abs(facing::wrapAngle(rows.error(4) - phase_roll_center)) > phase_roll_half) {
+    if (std::abs(facing::wrapAngle(rows.error(4) - phases.roll_center)) > phases.roll_half) {
       error = "Relative roll leaves the orientation-phase limits"; return false;
     }
     return true;
@@ -525,7 +537,7 @@ public:
         (residual.tail<3>().cwiseAbs().array() >
         goal.relative_orientation_tolerance.array() + options.orientation_epsilon).any())
       {error = "Tool pose is outside the Cartesian tolerances"; return false;}
-    } else if (joint_phase && progress < facing_stage - 1.0e-9) {
+    } else if (phases.joint_phase && progress < facing_stage - 1.0e-9) {
       if (!insidePhaseLimits(current, error)) {return false;}
     } else {
       const auto rows = facingRows(current, progress, false);
@@ -1494,10 +1506,7 @@ public:
   facing::Reference facing_start, facing_goal;
   facing::Path facing_path;
   double facing_stage = 0.0;
-  bool joint_phase = false;
-  double phase_min_distance = 0.0, phase_max_distance = 0.0;
-  double phase_left_angle = 0.0, phase_right_angle = 0.0;
-  double phase_roll_center = 0.0, phase_roll_half = 0.0;
+  msg::FacingPhases phases;
   std::string reference_frame;
   Eigen::Isometry3d model_from_reference = Eigen::Isometry3d::Identity();
 
@@ -1508,7 +1517,7 @@ private:
     const auto current = evaluate(q);
     if (!single_arm) {
       // The whole joint-space phase has the same limits; keep its progress below the stage.
-      if (joint_phase && before < facing_stage - 1.0e-9 && after <= facing_stage + 1.0e-9) {return before;}
+      if (phases.joint_phase && before < facing_stage - 1.0e-9 && after <= facing_stage + 1.0e-9) {return before;}
       return projectedFacingProgress(current, before, after);
     }
     const Eigen::Vector3d translation = goal.relative_target.translation() - relative0.translation();
@@ -1784,14 +1793,14 @@ bool planCartesian(
         std::abs(middle - context.facing_start.distance) / goal.cartesian_step / context.facing_stage,
         std::abs(context.facing_goal.distance - middle) / goal.cartesian_step / (1.0 - context.facing_stage)});
     }
-    if (context.joint_phase) {required = 1.0;}
+    if (context.phases.joint_phase) {required = 1.0;}
     if (!std::isfinite(required) || required > options.max_waypoints - 1) {
       message = "Requested Cartesian resolution exceeds the maximum waypoint count"; return false;
     }
     const int count = std::max(1, static_cast<int>(std::ceil(required)));
     std::vector<Waypoint> waypoints{{context.q0, 0.0}};
-    if (context.joint_phase && !context.planTwoPhases(waypoints, message)) {return false;}
-    for (int i = 1; !context.joint_phase && i <= count; ++i) {
+    if (context.phases.joint_phase && !context.planTwoPhases(waypoints, message)) {return false;}
+    for (int i = 1; !context.phases.joint_phase && i <= count; ++i) {
       const double s = static_cast<double>(i) / count;
       if (progress) {progress(0.1 + 0.65 * s, single_arm ? "solving_constrained_cartesian_ik" : "solving_constrained_bimanual_ik");}
       if (!context.appendSegment(waypoints, s, 0, message)) {
@@ -1825,7 +1834,8 @@ bool planCartesian(
       completed.facing_start = context.facing_start;
       completed.facing_target = context.facing_goal;
       // The exact reference of the plan, as a function of progress.
-      completed.facing_path = context.joint_phase ?
+      completed.facing_phases = context.phases;
+      completed.facing_path = context.phases.joint_phase ?
         context.derivedFacingPath(completed) : context.facing_path.knots();
     }
     output = std::move(completed);

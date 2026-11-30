@@ -9,6 +9,7 @@
 #include <Eigen/Geometry>
 
 #include "sura_manipulation_actions/facing_geometry.hpp"
+#include "sura_manipulation_actions/msg/facing_phases.hpp"
 
 #include <functional>
 #include <limits>
@@ -144,6 +145,10 @@ struct Options
   std::vector<double> base_weights{10.0, 10.0, 10.0, 20.0, 20.0, 10.0};
 };
 
+msg::FacingPhases facingPhases(
+  const facing::Reference & from, const facing::Reference & to, double stage,
+  double stage_distance, const FacingGoal & goal, const Options & options);
+
 struct PlannedTrajectory
 {
   robot_trajectory::RobotTrajectoryPtr trajectory;
@@ -163,6 +168,7 @@ struct PlannedTrajectory
   facing::PureAxis facing_left_goal, facing_right_goal;
   facing::Reference facing_start, facing_target;
   std::vector<facing::Knot> facing_path;
+  msg::FacingPhases facing_phases;
 };
 
 class BimanualCartesianPlanner

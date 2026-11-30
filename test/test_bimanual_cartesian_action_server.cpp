@@ -194,6 +194,11 @@ protected:
         auto result = std::make_shared<PrepareAction::Result>();
         result->success = true;
         result->nominal_method = "fake";
+        if (!goal->warm_nominal_joints.points.empty()) {
+          result->facing_path = goal->facing_path;
+          result->facing_path.points = {goal->facing_path.points.front(), goal->facing_path.points.back()};
+          result->facing_path.points.back().distance += 0.0005;
+        }
         result->nominal_joints.joint_names = {"left_joint", "right_joint"};
         result->nominal_base.header.frame_id = "base";
         result->nominal_base.joint_names = {"floating_base"};
@@ -291,6 +296,7 @@ protected:
     options.feedback_callback = [this](PlanHandle::SharedPtr, std::shared_ptr<const PlanAction::Feedback> msg) {
         std::lock_guard<std::mutex> lock(observation_mutex_);
         stage_ = msg->current_stage; message_ = msg->message;
+        if (stage_ == "local_seed_failed") {local_seed_failed_ = true;}
       };
     auto sent = client_->async_send_goal(goal, options);
     if (sent.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {return {};}
@@ -317,6 +323,7 @@ protected:
   rclcpp::Subscription<msg::RobotNominalReference>::SharedPtr nominal_sub_;
   rclcpp_action::Server<PrepareAction>::SharedPtr preparer_;
   std::vector<PrepareAction::Goal> prepared_;
+  bool local_seed_failed_ = false;
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
   std::atomic_bool facing_ready_{false};
@@ -707,6 +714,7 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   request.use_stpik = false;
+  request.orientation_phase_distance = 2.004;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -715,23 +723,62 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_EQ(finished.result->nominal_progress, (std::vector<double>{0.0, 0.25, 0.5, 0.75, 1.0}));
-  EXPECT_EQ(finished.result->facing_path.points.size(), 2u);
+  ASSERT_EQ(finished.result->facing_path.points.size(), 2u);
+  EXPECT_NEAR(finished.result->facing_path.points.back().distance, 2.0105, 1e-9);
+  ASSERT_TRUE(waitUntil([this]() {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    return !references_.empty() && std::abs(references_.back().distance - 2.0105) < 1e-9;
+  }));
   std::lock_guard<std::mutex> lock(observation_mutex_);
   ASSERT_EQ(prepared_.size(), 1u);
   const auto & sent = prepared_.front();
   EXPECT_EQ(sent.task_id, "EndEffectors_Facing");
   EXPECT_TRUE(sent.full_trajectory);
-  EXPECT_EQ(sent.facing_path.points.size(), 2u);
+  EXPECT_GT(sent.facing_path.points.size(), 2u);
+  ASSERT_FALSE(sent.warm_nominal_joints.points.empty());
+  EXPECT_EQ(sent.warm_nominal_joints.points.size(), sent.warm_nominal_progress.size());
+  EXPECT_EQ(sent.warm_nominal_joints.joint_names.size(), 2u);
+  EXPECT_DOUBLE_EQ(sent.facing_phases.stage, 0.4);
+  EXPECT_TRUE(sent.facing_phases.joint_phase);
+  EXPECT_LT(sent.facing_phases.min_distance, 2.0);
+  EXPECT_GT(sent.facing_phases.max_distance, 2.0);
   EXPECT_EQ(sent.facing_disabled_tasks,
     (std::vector<std::string>{"left_pose", "right_pose", "bimanual_joint_trajectory"}));
   EXPECT_NEAR(sent.facing_path.points.back().distance, 2.01, 1e-9);
-  EXPECT_GT(sent.facing_duration, 0.0);
+  EXPECT_GE(sent.facing_duration,
+    rclcpp::Duration(sent.warm_nominal_joints.points.back().time_from_start).seconds());
   EXPECT_EQ(sent.nominal_activation,
     (std::vector<bool>{false, false, false, false, false, false, true, true}));
   EXPECT_FALSE(sent.scene.robot_model_name.empty());
   ASSERT_FALSE(nominals_.empty());
   EXPECT_NEAR(nominals_.back().positions[0], -0.01, 1e-9);
   for (const auto & nominal : nominals_) {EXPECT_FALSE(nominal.activation.empty());}
+}
+
+TEST_F(CartesianActionServerTest, OptimizedFacingFallsBackWhenTheLocalSeedFails)
+{
+  facing_ready_.store(true);
+  auto request = goal(true);
+  request.execution_backend = "facing";
+  request.optimize_trajectory_nominal = true;
+  request.use_stpik = false;
+  request.cartesian_step = 1e-8;  // Exceeds the local planner's waypoint budget.
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(15)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_TRUE(finished.result->success) << finished.result->message;
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(prepared_.size(), 1u);
+  const auto & sent = prepared_.front();
+  EXPECT_TRUE(local_seed_failed_);
+  EXPECT_TRUE(sent.warm_nominal_joints.points.empty());
+  EXPECT_TRUE(sent.warm_nominal_progress.empty());
+  EXPECT_DOUBLE_EQ(sent.facing_phases.stage, 0.4);
+  EXPECT_FALSE(sent.facing_phases.joint_phase);
+  EXPECT_EQ(finished.result->facing_path, sent.facing_path);
 }
 
 }  // namespace

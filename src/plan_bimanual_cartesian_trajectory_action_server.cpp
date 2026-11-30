@@ -684,6 +684,17 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   const auto & model = context_->model();
   const auto & start = scene->getCurrentState();
   const auto & request = pending->goal.facing;
+  bimanual_cartesian::PlannedTrajectory local;
+  std::string local_error;
+  const bool seeded = bimanual_cartesian::BimanualCartesianPlanner().plan(
+    scene, start, pending->arm_a, pending->arm_b, pending->pair, pending->goal, pending->options,
+    local, local_error, canceled, [this, pending](double value, const std::string & stage) {
+      feedback(pending->handle, static_cast<float>(0.1 + 0.2 * value), stage, "Planning local nominal seed");
+    });
+  if (canceled()) {error = "Planning canceled"; return false;}
+  if (!seeded) {
+    feedback(pending->handle, 0.3F, "local_seed_failed", "Local nominal seed failed: " + local_error);
+  }
   facing::PureAxis left_goal, right_goal;
   facing::Reference from, to;
   const Eigen::Isometry3d left = start.getGlobalLinkTransform(pending->arm_a.tip_frame);
@@ -707,7 +718,20 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
   std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
   goal.goal_time_tolerance = goal_time_tolerance_;
-  goal.facing_path = facing::toMessage(left_goal, right_goal, knots, pending->options.facing_ramp);
+  const auto & ramp = pending->options.facing_ramp;
+  if (seeded) {
+    goal.facing_path = facing::toMessage(
+      local.facing_left_goal, local.facing_right_goal, local.facing_path, ramp);
+    goal.warm_nominal_joints = std::move(local.joint_trajectory);
+    goal.warm_nominal_progress = std::move(local.progress_values);
+    goal.facing_phases = local.facing_phases;
+  } else {
+    goal.facing_path = facing::toMessage(left_goal, right_goal, knots, ramp);
+    const double phase_distance = request.orientation_phase_distance > 0.0 ?
+      request.orientation_phase_distance : from.distance;
+    goal.facing_phases = bimanual_cartesian::facingPhases(from, to,
+      pending->options.facing_orientation_fraction, phase_distance, request, pending->options);
+  }
   goal.nominal_activation = armsOnlyMask(
     pending->arm_a.joint_names.size() + pending->arm_b.joint_names.size());
   goal.facing_disabled_tasks = facing_.disabled_tasks;
@@ -725,6 +749,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
       angle / (facing_max_angular_velocity_ * scaling));
   }
   duration = std::max(1.0, 1.875 * duration);
+  if (seeded) {
+    duration = std::max(duration, rclcpp::Duration(goal.warm_nominal_joints.points.back().time_from_start).seconds());
+  }
   PrepareAction::Result::SharedPtr result;
   // A plan rejected by the joint velocity limits is retried slower.
   for (int attempt = 0; attempt < 3; ++attempt, duration *= 2.0) {
@@ -778,6 +805,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
       error = "Unknown nominal joint: " + name; return false;
     }
   }
+  const auto & reference = result->facing_path.points.empty() ? goal.facing_path : result->facing_path;
+  facing::Path path;
+  if (!facing::fromMessage(reference, left_goal, right_goal, path, error)) {
+    error = "Invalid facing path from the controller plan: " + error; return false;
+  }
   auto & plan = pending->plan;
   plan = bimanual_cartesian::PlannedTrajectory();
   plan.joint_trajectory = result->nominal_joints;
@@ -789,9 +821,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   plan.initial_arm_a_pose = left;
   plan.facing_left_goal = left_goal;
   plan.facing_right_goal = right_goal;
-  plan.facing_start = from;
-  plan.facing_target = to;
-  plan.facing_path = knots;
+  plan.facing_start = path.knots().front().reference;
+  plan.facing_target = path.knots().back().reference;
+  plan.facing_path = path.knots();
+  plan.facing_phases = goal.facing_phases;
+  pending->options.facing_ramp = facing::rampFromMessage(reference);
   auto trajectory = std::make_shared<robot_trajectory::RobotTrajectory>(model, pending->pair.group_name);
   trajectory->setRobotTrajectoryMsg(start, plan.joint_trajectory);
   plan.trajectory = std::move(trajectory);

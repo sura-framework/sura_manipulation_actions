@@ -53,6 +53,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RobotNominalReference.msg"
   "msg/FacingPathPoint.msg"
   "msg/FacingPath.msg"
+  "msg/FacingPhases.msg"
   "msg/FacingReference.msg"
   "srv/UpdatePlanningTarget.srv"
   "srv/CheckFacingExecution.srv"
@@ -92,7 +93,7 @@ target_include_directories(bimanual_cartesian_planning PUBLIC include)
 ament_target_dependencies(bimanual_cartesian_planning
   geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp sensor_msgs
   tf2 tf2_ros trajectory_msgs visualization_msgs)
-target_link_libraries(bimanual_cartesian_planning Eigen3::Eigen osqp::osqp)
+target_link_libraries(bimanual_cartesian_planning Eigen3::Eigen osqp::osqp "${cpp_typesupport_target}")
 
 add_executable(plan_bimanual_cartesian_trajectory_action_server
   src/plan_bimanual_cartesian_trajectory_action_server.cpp)
