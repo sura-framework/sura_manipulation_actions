@@ -744,6 +744,39 @@ TEST(BimanualFacingPlanner, RejectsUndefinedRollShortDistanceAndAmbiguousPointin
   fails(goal, "pure signed axis");
 }
 
+TEST(BimanualFacingPlanner, AlignsTheOffsetTipAndSlot)
+{
+  SyntheticRobot robot(6, 6);
+  auto & start = robot.scene->getCurrentStateNonConst();
+  const Eigen::AngleAxisd mounting_rotation(-std::acos(-1.0) / 2.0, Eigen::Vector3d::UnitY());
+  robot.left.tip_offset = Eigen::Isometry3d::Identity();
+  robot.right.tip_offset = Eigen::Isometry3d::Identity();
+  robot.left.tip_offset->linear() = mounting_rotation.toRotationMatrix();
+  robot.right.tip_offset->linear() = mounting_rotation.toRotationMatrix();
+  robot.left.tip_offset->translation() = Eigen::Vector3d(0.08, 0.02, 0.0);
+  robot.right.tip_offset->translation() = Eigen::Vector3d(-0.06, -0.02, 0.0);
+  auto goal = robot.goal();
+  goal.facing.left_pointing_axis = -Eigen::Vector3d::UnitZ();
+  goal.facing.right_pointing_axis = Eigen::Vector3d::UnitZ();
+  goal.facing.distance = 0.40;
+  const auto options = robot.options();
+  BimanualCartesianPlanner planner;
+  PlannedTrajectory plan;
+  std::string error;
+  ASSERT_TRUE(planner.plan(robot.scene, start, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+  EXPECT_NEAR(plan.facing_start.distance, std::hypot(0.46, 0.04), 1.0e-9);
+  EXPECT_TRUE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+  const auto & end = plan.trajectory->getLastWayPoint();
+  const Eigen::Isometry3d slot = end.getGlobalLinkTransform(robot.left.tip_frame) * *robot.left.tip_offset;
+  const Eigen::Isometry3d tip = end.getGlobalLinkTransform(robot.right.tip_frame) * *robot.right.tip_offset;
+  const Eigen::Vector3d separation = tip.translation() - slot.translation();
+  EXPECT_NEAR(separation.norm(), goal.facing.distance, goal.facing.distance_tolerance + 1.0e-6);
+  EXPECT_LE((separation.normalized() + slot.linear().col(2)).norm(), goal.facing.pointing_tolerance + 1.0e-6);
+  EXPECT_LE((separation.normalized() + tip.linear().col(2)).norm(), goal.facing.pointing_tolerance + 1.0e-6);
+}
+
 TEST(BimanualFacingPlanner, FloatingBaseStaysFixed)
 {
   SyntheticRobot robot(4, 4, 0.0, 0.0, true);
@@ -763,43 +796,60 @@ TEST(BimanualFacingPlanner, FloatingBaseStaysFixed)
 // Two free bodies: columns are [v_left, w_left, v_right, w_right] in world axes.
 TEST(BimanualFacingGeometry, JacobianMatchesFiniteDifferences)
 {
-  Eigen::Isometry3d left = Eigen::Isometry3d::Identity();
-  Eigen::Isometry3d right = Eigen::Isometry3d::Identity();
-  left.linear() = Eigen::AngleAxisd(0.4, Eigen::Vector3d(0.2, 0.5, 1.0).normalized()).toRotationMatrix();
-  right.translation() = Eigen::Vector3d(0.5, 0.1, -0.2);
-  right.linear() = Eigen::AngleAxisd(-0.9, Eigen::Vector3d(1.0, 0.3, 0.4).normalized()).toRotationMatrix();
-  facing::PureAxis left_goal{0, 1.0}, right_goal{0, -1.0};
-  const Eigen::Vector3d d = (right.translation() - left.translation()).normalized();
-  // References aligned with the current geometry, so the pointing error is zero.
-  facing::Reference reference;
-  reference.left_axis = left.rotation().transpose() * d;
-  reference.right_axis = right.rotation().transpose() * -d;
-  reference.distance = 0.4;
-  Eigen::MatrixXd left_jacobian = Eigen::MatrixXd::Zero(6, 12), right_jacobian = left_jacobian;
-  left_jacobian.leftCols(6).setIdentity();
-  right_jacobian.rightCols(6).setIdentity();
-  const auto rows = facing::evaluate(left, right, left_jacobian, right_jacobian,
-    left_goal, right_goal, reference, 0.02);
-  ASSERT_TRUE(rows.valid);
-  ASSERT_TRUE(rows.roll_valid);
-  const auto moved = [](Eigen::Isometry3d pose, const Eigen::VectorXd & twist) {
-      pose.translation() += twist.head<3>();
-      const Eigen::Vector3d w = twist.tail<3>();
-      if (w.norm() > 0.0) {
-        pose.linear() = Eigen::AngleAxisd(w.norm(), w.normalized()) * pose.linear();
-      }
-      return pose;
-    };
-  const double h = 1.0e-6;
-  for (int column = 0; column < 12; ++column) {
-    Eigen::VectorXd step = Eigen::VectorXd::Zero(12);
-    step(column) = h;
-    const auto plus = facing::evaluate(moved(left, step.head(6)), moved(right, step.tail(6)), {}, {},
+  for (const bool use_offsets : {false, true}) {
+    SCOPED_TRACE(use_offsets);
+    Eigen::Isometry3d left = Eigen::Isometry3d::Identity();
+    Eigen::Isometry3d right = Eigen::Isometry3d::Identity();
+    left.linear() = Eigen::AngleAxisd(0.4, Eigen::Vector3d(0.2, 0.5, 1.0).normalized()).toRotationMatrix();
+    right.translation() = Eigen::Vector3d(0.5, 0.1, -0.2);
+    right.linear() = Eigen::AngleAxisd(-0.9, Eigen::Vector3d(1.0, 0.3, 0.4).normalized()).toRotationMatrix();
+    facing::PureAxis left_goal{0, 1.0}, right_goal{0, -1.0};
+    std::optional<Eigen::Isometry3d> left_offset, right_offset;
+    if (use_offsets) {
+      left_offset = Eigen::Isometry3d::Identity();
+      left_offset->translation() = Eigen::Vector3d(0.04, 0.03, -0.01);
+      right_offset = Eigen::Isometry3d::Identity();
+      right_offset->translation() = Eigen::Vector3d(-0.05, 0.02, 0.01);
+      right_offset->linear() = Eigen::AngleAxisd(0.2, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    }
+    Eigen::MatrixXd left_jacobian = Eigen::MatrixXd::Zero(6, 12), right_jacobian = left_jacobian;
+    left_jacobian.leftCols(6).setIdentity();
+    right_jacobian.rightCols(6).setIdentity();
+    const auto left_tip = controlledTip(left, left_offset, &left_jacobian);
+    const auto right_tip = controlledTip(right, right_offset, &right_jacobian);
+    const Eigen::Vector3d d = (right_tip.translation() - left_tip.translation()).normalized();
+    // References aligned with the current geometry, so the pointing error is zero.
+    facing::Reference reference;
+    reference.left_axis = left_tip.rotation().transpose() * d;
+    reference.right_axis = right_tip.rotation().transpose() * -d;
+    reference.distance = 0.4;
+    const auto rows = facing::evaluate(left_tip, right_tip, left_jacobian, right_jacobian,
       left_goal, right_goal, reference, 0.02);
-    const auto minus = facing::evaluate(moved(left, -step.head(6)), moved(right, -step.tail(6)), {}, {},
-      left_goal, right_goal, reference, 0.02);
-    const facing::Vector6 numeric = -(plus.error - minus.error) / (2.0 * h);
-    EXPECT_LT((numeric - rows.jacobian.col(column)).cwiseAbs().maxCoeff(), 1.0e-4) << column;
+    ASSERT_TRUE(rows.valid);
+    ASSERT_TRUE(rows.roll_valid);
+    const auto moved = [](Eigen::Isometry3d pose, const Eigen::VectorXd & twist) {
+        pose.translation() += twist.head<3>();
+        const Eigen::Vector3d w = twist.tail<3>();
+        if (w.norm() > 0.0) {
+          pose.linear() = Eigen::AngleAxisd(w.norm(), w.normalized()) * pose.linear();
+        }
+        return pose;
+      };
+    const double h = 1.0e-6;
+    for (int column = 0; column < 12; ++column) {
+      Eigen::VectorXd step = Eigen::VectorXd::Zero(12);
+      step(column) = h;
+      const auto plus = facing::evaluate(
+        controlledTip(moved(left, step.head(6)), left_offset),
+        controlledTip(moved(right, step.tail(6)), right_offset), {}, {},
+        left_goal, right_goal, reference, 0.02);
+      const auto minus = facing::evaluate(
+        controlledTip(moved(left, -step.head(6)), left_offset),
+        controlledTip(moved(right, -step.tail(6)), right_offset), {}, {},
+        left_goal, right_goal, reference, 0.02);
+      const facing::Vector6 numeric = -(plus.error - minus.error) / (2.0 * h);
+      EXPECT_LT((numeric - rows.jacobian.col(column)).cwiseAbs().maxCoeff(), 1.0e-4) << column;
+    }
   }
 }
 

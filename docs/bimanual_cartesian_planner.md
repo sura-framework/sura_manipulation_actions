@@ -29,6 +29,35 @@ otro para evitar servidores duplicados.
 
 La acción por defecto es `/cirtesub/manipulation/plan_bimanual_cartesian_trajectory`, de tipo `sura_manipulation_actions/action/PlanBimanualCartesianTrajectory`.
 
+## Offsets de la punta y la ranura
+
+Con el backend `facing`, el servidor lee `tasks.EndEffectors_Facing.use_left_offset`
+y `tasks.EndEffectors_Facing.use_right_offset` del controlador al planificar.
+Cada flag activo hace que el eje de apuntado, el roll y la distancia se calculen
+en el frame desplazado de ese lado. La pose controlada es la pose de la
+herramienta multiplicada por el offset local. La previsualización y los
+marcadores bimanuales representan esos mismos puntos.
+
+`zip_tie_facing_offsets:=true` en `manipulation_actions.launch.py` reenvía
+`brida/head_insertion_pose` a `EndEffectors_Facing/left_offset` y
+`brida/tip_pose` a `EndEffectors_Facing/right_offset` bajo el prefijo de tareas
+del controlador. Los mensajes son `PoseStamped` en el frame local de la
+herramienta (`cirtesub/alpha_{left,right}/standard_jaws_tool` por defecto).
+Se pueden configurar los tópicos del planificador con
+`arms.<arm>.facing_offset_topic`. Los relays están desactivados por defecto y
+los flags se configuran en el controlador. `zip_tie_tip_offset` sigue
+configurando el relay de la acción cartesiana de un brazo.
+
+En ambos offsets de la brida, Z sigue la dirección de inserción y X cruza la
+tira. Para insertar con los dos offsets activos, usa
+`left_pointing_axis = [0, 0, -1]` y `right_pointing_axis = [0, 0, 1]`.
+Mantén la publicación de los offsets durante la planificación y la ejecución.
+`facing.offset_max_age` limita el tiempo desde la última recepción válida
+(`0.5` s por defecto). El plan conserva los offsets usados para calcular la
+trayectoria y el seguimiento mide los puntos con los offsets recientes. Un
+offset activo ausente o caducado impide continuar. Si cambia un flag entre
+la planificación y la ejecución, envía un nuevo goal.
+
 ## Goal y restricciones
 
 | Campo | Significado |

@@ -5,6 +5,8 @@ string facing_task
 string nominal_task
 string left_frame
 string right_frame
+bool use_left_offset
+bool use_right_offset
 float64 min_distance
 string[] disabled_tasks
 ---

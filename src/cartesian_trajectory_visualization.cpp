@@ -181,9 +181,9 @@ CartesianViews CartesianTrajectoryVisualization::publish(
     const auto & state = plan.trajectory->getWayPoint(i);
     geometry_msgs::msg::PoseStamped pose;
     pose.header = views.arm_a_path.header;
-    pose.pose = poseMessage(reference_from_model * state.getGlobalLinkTransform(arm_a.tip_frame));
+    pose.pose = poseMessage(reference_from_model * arm_a.controlledPose(state));
     views.arm_a_path.poses.push_back(pose);
-    pose.pose = poseMessage(reference_from_model * state.getGlobalLinkTransform(arm_b.tip_frame));
+    pose.pose = poseMessage(reference_from_model * arm_b.controlledPose(state));
     views.arm_b_path.poses.push_back(pose);
   }
   auto joints = plan.joint_trajectory;
@@ -207,9 +207,9 @@ CartesianViews CartesianTrajectoryVisualization::publish(
     // Line between both final tools and the goal pointing axis of each one.
     const auto & last = plan.trajectory->getLastWayPoint();
     const Eigen::Isometry3d left =
-      reference_from_model * last.getGlobalLinkTransform(arm_a.tip_frame);
+      reference_from_model * arm_a.controlledPose(last);
     const Eigen::Isometry3d right =
-      reference_from_model * last.getGlobalLinkTransform(arm_b.tip_frame);
+      reference_from_model * arm_b.controlledPose(last);
     markers.markers.push_back(segmentMarker(views.arm_a_path.header,
       marker_namespace_ + "/facing_line", 0, left.translation(), right.translation(), false,
       0.7F, 0.3F, 1.0F));

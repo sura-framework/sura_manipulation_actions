@@ -71,12 +71,21 @@ def _setup(context):
     pipelines = [os.path.join(moveit_share, arg(name)) for name in ("planning_pipelines_file", "ompl_planning_file")]
     actions = []
     marker_parameters = {"robot_namespace": namespace, "use_sim_time": enabled("use_sim_time")}
+    marker_tools = {}
     if enabled("zip_tie_tip_offset"):
         actions.append(Node(package="topic_tools", executable="relay",
             name="zip_tie_tip_offset", output="screen",
             arguments=[f"{prefix}/brida/tip_pose",
                        f"{prefix}/alpha/controller/task_priority/tasks/right_pose/offset"],
             parameters=[{"use_sim_time": enabled("use_sim_time")}]))
+    if enabled("zip_tie_facing_offsets"):
+        facing_topic = f"{prefix}/alpha/controller/task_priority/tasks/EndEffectors_Facing"
+        for side, source in (("right", "tip_pose"), ("left", "head_insertion_pose")):
+            actions.append(Node(
+                package="topic_tools", executable="relay",
+                name=f"zip_tie_facing_{side}_offset", output="screen",
+                arguments=[f"{prefix}/brida/{source}", f"{facing_topic}/{side}_offset"],
+                parameters=[{"use_sim_time": enabled("use_sim_time")}]))
     if enabled("launch_marker_visualization"):
         actions.append(Node(package="sura_manipulation_actions",
             executable="manipulation_marker_visualization.py",
@@ -124,7 +133,25 @@ def _setup(context):
             if explicit and f"arms.{arm}.task_action" in config:
                 config[f"arms.{arm}.task_action"] = endpoint
         mode = "bimanual" if flag == "launch_bimanual_cartesian" else "cartesian"
-        selected = config["arm_names"][:2 if mode == "bimanual" else 1]
+        if mode == "bimanual":
+            pair = config.get("active_pair", config["pair_names"][0])
+            selected = config[f"pairs.{pair}.arms"]
+            pair_prefix = f"pairs.{pair}"
+            manager = config.get(f"{pair_prefix}.task_manager_service", "")
+            manager_suffix = "/controller_manager/list_controllers"
+            controller_ns, separator, _ = manager.rpartition(manager_suffix)
+            if not separator:
+                controller_ns = f"{prefix}/controller"
+            task = config.get(f"{pair_prefix}.facing_task", "EndEffectors_Facing")
+            facing_topic = f"{controller_ns}/task_priority/tasks/{task}"
+            marker_parameters["facing.offset_max_age"] = config.get("facing.offset_max_age", 0.5)
+            for arm, side in zip(selected, ("left", "right")):
+                offset = f"arms.{arm}.facing_offset_topic"
+                marker_parameters[offset] = config.get(offset, f"{facing_topic}/{side}_offset")
+                use_offset = f"arms.{arm}.facing_use_offset_topic"
+                marker_parameters[use_offset] = f"{facing_topic}/{side}_use_offset"
+        else:
+            selected = config["arm_names"][:1]
         marker_parameters.update({
             f"{mode}.arm_names": selected,
             f"{mode}.tool_frames": [config[f"arms.{arm}.tip_frame"] for arm in selected],
@@ -133,6 +160,7 @@ def _setup(context):
         })
         # Planning markers follow the controlled point of each pose task (use_offset): same topics as the planner.
         for arm in config["arm_names"]:
+            marker_tools[arm] = config[f"arms.{arm}.tip_frame"]
             target_topic = config.get(f"arms.{arm}.pose_target_topic", "")
             if target_topic.endswith("/target"):
                 task_topic = target_topic[:-len("/target")]
@@ -141,6 +169,9 @@ def _setup(context):
                 marker_parameters[f"arms.{arm}.pose_use_offset_topic"] = task_topic + "/use_offset"
         server(executable, [robot, limits, kinematics, config])
     if enabled("launch_planning_markers") and (enabled("launch_cartesian") or enabled("launch_bimanual_cartesian")):
+        marker_parameters["arm_names"] = list(marker_tools)
+        for arm, tool in marker_tools.items():
+            marker_parameters[f"arms.{arm}.tip_frame"] = tool
         actions.append(Node(package="task_priority_kinematic_control_rqt", executable="planning_marker_server",
             name="planning_marker_server", output="screen", parameters=[marker_parameters]))
     if enabled("launch_hybrid"):
@@ -177,6 +208,7 @@ def generate_launch_description():
         "planner_config_file": os.path.join(share, "config", "bimanual_cartesian_planner.yaml"),
         "predictive_local_planner": "false",
         "zip_tie_tip_offset": "false",
+        "zip_tie_facing_offsets": "false",
         "cartesian_planner_config_file": os.path.join(share, "config", "single_arm_cartesian_planner.yaml"),
         "left_task_action": "", "right_task_action": "", "bimanual_group_name": "dual_alpha",
         "default_planning_time": "5.0", "default_goal_tolerance": "0.02", "controller_wait_timeout": "5.0",

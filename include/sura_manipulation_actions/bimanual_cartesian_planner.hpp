@@ -14,12 +14,18 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace sura_manipulation_actions::bimanual_cartesian
 {
+
+// Apply the tool-local offset to a pose and, if supplied, its model-frame Jacobian.
+Eigen::Isometry3d controlledTip(
+  const Eigen::Isometry3d & tool, const std::optional<Eigen::Isometry3d> & offset,
+  Eigen::MatrixXd * jacobian = nullptr);
 
 struct Arm
 {
@@ -32,6 +38,12 @@ struct Arm
   std::vector<std::string> joint_names;
   // Optional group containing this arm and the floating vehicle root.
   std::string whole_body_group_name;
+  std::optional<Eigen::Isometry3d> tip_offset;
+
+  Eigen::Isometry3d controlledPose(const moveit::core::RobotState & state) const
+  {
+    return controlledTip(state.getGlobalLinkTransform(tip_frame), tip_offset);
+  }
 };
 
 struct Pair
@@ -44,7 +56,7 @@ struct Pair
 };
 
 // Bimanual goal: arm A (left) and arm B (right) face each other. Axes are pure signed
-// axes of each tool frame; see facing_geometry.hpp for the row definitions.
+// axes of each controlled frame; see facing_geometry.hpp for the row definitions.
 struct FacingGoal
 {
   Eigen::Vector3d left_pointing_axis = Eigen::Vector3d::UnitX();

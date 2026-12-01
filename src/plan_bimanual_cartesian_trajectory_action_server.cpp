@@ -23,6 +23,8 @@ namespace sura_manipulation_actions
 {
 namespace
 {
+using GetParameters = rcl_interfaces::srv::GetParameters;
+constexpr std::array<const char *, 2> facing_sides{"left", "right"};
 using CheckAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
 // robot_nominal mask: no base row, every arm joint.
 std::vector<bool> armsOnlyMask(std::size_t joints)
@@ -271,6 +273,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
       error = "Facing tolerances must contain six finite nonnegative values; stpik_timeout must be positive";
       return false;
     }
+    facing_offset_max_age_ = parameter<double>(*this, "facing.offset_max_age", 0.5);
+    if (!std::isfinite(facing_offset_max_age_) || facing_offset_max_age_ <= 0.0) {
+      error = "facing.offset_max_age must be finite and positive"; return false;
+    }
     const auto & pair = pairs_.at(active_pair_);
     const auto prefix = "pairs." + active_pair_ + ".";
     const auto manager_suffix = pair.task_manager_service.rfind("/controller_manager/list_controllers");
@@ -278,8 +284,19 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
       pair.task_manager_service.substr(0, manager_suffix) : topic("controller");
     facing_.facing_task = parameter<std::string>(*this, prefix + "facing_task", "EndEffectors_Facing");
     facing_.nominal_task = parameter<std::string>(*this, prefix + "nominal_task", "robot_nominal");
+    facing_.controller_node = parameter<std::string>(*this, prefix + "facing_controller_node",
+      controller_namespace + "/" +
+      (pair.task_controller_name.empty() ? "task_priority_controller" : pair.task_controller_name));
+    const auto task_topic = controller_namespace + "/task_priority/tasks/" + facing_.facing_task;
+    for (std::size_t i = 0; i < facing_sides.size(); ++i) {
+      auto & offset = facing_.offsets[i];
+      offset = std::make_shared<FacingOffset>();
+      offset->topic = parameter<std::string>(*this, "arms." + pair.arm_names[i] + ".facing_offset_topic",
+        task_topic + "/" + facing_sides[i] + "_offset");
+      if (offset->topic.empty()) {error = "Facing offset topic cannot be empty"; return false;}
+    }
     facing_.reference_topic = parameter<std::string>(*this, prefix + "facing_reference_topic",
-      controller_namespace + "/task_priority/tasks/" + facing_.facing_task + "/facing_reference");
+      task_topic + "/facing_reference");
     facing_.nominal_topic = parameter<std::string>(*this, prefix + "nominal_reference_topic",
       controller_namespace + "/task_priority/tasks/" + facing_.nominal_task + "/reference");
     facing_.check_action = parameter<std::string>(*this, prefix + "facing_stpik_action",
@@ -390,6 +407,40 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
       facing_.nominal_topic, rclcpp::QoS(1).reliable());
     facing_.checker = rclcpp_action::create_client<CheckAction>(moveit_node_, facing_.check_action);
     facing_.ready = moveit_node_->create_client<srv::CheckFacingExecution>(facing_.ready_service);
+    facing_.parameters = moveit_node_->create_client<GetParameters>(
+      facing_.controller_node + "/get_parameters");
+    const auto & pair = pairs_.at(active_pair_);
+    for (std::size_t i = 0; i < facing_sides.size(); ++i) {
+      auto & offset = facing_.offsets[i];
+      offset->subscription = moveit_node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+        offset->topic, rclcpp::QoS(1).reliable(),
+        [state = std::weak_ptr<FacingOffset>(offset), tip_frame = arms_.at(pair.arm_names[i]).tip_frame,
+        logger = get_logger(), clock = get_clock()](geometry_msgs::msg::PoseStamped::ConstSharedPtr message) {
+          const auto offset = state.lock();
+          if (!offset) {return;}
+          if (!message->header.frame_id.empty() && message->header.frame_id != tip_frame) {
+            RCLCPP_WARN_THROTTLE(logger, *clock, 2000, "Facing offset ignored: expressed in '%s', expected '%s'",
+              message->header.frame_id.c_str(), tip_frame.c_str());
+            return;
+          }
+          const auto & p = message->pose.position;
+          const auto & o = message->pose.orientation;
+          const Eigen::Quaterniond rotation(o.w, o.x, o.y, o.z);
+          const double norm = rotation.norm();
+          if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) ||
+            !std::isfinite(norm) || norm < 1e-6)
+          {
+            RCLCPP_WARN_THROTTLE(logger, *clock, 2000, "Facing offset ignored: invalid pose");
+            return;
+          }
+          Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+          pose.translation() << p.x, p.y, p.z;
+          pose.linear() = rotation.normalized().toRotationMatrix();
+          std::scoped_lock lock(offset->mutex);
+          offset->pose = pose;
+          offset->received = std::chrono::steady_clock::now();
+        });
+    }
     facing_.preparer = rclcpp_action::create_client<action::PrepareCartesianPosture>(
       moveit_node_, facing_.prepare_action);
     executor_ = std::make_unique<TrajectoryExecutor>(this);
@@ -582,6 +633,13 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     if (!context_->snapshot(names, state_timeout_, state_max_age_, scene, error, canceled) ||
       !visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, error))
     {finish(pending, false, error); return;}
+    if (pending->backend == "facing") {
+      std::array<bool, 2> use{};
+      if (!readFacingOffsetFlags(*pending, use, error) ||
+        (use[0] && !readFacingOffset(0, pending->arm_a.tip_offset, error)) ||
+        (use[1] && !readFacingOffset(1, pending->arm_b.tip_offset, error)))
+      {finish(pending, false, error); return;}
+    }
     const bimanual_cartesian::BimanualCartesianPlanner planner;
     if (pending->optimized) {
       if (!planOptimized(pending, scene, error)) {
@@ -753,8 +811,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   }
   facing::PureAxis left_goal, right_goal;
   facing::Reference from, to;
-  const Eigen::Isometry3d left = start.getGlobalLinkTransform(pending->arm_a.tip_frame);
-  const Eigen::Isometry3d right = start.getGlobalLinkTransform(pending->arm_b.tip_frame);
+  const Eigen::Isometry3d left = pending->arm_a.controlledPose(start);
+  const Eigen::Isometry3d right = pending->arm_b.controlledPose(start);
   if (!facing::pureAxis(request.left_pointing_axis, left_goal, error) ||
     !facing::pureAxis(request.right_pointing_axis, right_goal, error) ||
     !facing::endpoints(left, right, left_goal, right_goal, request.roll, request.distance,
@@ -902,6 +960,9 @@ void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_
       else {retain(pending, error + "; plan retained. Activate the backend and call execute_pending_trajectory");}
       return;
     }
+    if (pending->backend == "facing" && !facingOffsetsReady(*pending, error)) {
+      finish(pending, false, error); return;
+    }
     const auto & first = pending->repositioning.trajectory ? pending->repositioning : pending->plan;
     if (!validatePending(*pending, first, error)) {
       finish(pending, false, pending->optimize_initial_posture ? "Start revalidation: " + error : error);
@@ -929,6 +990,81 @@ void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_
   } catch (const std::exception & ex) {executor_->cancel(); finish(pending, false, std::string("Execution exception: ") + ex.what());}
 }
 
+bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
+  const PendingPlan & pending, std::array<bool, 2> & use, std::string & error)
+{
+  const auto & client = facing_.parameters;
+  const auto canceled = [this, &pending]() {
+      return stopped_.load() || pending.handle->is_canceling() || !pending.handle->is_active();
+    };
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration<double>(execution_options_.controller_wait_timeout);
+  while (!client->wait_for_service(std::chrono::milliseconds(20))) {
+    if (canceled()) {error = "Facing offset configuration check canceled"; return false;}
+    if (std::chrono::steady_clock::now() >= deadline) {
+      error = "Facing controller parameter service unavailable: " + std::string(client->get_service_name());
+      return false;
+    }
+  }
+  auto request = std::make_shared<GetParameters::Request>();
+  for (const auto * side : facing_sides) {
+    request->names.push_back("tasks." + facing_.facing_task + ".use_" + side + "_offset");
+  }
+  auto future = client->async_send_request(request);
+  while (future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+    if (canceled() || std::chrono::steady_clock::now() >= deadline) {
+      client->remove_pending_request(future);
+      error = canceled() ? "Facing offset configuration check canceled" :
+        "Timed out reading facing controller offset parameters";
+      return false;
+    }
+  }
+  const auto response = future.get();
+  if (response->values.size() != use.size()) {
+    error = "Facing offset parameter request returned an unexpected number of values"; return false;
+  }
+  using Type = rcl_interfaces::msg::ParameterType;
+  for (std::size_t i = 0; i < use.size(); ++i) {
+    const auto & value = response->values[i];
+    if (value.type != Type::PARAMETER_BOOL && value.type != Type::PARAMETER_NOT_SET) {
+      error = request->names[i] + " must be a boolean parameter"; return false;
+    }
+    use[i] = value.type == Type::PARAMETER_BOOL && value.bool_value;
+  }
+  return true;
+}
+
+bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffset(
+  std::size_t side, std::optional<Eigen::Isometry3d> & offset, std::string & error) const
+{
+  auto & state = *facing_.offsets[side];
+  std::scoped_lock lock(state.mutex);
+  const std::string name = std::string(facing_sides[side]) + " facing offset";
+  if (!state.pose) {error = "No " + name + " received on " + state.topic; return false;}
+  const double age = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - state.received).count();
+  if (age > facing_offset_max_age_) {error = "The " + name + " on " + state.topic + " is stale"; return false;}
+  offset = state.pose;
+  return true;
+}
+
+bool PlanBimanualCartesianTrajectoryActionServer::facingOffsetsReady(
+  const PendingPlan & pending, std::string & error)
+{
+  std::array<bool, 2> use{};
+  if (!readFacingOffsetFlags(pending, use, error)) {return false;}
+  const std::array<bool, 2> planned{pending.arm_a.tip_offset.has_value(), pending.arm_b.tip_offset.has_value()};
+  for (std::size_t i = 0; i < use.size(); ++i) {
+    if (use[i] != planned[i]) {
+      error = std::string("Facing task use_") + facing_sides[i] + "_offset changed since planning; send a new goal";
+      return false;
+    }
+    std::optional<Eigen::Isometry3d> offset;
+    if (use[i] && !readFacingOffset(i, offset, error)) {return false;}
+  }
+  return true;
+}
+
 bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   const PendingPlan & pending, std::string & error)
 {
@@ -940,6 +1076,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   request->nominal_task = facing_.nominal_task;
   request->left_frame = pending.arm_a.tip_frame;
   request->right_frame = pending.arm_b.tip_frame;
+  request->use_left_offset = pending.arm_a.tip_offset.has_value();
+  request->use_right_offset = pending.arm_b.tip_offset.has_value();
   request->min_distance = pending.options.facing_min_distance;
   request->disabled_tasks = facing_.disabled_tasks;
   auto future = facing_.ready->async_send_request(request);
@@ -1138,6 +1276,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       return stopped_.load() || !execution_active_.load() ||
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
+  if (!facingOffsetsReady(*pending, error)) {return false;}
   facing::Path path;
   if (!path.init(plan.facing_path, error)) {return false;}
   std::vector<double> times;
@@ -1175,9 +1314,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
         state.setVariablePositions(names, positions);
         state.update();
       }
+      std::optional<Eigen::Isometry3d> left_offset, right_offset;
+      if ((pending->arm_a.tip_offset && !readFacingOffset(0, left_offset, error)) ||
+        (pending->arm_b.tip_offset && !readFacingOffset(1, right_offset, error))) {return false;}
       const auto rows = facing::evaluate(
-        state.getGlobalLinkTransform(pending->arm_a.tip_frame),
-        state.getGlobalLinkTransform(pending->arm_b.tip_frame), {}, {},
+        bimanual_cartesian::controlledTip(state.getGlobalLinkTransform(pending->arm_a.tip_frame), left_offset),
+        bimanual_cartesian::controlledTip(state.getGlobalLinkTransform(pending->arm_b.tip_frame), right_offset), {}, {},
         plan.facing_left_goal, plan.facing_right_goal, path.sample(s),
         pending->options.facing_min_distance);
       if (!rows.valid || !rows.roll_valid) {

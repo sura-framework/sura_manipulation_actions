@@ -23,6 +23,20 @@
 
 namespace sura_manipulation_actions::bimanual_cartesian
 {
+Eigen::Isometry3d controlledTip(
+  const Eigen::Isometry3d & tool, const std::optional<Eigen::Isometry3d> & offset,
+  Eigen::MatrixXd * jacobian)
+{
+  if (!offset) {return tool;}
+  if (jacobian) {
+    const Eigen::Vector3d shift = tool.linear() * offset->translation();
+    for (Eigen::Index i = 0; i < jacobian->cols(); ++i) {
+      jacobian->col(i).head<3>() += jacobian->col(i).tail<3>().cross(shift);
+    }
+  }
+  return tool * *offset;
+}
+
 bool InitialPostureOptions::valid() const
 {
   for (double weight : {movement_weight, joint_weight, clearance_weight}) {
@@ -523,14 +537,14 @@ public:
   {
     auto state = stateAt(q);
     Evaluation result;
-    result.arm_a = single_arm ? model_from_reference : state.getGlobalLinkTransform(arm_a_tip);
-    result.arm_b = state.getGlobalLinkTransform(arm_b_tip);
+    result.arm_a = single_arm ? model_from_reference : controlledTip(state.getGlobalLinkTransform(arm_a_tip), arm_a.tip_offset);
+    result.arm_b = controlledTip(state.getGlobalLinkTransform(arm_b_tip), arm_b.tip_offset);
     result.relative = BimanualCartesianPlanner::relativePoseInReference(
       result.arm_a, result.arm_b, model_from_reference);
     if (!jacobians) {return result;}
     result.arm_a_jacobian = Eigen::MatrixXd::Zero(6, q.size());
-    if (!single_arm) {result.arm_a_jacobian = jacobian(state, arm_a_tip, arm_a.group_name);}
-    result.arm_b_jacobian = jacobian(state, arm_b_tip, arm_b.group_name);
+    if (!single_arm) {result.arm_a_jacobian = jacobian(state, arm_a_tip, arm_a);}
+    result.arm_b_jacobian = jacobian(state, arm_b_tip, arm_b);
     const Eigen::MatrixXd & arm_b_jacobian = result.arm_b_jacobian;
     result.relative_jacobian = Eigen::MatrixXd::Zero(6, q.size());
     const Eigen::Matrix3d rotation = model_from_reference.rotation().transpose();
@@ -1013,8 +1027,8 @@ public:
           state.setVariablePosition(msg.joint_names[j], point.positions[j]);
         }
         state.update();
-        const Eigen::Isometry3d left = state.getGlobalLinkTransform(arm_a_tip);
-        const Eigen::Isometry3d right = state.getGlobalLinkTransform(arm_b_tip);
+        const Eigen::Isometry3d left = controlledTip(state.getGlobalLinkTransform(arm_a_tip), arm_a.tip_offset);
+        const Eigen::Isometry3d right = controlledTip(state.getGlobalLinkTransform(arm_b_tip), arm_b.tip_offset);
         static const Eigen::MatrixXd empty;
         const auto rows = facing::evaluate(left, right, empty, empty, left_goal, right_goal,
           facing_goal, options.facing_min_distance);
@@ -1674,8 +1688,9 @@ private:
 
   Eigen::MatrixXd jacobian(
     const moveit::core::RobotState & state, const moveit::core::LinkModel * tip,
-    const std::string & group_name) const
+    const Arm & arm) const
   {
+    const auto & group_name = arm.group_name;
     const auto * group = state.getJointModelGroup(group_name);
     Eigen::MatrixXd local;
     if (!group || group->getJointModels().empty() ||
@@ -1689,11 +1704,12 @@ private:
     const auto * reference = group->getJointModels().front()->getParentLinkModel();
     Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
     if (reference) {rotation = state.getGlobalLinkTransform(reference).rotation();}
+    const auto & tool = state.getGlobalLinkTransform(tip);
     Eigen::MatrixXd result = Eigen::MatrixXd::Zero(6, q0.size());
     if (base_offset) {
       const auto base = baseCoordinates(state.getGlobalLinkTransform(base_link));
       const auto angular_map = baseAngularVelocityMap(base);
-      const Eigen::Vector3d offset = state.getGlobalLinkTransform(tip).translation() - base.head<3>();
+      const Eigen::Vector3d offset = tool.translation() - base.head<3>();
       result.topLeftCorner<3, 3>().setIdentity();
       for (Eigen::Index axis = 0; axis < 3; ++axis) {
         result.block<3, 1>(0, axis + 3) = angular_map.col(axis).cross(offset);
@@ -1708,6 +1724,7 @@ private:
       result.col(column).head<3>() = rotation * local.col(static_cast<Eigen::Index>(i)).head<3>();
       result.col(column).tail<3>() = rotation * local.col(static_cast<Eigen::Index>(i)).tail<3>();
     }
+    controlledTip(tool, arm.tip_offset, &result);
     return result;
   }
 
@@ -1980,9 +1997,9 @@ bool validateCartesian(
       context.reference_frame == scene->getRobotModel()->getModelFrame() ?
       Eigen::Isometry3d::Identity() : recorded_start.getGlobalLinkTransform(context.reference_frame);
     const Eigen::Isometry3d recorded_arm_a = single_arm ? recorded_reference :
-      recorded_start.getGlobalLinkTransform(arm_a.tip_frame);
+      arm_a.controlledPose(recorded_start);
     const auto recorded_relative = BimanualCartesianPlanner::relativePoseInReference(
-      recorded_arm_a, recorded_start.getGlobalLinkTransform(arm_b.tip_frame), recorded_reference);
+      recorded_arm_a, arm_b.controlledPose(recorded_start), recorded_reference);
     if (context.reference_frame != plan.reference_frame ||
       (recorded_reference.matrix() - plan.model_from_reference.matrix()).norm() > 1.0e-8 ||
       (recorded_arm_a.matrix() - plan.initial_arm_a_pose.matrix()).norm() > 1.0e-8 ||
@@ -2177,8 +2194,8 @@ bool BimanualCartesianPlanner::validateRepositioningState(
     }
   }
   const double roll = std::isnan(goal.roll) ? plan.facing_start.roll : facing::wrapAngle(goal.roll);
-  if (!insidePhaseLimits(state.getGlobalLinkTransform(arm_a.tip_frame),
-      state.getGlobalLinkTransform(arm_b.tip_frame), plan.facing_left_goal, plan.facing_right_goal,
+  if (!insidePhaseLimits(arm_a.controlledPose(state),
+      arm_b.controlledPose(state), plan.facing_left_goal, plan.facing_right_goal,
       roll, plan.facing_phases, options, error)) {return false;}
   if (scene->isStateColliding(state)) {error = "Measured posture intersects the planning scene"; return false;}
   return true;

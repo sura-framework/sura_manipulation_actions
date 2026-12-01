@@ -100,7 +100,7 @@ add_executable(plan_bimanual_cartesian_trajectory_action_server
 target_include_directories(plan_bimanual_cartesian_trajectory_action_server PRIVATE include)
 ament_target_dependencies(plan_bimanual_cartesian_trajectory_action_server
   controller_manager_msgs control_msgs geometry_msgs moveit_core moveit_msgs moveit_ros_planning
-  nav_msgs rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs tf2 tf2_ros
+  nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs tf2 tf2_ros
   trajectory_msgs visualization_msgs)
 target_link_libraries(plan_bimanual_cartesian_trajectory_action_server
   bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")
@@ -255,7 +255,7 @@ if(BUILD_TESTING)
   target_include_directories(test_bimanual_cartesian_action_server PRIVATE include)
   ament_target_dependencies(test_bimanual_cartesian_action_server
     controller_manager_msgs control_msgs geometry_msgs lifecycle_msgs moveit_core moveit_msgs
-    moveit_ros_planning nav_msgs rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs
+    moveit_ros_planning nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs
     tf2 tf2_ros trajectory_msgs visualization_msgs)
   target_link_libraries(test_bimanual_cartesian_action_server
     bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")

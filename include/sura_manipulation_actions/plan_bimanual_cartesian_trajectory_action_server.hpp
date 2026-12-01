@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -8,6 +10,8 @@
 #include <thread>
 
 #include "controller_manager_msgs/srv/list_controllers.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "rcl_interfaces/srv/get_parameters.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -38,10 +42,20 @@ public:
 private:
   enum class Stage {Idle, Planning, Pending, Executing};
   // Facing backend: the task-priority facing task and robot_nominal as secondary task.
+  struct FacingOffset
+  {
+    std::string topic;
+    std::mutex mutex;
+    std::optional<Eigen::Isometry3d> pose;
+    std::chrono::steady_clock::time_point received;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr subscription;
+  };
   struct FacingEndpoint
   {
     std::string facing_task, nominal_task, reference_topic, nominal_topic, check_action, ready_service;
-    std::string prepare_action;
+    std::string prepare_action, controller_node;
+    rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr parameters;
+    std::array<std::shared_ptr<FacingOffset>, 2> offsets;
     rclcpp_action::Client<sura_manipulation_actions::action::PrepareCartesianPosture>::SharedPtr preparer;
     std::vector<std::string> disabled_tasks;
     rclcpp::Publisher<sura_manipulation_actions::msg::FacingReference>::SharedPtr reference;
@@ -91,6 +105,11 @@ private:
   bool streamFacing(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     std::string & error, planning_scene::PlanningScenePtr * settled_scene = nullptr);
+  bool readFacingOffsetFlags(
+    const PendingPlan & pending, std::array<bool, 2> & use, std::string & error);
+  bool readFacingOffset(
+    std::size_t side, std::optional<Eigen::Isometry3d> & offset, std::string & error) const;
+  bool facingOffsetsReady(const PendingPlan & pending, std::string & error);
   bool facingTasksReady(const PendingPlan & pending, std::string & error);
   // Planned joints plus the constant measured base, as streamed to robot_nominal.
   bool wholeBodyNominal(
@@ -130,7 +149,7 @@ private:
   double goal_time_tolerance_{0.5};
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
   double facing_max_linear_velocity_{0.3}, facing_max_angular_velocity_{1.0};
-  double facing_prepare_timeout_{120.0};
+  double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};
   double stpik_timeout_{35.0};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
