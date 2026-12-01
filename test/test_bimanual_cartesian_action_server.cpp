@@ -716,6 +716,8 @@ TEST_F(CartesianActionServerTest, FacingExecutionStopsWhenTheMeasuredFacingLeave
   ASSERT_TRUE(finished.result);
   EXPECT_FALSE(finished.result->success);
   EXPECT_NE(finished.result->message.find("path tracking"), std::string::npos) << finished.result->message;
+  EXPECT_NE(finished.result->message.find("distance error"), std::string::npos) << finished.result->message;
+  EXPECT_NE(finished.result->message.find("(limit "), std::string::npos) << finished.result->message;
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !references_.empty() && references_.back().distance_rate == 0.0 &&

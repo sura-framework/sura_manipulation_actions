@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <iomanip>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -1185,10 +1186,29 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       tracking = rows.error;
       return true;
     };
+  const auto limits = [&](const std::vector<double> & base, double s) {
+      return facing::Vector6(ramp.apply(
+        facing::Vector6(Eigen::Map<const facing::Vector6>(base.data())), path.sample(s).distance, s, 5));
+    };
   const auto within = [&](const facing::Vector6 & value, const std::vector<double> & base, double s) {
-      const auto tolerance = ramp.apply(
-        facing::Vector6(Eigen::Map<const facing::Vector6>(base.data())), path.sample(s).distance, s, 5);
-      return (value.cwiseAbs().array() <= tolerance.array()).all();
+      return (value.cwiseAbs().array() <= limits(base, s).array()).all();
+    };
+  // Names the rows over their limit so that a failed execution can be diagnosed from the result.
+  const auto violations = [&](const facing::Vector6 & value, const std::vector<double> & base,
+      double s, double elapsed) {
+      static constexpr const char * rows[] = {
+        "left pointing 1", "left pointing 2", "right pointing 1", "right pointing 2", "roll", "distance"};
+      const auto limit = limits(base, s);
+      std::ostringstream out;
+      out << std::fixed << std::setprecision(4);
+      for (int i = 0; i < 6; ++i) {
+        if (!(std::abs(value[i]) <= limit[i])) {
+          out << (out.tellp() > 0 ? ", " : ": ") << rows[i] << " error " << value[i] <<
+            " (limit " << limit[i] << ")";
+        }
+      }
+      out << std::setprecision(2) << " at t=" << elapsed << " of " << duration << " s";
+      return out.str();
     };
   // Both references of one tick share the progress, the stamp and the stop condition.
   const auto publish = [&](double elapsed, const rclcpp::Time & stamp, bool moving) {
@@ -1236,10 +1256,14 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       }
       if (!holding && elapsed >= duration) {holding = true; hold_stamp = time;}
       if (elapsed < duration && !within(tracking, facing_path_tolerance_, s)) {
-        error = "Facing path tracking tolerance violated"; break;
+        error = "Facing path tracking tolerance violated" +
+          violations(tracking, facing_path_tolerance_, s, elapsed);
+        break;
       }
       if (elapsed > duration + goal_time_tolerance_) {
-        error = "Facing goal tracking tolerance timed out"; break;
+        error = "Facing goal tracking tolerance timed out" +
+          violations(tracking, facing_goal_tolerance_, s, elapsed);
+        break;
       }
       if (std::chrono::steady_clock::now() >= next_feedback) {
         auto output = std::make_shared<Action::Feedback>();
