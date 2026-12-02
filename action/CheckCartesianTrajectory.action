@@ -25,6 +25,8 @@ LocalPrediction prediction
 FacingPath facing_path
 float64[] nominal_progress
 bool[] nominal_activation
+# Enable the selected facing task and robot_nominal in the isolated simulation only.
+bool simulate_tasks_enabled false
 ---
 uint8 SUCCESS=0
 uint8 FAIL=1

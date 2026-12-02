@@ -77,8 +77,8 @@ private:
     // Whole trajectory optimized by the controller (robot_nominal knots, no quintic timing).
     bool optimized{false};
     bool optimize_initial_posture{false};
+    bool stpik_validated{false};
     std::string initial_posture_summary;
-    bimanual_cartesian::PlannedTrajectory repositioning;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
     bimanual_cartesian::PlannedTrajectory plan;
     CartesianViews views;
@@ -103,10 +103,9 @@ private:
     std::string & error);
   void executePlan(const std::shared_ptr<PendingPlan> & pending);
   void executeFacingPlan(const std::shared_ptr<PendingPlan> & pending);
-  bool repositionAndReplan(const std::shared_ptr<PendingPlan> & pending, std::string & error);
   bool streamFacing(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-    std::string & error, planning_scene::PlanningScenePtr * settled_scene = nullptr);
+    std::string & error);
   bool readFacingParameters(
     const PendingPlan & pending, const std::vector<std::string> & names,
     std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error);
@@ -125,7 +124,8 @@ private:
   bool checkFacingStpik(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     bool & retryable, std::string & error,
-    std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt);
+    std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt,
+    bool simulate_tasks_enabled = false);
   bool backendReady(const PendingPlan & pending, std::string & error);
   bool validatePending(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
@@ -157,6 +157,7 @@ private:
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
   double facing_max_linear_velocity_{0.3}, facing_max_angular_velocity_{1.0};
   double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};
+  std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
   double posture_stpik_budget_{60.0};
   bool explicit_joint_buffer_{false}, explicit_clearance_buffer_{false};

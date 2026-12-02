@@ -57,6 +57,11 @@ Mantén la publicación de los offsets durante la planificación y la ejecución
 trayectoria y el seguimiento mide los puntos con los offsets recientes. Un
 offset activo ausente o caducado impide continuar. Si cambia un flag entre
 la planificación y la ejecución, envía un nuevo goal.
+En un plan aprobado por STPIK durante la búsqueda de postura inicial, el
+servidor también comprueba cuánto ha cambiado cada offset antes de publicar
+referencias. `facing.offset_replan_tolerance` admite por defecto 0.002 m de
+traslación y 0.02 rad de rotación. Si se supera alguno de esos valores,
+envía un nuevo goal.
 
 ## Goal y restricciones
 
@@ -116,8 +121,8 @@ Selecciona el backend `facing` y marca **Optimize initial posture** en RQT o **O
 1. El planificador evalúa primero la postura medida. Prueba también desplazamientos hacia el interior de los límites, muestras deterministas y posturas obtenidas del final de la fase de orientación. Cada candidata debe poder alcanzarse mediante un tramo articular y completar desde ahí el recorrido de facing con el planificador local.
 2. El tramo articular usa una conexión directa o RRT-Connect. En todo el tramo se comprueban los límites articulares, las colisiones y los límites de la fase de orientación. La banda de distancia se calcula a partir de la distancia medida y la solicitada para esa fase, con `planning.facing_phase_distance_margin` y el máximo `planning.facing_phase_max_distance`. Los márgenes de apuntamiento y roll se calculan desde la configuración medida hacia el objetivo. Estas restricciones se aplican al reposicionamiento aunque se haya desactivado la fase de orientación de la trayectoria de facing. Son la protección de un objeto entre las herramientas que no esté modelado.
 3. El coste suma el desplazamiento cuadrático de la postura candidata, normalizado por el rango de cada articulación, y dos penalizaciones cuadráticas por entrar en los márgenes de seguridad. Se usan los márgenes mínimos de ambos tramos, incluido el inicio medido. En los modos de Task Priority, las penalizaciones se miden desde los umbrales de activación de la geometría y los límites articulares. La propuesta y el resultado indican el coste medido, el coste seleccionado, el mayor desplazamiento articular y los márgenes mínimos. Un coste medido infinito indica que no se obtuvo un plan completo desde esa postura. A igualdad de coste se conserva la postura medida.
-4. Antes de publicar, STPIK comprueba las candidatas en orden de coste con el reposicionamiento y el recorrido de facing unidos en una sola trayectoria. Se publica la primera candidata aprobada. Si fallan todas, el resultado incluye el diagnóstico de cada una. RViz muestra ambos tramos en una sola vista. Al pedir ejecución, el servidor comprueba de nuevo el inicio y la escena, valida el reposicionamiento con STPIK y publica las referencias de facing derivadas por cinemática directa y de `robot_nominal` con máscara de brazos. El tramo usa los factores de velocidad y aceleración del goal. Durante el movimiento se comprueban también los márgenes de orientación, los límites articulares y las colisiones de la postura observada.
-5. Tras alcanzar las tolerancias de llegada `execution.facing_goal_tolerance`, el servidor vuelve a planificar desde la postura medida, actualiza la vista de RViz y valida y ejecuta la trayectoria de facing. Si gana la postura medida, pasa directamente a validar y ejecutar su plan de facing. Con `execute: true` la secuencia arranca al publicar la propuesta. Ante cancelación o fallo, se detiene el avance de las referencias y se informa de la etapa.
+4. Antes de publicar, STPIK comprueba las candidatas en orden de coste con el reposicionamiento y el recorrido de facing unidos en una trayectoria. La simulación habilita facing y `robot_nominal` en su copia de la jerarquía y conserva los offsets capturados. RViz muestra la primera trayectoria aprobada. Si fallan todas, el resultado incluye el diagnóstico de cada una.
+5. Al ejecutar, el servidor comprueba la jerarquía activa, el inicio medido, la escena y los offsets. Si cambia el inicio o se supera la tolerancia de offsets, pide un nuevo goal. Con esas comprobaciones superadas, publica la trayectoria ya aprobada como un flujo continuo de referencias de facing y `robot_nominal` con máscara de brazos. El reposicionamiento usa la cinemática directa de los puntos controlados, las tolerancias de seguimiento base y los límites de la fase de orientación. El servidor comprueba los límites de fase, los límites articulares y las colisiones de la postura observada durante este tramo. La tolerancia de llegada se aplica al final del recorrido de facing. Con `execute: true` las comprobaciones de ejecución empiezan al publicar la propuesta. Ante cancelación o fallo, ambas referencias quedan en reposo.
 
 Los parámetros están en los YAML de simulación y robot real. `planning.initial_posture.candidates` (24) incluye la postura medida. `planning.initial_posture.budget` (30 s) limita toda la búsqueda y `planning_time` acota el cálculo de cada plan de facing. Los pesos `movement_weight`, `joint_weight` y `clearance_weight` son 0.05, 1.0 y 1.0. Los márgenes `joint_buffer` y `clearance_buffer` son 0.20 en las unidades de la articulación y 0.06 m, respectivamente. Todos se configuran bajo `planning.initial_posture`.
 
@@ -322,7 +327,7 @@ La validación geométrica tiene resolución numérica finita, no constituye una
 
 ## Pruebas
 
-Las suites C++ cubren la geometría compartida (jacobiano por diferencias finitas y feedforward), el planner de facing (error inicial cero, roll, rechazos, base fija, revalidación), el servidor, la tarea (`FacingReference` y caducidad) y la simulación STPIK. Las pruebas de postura inicial cubren la selección por coste, los límites durante el reposicionamiento, la replanificación desde el estado medido y la cancelación. Desde la raíz del workspace:
+Las suites C++ cubren la geometría compartida (jacobiano por diferencias finitas y feedforward), el planner de facing (error inicial cero, roll, rechazos, base fija, revalidación), el servidor, la tarea (`FacingReference` y caducidad) y la simulación STPIK. Las pruebas de postura inicial cubren la selección por coste, los límites durante el reposicionamiento, la ejecución continua, los cambios de estado inicial y offsets, y la cancelación. Desde la raíz del workspace:
 
 ```bash
 cd /home/salva/sura_ws_new_new
@@ -339,7 +344,7 @@ Se elige por goal (`execution_backend:=facing`) o como valor del servidor; el va
 - `robot_nominal` habilitada y con prioridad por debajo de la de facing.
 - `left_pose`, `right_pose` y `bimanual_joint_trajectory` deshabilitadas. Las tareas de pose de las puntas no intervienen ni en la simulación ni en la ejecución.
 
-Secuencia, igual que el backend de pose de un brazo: comprobación, STPIK y, cada 10 ms con el reloj ROS, publicación de las dos referencias en el mismo progreso `s(t)`:
+El servidor comprueba la jerarquía y el estado inicial. Con `use_stpik`, simula el seguimiento antes de ejecutar o durante la planificación si se optimiza la postura inicial. Durante la ejecución publica las dos referencias cada 10 ms con el reloj ROS, usando el mismo progreso `s(t)`.
 
 - `.../tasks/EndEffectors_Facing/facing_reference`, con feedforward `dref/ds · ds/dt`.
 - `.../tasks/robot_nominal/reference`, con las articulaciones y velocidades planificadas y la máscara `activation` que anula las seis filas de base. Con la base anulada, `robot_nominal` solo sigue los brazos y no reapunta `base_pose`.

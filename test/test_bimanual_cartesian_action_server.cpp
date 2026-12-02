@@ -12,6 +12,7 @@
 #include <set>
 #include <thread>
 
+#include "builtin_interfaces/msg/time.hpp"
 #include "controller_manager_msgs/srv/switch_controller.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
 #include "moveit_msgs/msg/display_trajectory.hpp"
@@ -19,6 +20,7 @@
 #include "sura_manipulation_actions/msg/facing_reference.hpp"
 #include "sura_manipulation_actions/msg/robot_nominal_reference.hpp"
 #include "sura_manipulation_actions/base_trajectory_sampling.hpp"
+#include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include "sura_manipulation_actions/action/prepare_cartesian_posture.hpp"
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
@@ -308,10 +310,9 @@ protected:
         std::lock_guard<std::mutex> lock(observation_mutex_);
         nominals_.push_back(*message);
         if (!follow_nominal_.load()) {return;}
-        const double offset = stpik_checks_.load() == 2 ? settled_offset_.load() : 0.0;
         for (std::size_t i = 0; i < message->joint_names.size(); ++i) {
           (message->joint_names[i] == "left_joint" ? left_position_ : right_position_)
-          .store(message->positions[i] + offset);
+          .store(message->positions[i]);
         }
       });
     const auto qos = rclcpp::QoS(1).reliable().transient_local();
@@ -436,7 +437,6 @@ protected:
   std::atomic_int stpik_checks_{0};
   std::atomic_int rejected_stpik_checks_{0};
   std::atomic_bool safety_available_{true};
-  std::atomic<double> settled_offset_{0.0};
   bool local_seed_failed_ = false;
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
@@ -480,6 +480,32 @@ protected:
     right_position_.store(0.35);
     CartesianActionServerTest::SetUp();
   }
+
+  rclcpp::TimerBase::SharedPtr publishOffsets()
+  {
+    use_left_offset_.store(true);
+    use_right_offset_.store(true);
+    const auto topic = ns_ + "/controller/task_priority/tasks/EndEffectors_Facing/";
+    const auto left = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
+      topic + "left_offset", rclcpp::QoS(1).reliable());
+    const auto right = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
+      topic + "right_offset", rclcpp::QoS(1).reliable());
+    return fake_->create_wall_timer(std::chrono::milliseconds(20), [this, left, right]() {
+      if (left->get_subscription_count() == 0 || right->get_subscription_count() == 0) {return;}
+      geometry_msgs::msg::PoseStamped offset;
+      offset.pose.orientation.w = 1.0;
+      offset.header.frame_id = "left_tip";
+      offset.pose.position.x = left_offset_.load();
+      left->publish(offset);
+      offset.header.frame_id = "right_tip";
+      offset.pose.position.x = -0.02;
+      right->publish(offset);
+      ++offset_samples_;
+    });
+  }
+
+  std::atomic<double> left_offset_{0.01};
+  std::atomic_int offset_samples_{0};
 };
 
 TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoalPending)
@@ -737,7 +763,6 @@ TEST_F(CartesianActionServerTest, FacingBackendStreamsFacingAndArmsOnlyNominalBy
 {
   auto request = goal(true);
   request.execution_backend = "facing";
-  request.use_stpik = false;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -763,6 +788,8 @@ TEST_F(CartesianActionServerTest, FacingBackendStreamsFacingAndArmsOnlyNominalBy
   }));
   EXPECT_EQ(backend_requests_.load(), 0);
   std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(checked_.size(), 1U);
+  EXPECT_FALSE(checked_.front().simulate_tasks_enabled);
   EXPECT_NEAR(references_.front().distance, 2.0, 1e-6);
   bool fed_forward = false;
   for (std::size_t i = 1; i < references_.size(); ++i) {
@@ -922,10 +949,14 @@ TEST_F(CartesianActionServerTest, InitialPostureRequiresFacingAndStpikAndExclude
   EXPECT_EQ(stpik_checks_.load(), 0);
 }
 
-TEST_F(InitialPostureActionServerTest, PendingInitialPostureRepositionsThenReplansFromMeasuredState)
+TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOffsets)
 {
+  const auto offsets = publishOffsets();
+  ASSERT_TRUE(waitUntil([this]() {return offset_samples_.load() >= 3;}));
   auto request = initialPostureGoal();
-  settled_offset_.store(0.0004);
+  request.distance -= 0.03;
+  request.tolerance_ramp = 0.5;
+  facing_ready_.store(false);
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -934,48 +965,122 @@ TEST_F(InitialPostureActionServerTest, PendingInitialPostureRepositionsThenRepla
   EXPECT_EQ(stpik_checks_.load(), 1);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    return !published_.points.empty();
+    return !published_.points.empty() && !path_view_.poses.empty();
   }));
+  builtin_interfaces::msg::Time preview_stamp;
   {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    ASSERT_FALSE(published_.points.empty());
+    preview_stamp = published_.header.stamp;
+    ASSERT_EQ(checked_.size(), 1U);
+    const auto & check = checked_.front();
+    EXPECT_TRUE(check.simulate_tasks_enabled);
+    EXPECT_EQ(check.nominal_activation,
+      (std::vector<bool>{false, false, false, false, false, false, true, true}));
+    EXPECT_EQ(published_.joint_names, check.nominal_joints.joint_names);
+    EXPECT_EQ(published_.points, check.nominal_joints.points);
     EXPECT_NEAR(published_.points.front().positions.front(), 0.35, 1e-8);
+    EXPECT_NEAR(path_view_.poses.front().pose.position.x, -0.64, 1e-9);
+    ASSERT_FALSE(check.facing_path.points.empty());
+    EXPECT_NEAR(check.facing_path.points.front().distance, 1.97, 1e-9);
+    const double split = check.facing_path.ramp_start_progress;
+    ASSERT_GT(split, 0.0);
+    ASSERT_LT(split, 1.0);
+    const auto ramp = facing::rampFromMessage(check.facing_path);
+    EXPECT_DOUBLE_EQ(ramp.apply(0.01, ramp.near_distance, split / 2.0), 0.01);
+    EXPECT_GT(ramp.apply(0.01, ramp.near_distance, split), 0.01);
+    const auto junction = std::find(check.nominal_progress.begin(), check.nominal_progress.end(), split);
+    ASSERT_NE(junction, check.nominal_progress.end());
+    const auto i = junction - check.nominal_progress.begin();
+    const auto & joint_point = check.nominal_joints.points[i];
+    EXPECT_NEAR(joint_point.positions.front(), 0.34, 1e-8);
+    EXPECT_EQ(joint_point.velocities, (std::vector<double>{0.0, 0.0}));
+    EXPECT_EQ(joint_point.accelerations, (std::vector<double>{0.0, 0.0}));
+    const auto knot = std::find_if(check.facing_path.points.begin(), check.facing_path.points.end(),
+      [split](const auto & point) {return point.progress == split;});
+    ASSERT_NE(knot, check.facing_path.points.end());
+    EXPECT_NEAR(knot->distance, 1.97, 1e-9);
     EXPECT_TRUE(nominals_.empty());
     EXPECT_TRUE(references_.empty());
   }
+  facing_ready_.store(true);
   const auto response = trigger(execute_);
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->success) << response->message;
-  ASSERT_TRUE(waitUntil([this]() {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    return std::find(stages_.begin(), stages_.end(), "tracking_facing") != stages_.end();
-  }));
-  {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    ASSERT_EQ(checked_.size(), 3U);
-    const auto & before = checked_[1];
-    const auto & after = checked_[2];
-    for (const auto * check : {&before, &after}) {
-      EXPECT_EQ(check->nominal_activation,
-        (std::vector<bool>{false, false, false, false, false, false, true, true}));
-    }
-    EXPECT_NEAR(before.nominal_joints.points.front().positions.front(), 0.35, 1e-8);
-    const double intended = before.nominal_joints.points.back().positions.front();
-    EXPECT_NEAR(intended, 0.34, 1e-8);
-    EXPECT_NEAR(after.nominal_joints.points.front().positions.front(), intended + 0.0004, 1e-6);
-    EXPECT_NEAR(after.facing_path.points.back().distance, request.distance, 1e-8);
-    const auto check_posture = std::find(stages_.begin(), stages_.end(), "stpik_initial_posture");
-    const auto moving = std::find(check_posture, stages_.end(), "repositioning_initial_posture");
-    const auto replanning = std::find(moving, stages_.end(), "replanning_from_measured_posture");
-    const auto check_facing = std::find(replanning, stages_.end(), "stpik_check");
-    EXPECT_NE(std::find(check_facing, stages_.end(), "tracking_facing"), stages_.end());
-  }
   ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   const auto finished = result.get();
   ASSERT_TRUE(finished.result);
-  EXPECT_TRUE(finished.result->success) << finished.result->message;
+  ASSERT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_NE(finished.result->message.find("Measured cost"), std::string::npos);
   EXPECT_NE(finished.result->message.find("minimum clearance"), std::string::npos);
+  ASSERT_FALSE(finished.result->right_path.poses.empty());
+  EXPECT_NEAR(finished.result->right_path.poses.front().pose.position.x, 1.33, 1e-9);
+  ASSERT_TRUE(waitUntil([this, &request]() {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    return !references_.empty() && std::abs(references_.back().distance - request.distance) < 1e-9;
+  }));
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(checked_.size(), 1U);
+  EXPECT_EQ(published_.header.stamp, preview_stamp);
+  EXPECT_EQ(finished.result->joint_trajectory.points, checked_.front().nominal_joints.points);
+  EXPECT_EQ(finished.result->nominal_progress, checked_.front().nominal_progress);
+  EXPECT_EQ(finished.result->facing_path, checked_.front().facing_path);
+  ASSERT_TRUE(readiness_request_);
+  EXPECT_TRUE(readiness_request_->use_left_offset);
+  EXPECT_TRUE(readiness_request_->use_right_offset);
+  EXPECT_NEAR(references_.front().distance, 1.97, 1e-9);
+  ASSERT_FALSE(nominals_.empty());
+  EXPECT_NEAR(nominals_.front().positions.front(), 0.35, 1e-6);
+  EXPECT_EQ(std::find(stages_.begin(), stages_.end(), "stpik_check"), stages_.end());
+  EXPECT_EQ(std::find(stages_.begin(), stages_.end(), "replanning_from_measured_posture"), stages_.end());
+}
+
+TEST_F(InitialPostureActionServerTest, RejectsAChangedStartBeforeStreaming)
+{
+  auto handle = sendGoal(initialPostureGoal());
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
+  left_position_.store(0.36);
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto response = trigger(execute_);
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->success);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto finished = result.get();
+  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_TRUE(finished.result);
+  EXPECT_EQ(finished.result->message.find("Plan obsolete: initial joint moved"), 0U);
+  EXPECT_EQ(stpik_checks_.load(), 1);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_TRUE(nominals_.empty());
+  EXPECT_TRUE(references_.empty());
+}
+
+TEST_F(InitialPostureActionServerTest, RejectsAChangedOffsetBeforeStreaming)
+{
+  const auto offsets = publishOffsets();
+  ASSERT_TRUE(waitUntil([this]() {return offset_samples_.load() >= 3;}));
+  auto request = initialPostureGoal();
+  request.distance -= 0.03;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
+  left_offset_.store(0.013);
+  const int previous = offset_samples_.load();
+  ASSERT_TRUE(waitUntil([this, previous]() {return offset_samples_.load() >= previous + 3;}));
+  const auto response = trigger(execute_);
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->success);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+  const auto finished = result.get();
+  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
+  ASSERT_TRUE(finished.result);
+  EXPECT_EQ(finished.result->message.find("Plan obsolete: facing offset changed; send a new goal"), 0U);
+  EXPECT_EQ(stpik_checks_.load(), 1);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_TRUE(nominals_.empty());
+  EXPECT_TRUE(references_.empty());
 }
 
 TEST_F(InitialPostureActionServerTest, PublishesSecondCandidateWhenBestFailsStpik)
@@ -994,8 +1099,10 @@ TEST_F(InitialPostureActionServerTest, PublishesSecondCandidateWhenBestFailsStpi
   const auto & measured = checked_[1];
   ASSERT_EQ(combined.nominal_progress.size(), combined.nominal_joints.points.size());
   ASSERT_GE(combined.nominal_progress.size(), 3U);
-  const auto seconds = [](const auto & point) {return rclcpp::Duration(point.time_from_start).seconds();};
-  const double total = seconds(combined.nominal_joints.points.back());
+  EXPECT_TRUE(combined.simulate_tasks_enabled);
+  EXPECT_TRUE(measured.simulate_tasks_enabled);
+  EXPECT_GT(combined.facing_path.ramp_start_progress, 0.0);
+  EXPECT_DOUBLE_EQ(measured.facing_path.ramp_start_progress, 0.0);
   const auto joint = std::find(combined.nominal_joints.joint_names.begin(),
     combined.nominal_joints.joint_names.end(), "left_joint");
   ASSERT_NE(joint, combined.nominal_joints.joint_names.end());
@@ -1006,7 +1113,6 @@ TEST_F(InitialPostureActionServerTest, PublishesSecondCandidateWhenBestFailsStpi
   EXPECT_DOUBLE_EQ(combined.nominal_progress.back(), 1.0);
   for (std::size_t i = 1; i < combined.nominal_progress.size(); ++i) {
     EXPECT_GT(combined.nominal_progress[i], combined.nominal_progress[i - 1]);
-    EXPECT_NEAR(combined.nominal_progress[i], seconds(combined.nominal_joints.points[i]) / total, 1e-9);
   }
   const auto & knots = combined.facing_path.points;
   ASSERT_GE(knots.size(), 3U);
@@ -1066,10 +1172,10 @@ TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTra
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_NE(finished.result->message.find("measured posture selected"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 2);
+  EXPECT_EQ(stpik_checks_.load(), 1);
 }
 
-TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsAtRestBeforeReplanning)
+TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsAtRest)
 {
   auto request = initialPostureGoal(true);
   request.velocity_scaling = request.acceleration_scaling = 0.02;
@@ -1086,8 +1192,8 @@ TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsA
   const auto finished = result.get();
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
   ASSERT_TRUE(finished.result);
-  EXPECT_NE(finished.result->message.find("Initial posture repositioning"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 2);
+  EXPECT_NE(finished.result->message.find("Facing execution canceled"), std::string::npos);
+  EXPECT_EQ(stpik_checks_.load(), 1);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !references_.empty() && references_.back().distance_rate == 0.0 &&

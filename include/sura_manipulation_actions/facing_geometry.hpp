@@ -46,18 +46,21 @@ struct ToleranceRamp
   double far_distance = 0.3;
   double max_tolerance = 0.5;
   double final_window = 0.1;
+  double start_progress = 0.0;
 
   bool valid() const
   {
     return std::isfinite(ramp) && ramp >= 0.0 && ramp <= 1.0 && std::isfinite(near_distance) &&
            std::isfinite(far_distance) && near_distance >= 0.0 && far_distance > near_distance &&
            std::isfinite(max_tolerance) && max_tolerance > 0.0 && std::isfinite(final_window) &&
-           final_window >= 0.0 && final_window <= 1.0;
+           final_window >= 0.0 && final_window <= 1.0 && std::isfinite(start_progress) &&
+           start_progress >= 0.0 && start_progress < 1.0;
   }
 
   double apply(double base, double distance, double progress) const
   {
-    if (!(ramp > 0.0)) {return base;}
+    if (!(ramp > 0.0) || progress < start_progress) {return base;}
+    progress = (progress - start_progress) / (1.0 - start_progress);
     double w = std::clamp((far_distance - distance) / (far_distance - near_distance), 0.0, 1.0);
     if (final_window > 0.0) {w *= std::clamp((1.0 - progress) / final_window, 0.0, 1.0);}
     return std::max(base, std::min(base * (1.0 + 99.0 * ramp * w), max_tolerance));

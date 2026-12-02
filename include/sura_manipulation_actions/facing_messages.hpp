@@ -29,6 +29,7 @@ inline msg::FacingPath toMessage(
   message.ramp_far_distance = ramp.far_distance;
   message.ramp_max_tolerance = ramp.max_tolerance;
   message.ramp_final_window = ramp.final_window;
+  message.ramp_start_progress = ramp.start_progress;
   message.left_goal_axis = toMessage(left_goal.vector());
   message.right_goal_axis = toMessage(right_goal.vector());
   for (const auto & knot : knots) {
@@ -46,7 +47,7 @@ inline msg::FacingPath toMessage(
 inline ToleranceRamp rampFromMessage(const msg::FacingPath & message)
 {
   return {message.tolerance_ramp, message.ramp_near_distance, message.ramp_far_distance,
-    message.ramp_max_tolerance, message.ramp_final_window};
+    message.ramp_max_tolerance, message.ramp_final_window, message.ramp_start_progress};
 }
 
 inline bool fromMessage(

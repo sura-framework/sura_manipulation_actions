@@ -203,6 +203,8 @@ struct PlannedTrajectory
   std::vector<facing::Knot> facing_path;
   msg::FacingPhases facing_phases;
   bool facing_repositioning = false;
+  double repositioning_end_progress = 0.0;
+  msg::FacingPhases repositioning_phases;
 };
 
 struct InitialPostureProposal
