@@ -6,8 +6,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "controller_manager_msgs/srv/list_controllers.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -105,6 +107,10 @@ private:
   bool streamFacing(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     std::string & error, planning_scene::PlanningScenePtr * settled_scene = nullptr);
+  bool readFacingParameters(
+    const PendingPlan & pending, const std::vector<std::string> & names,
+    std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error);
+  bool readControllerSafety(PendingPlan & pending, std::string & error);
   bool readFacingOffsetFlags(
     const PendingPlan & pending, std::array<bool, 2> & use, std::string & error);
   bool readFacingOffset(
@@ -118,7 +124,8 @@ private:
     trajectory_msgs::msg::MultiDOFJointTrajectory & base, std::string & error) const;
   bool checkFacingStpik(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-    bool & retryable, std::string & error);
+    bool & retryable, std::string & error,
+    std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt);
   bool backendReady(const PendingPlan & pending, std::string & error);
   bool validatePending(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
@@ -151,6 +158,8 @@ private:
   double facing_max_linear_velocity_{0.3}, facing_max_angular_velocity_{1.0};
   double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};
   double stpik_timeout_{35.0};
+  double posture_stpik_budget_{60.0};
+  bool explicit_joint_buffer_{false}, explicit_clearance_buffer_{false};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
   bimanual_cartesian::InitialPostureOptions initial_posture_options_;

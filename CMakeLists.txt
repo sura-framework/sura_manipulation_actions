@@ -85,6 +85,7 @@ ament_target_dependencies(trajectory_execution control_msgs rclcpp rclcpp_action
 
 add_library(bimanual_cartesian_planning STATIC
   src/bimanual_cartesian_planner.cpp
+  src/controller_collision_model.cpp
   src/cartesian_trajectory_timing.cpp
   src/cartesian_moveit_context.cpp
   src/cartesian_trajectory_visualization.cpp
@@ -240,6 +241,10 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_bimanual_cartesian_planner
     geometry_msgs moveit_core moveit_msgs moveit_ros_planning shape_msgs srdfdom trajectory_msgs urdf)
   target_link_libraries(test_bimanual_cartesian_planner bimanual_cartesian_planning)
+  ament_add_gtest(test_controller_collision_model test/test_controller_collision_model.cpp)
+  target_include_directories(test_controller_collision_model PRIVATE include)
+  ament_target_dependencies(test_controller_collision_model moveit_core srdfdom urdf)
+  target_link_libraries(test_controller_collision_model bimanual_cartesian_planning)
   ament_add_gtest(test_base_trajectory_sampling test/test_base_trajectory_sampling.cpp)
   target_include_directories(test_base_trajectory_sampling PRIVATE include)
   ament_target_dependencies(test_base_trajectory_sampling geometry_msgs trajectory_msgs)

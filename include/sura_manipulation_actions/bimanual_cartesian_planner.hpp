@@ -8,6 +8,7 @@
 
 #include <Eigen/Geometry>
 
+#include "sura_manipulation_actions/controller_collision_model.hpp"
 #include "sura_manipulation_actions/facing_geometry.hpp"
 #include "sura_manipulation_actions/msg/facing_phases.hpp"
 
@@ -149,6 +150,12 @@ struct Options
   double orientation_epsilon = 1.0e-6;
   bool optimize_trajectory = true;
   std::map<std::string, std::pair<double, double>> tightened_limits;
+  std::string self_collision_model = "controller";
+  ControllerCollisionModel controller_collision;
+  std::map<std::string, std::pair<double, double>> tp_joint_limits;
+  double tp_joint_alpha = 0.0;
+  double tp_joint_delta = 0.0;
+  double tp_activation_buffer = 0.005;
   std::map<std::string, double> nominal_positions;
   std::string base_joint_name = "world_joint";
   std::string base_frame = "cirtesub/base_link";
@@ -166,6 +173,7 @@ struct InitialPostureOptions
   double clearance_buffer = 0.06;
   double budget = 30.0;
   int candidates = 24;
+  int stpik_candidates = 3;
 
   bool valid() const;
 };
@@ -199,13 +207,21 @@ struct PlannedTrajectory
 
 struct InitialPostureProposal
 {
+  struct Candidate
+  {
+    PlannedTrajectory facing, repositioning;
+    double cost, largest_joint_move, minimum_joint_margin, minimum_clearance;
+  };
+
   PlannedTrajectory facing, repositioning;
   double measured_cost = std::numeric_limits<double>::infinity();
   double proposed_cost = std::numeric_limits<double>::infinity();
   double largest_joint_move = 0.0;
   double minimum_joint_margin = std::numeric_limits<double>::infinity();
   double minimum_clearance = std::numeric_limits<double>::infinity();
+  std::vector<Candidate> alternatives;
 
+  void select(const Candidate & candidate);
   std::string summary() const;
 };
 

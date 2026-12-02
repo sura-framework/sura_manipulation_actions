@@ -15,6 +15,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -47,7 +48,17 @@ bool InitialPostureOptions::valid() const
   }
   const double max_budget = std::chrono::duration<double>(
     std::chrono::steady_clock::duration::max() / 2).count();
-  return candidates > 0 && budget < max_budget;
+  return candidates > 0 && stpik_candidates > 0 && budget < max_budget;
+}
+
+void InitialPostureProposal::select(const Candidate & candidate)
+{
+  facing = candidate.facing;
+  repositioning = candidate.repositioning;
+  proposed_cost = candidate.cost;
+  largest_joint_move = candidate.largest_joint_move;
+  minimum_joint_margin = candidate.minimum_joint_margin;
+  minimum_clearance = candidate.minimum_clearance;
 }
 
 std::string InitialPostureProposal::summary() const
@@ -135,11 +146,18 @@ struct Evaluation
 struct PostureMargins
 {
   double joints = std::numeric_limits<double>::infinity();
+  double joint_reserve = std::numeric_limits<double>::infinity();
   double clearance = std::numeric_limits<double>::infinity();
 };
 
+bool controllerSafety(const Options & options, bool single_arm = false)
+{
+  return !single_arm && options.self_collision_model != "moveit";
+}
+
 std::pair<double, double> positionBounds(
-  const moveit::core::VariableBounds & bounds, const Options & options, const std::string & name)
+  const moveit::core::VariableBounds & bounds, const Options & options, const std::string & name,
+  bool single_arm = false)
 {
   double lower = bounds.position_bounded_ ? bounds.min_position_ : -OSQP_INFTY;
   double upper = bounds.position_bounded_ ? bounds.max_position_ : OSQP_INFTY;
@@ -148,7 +166,48 @@ std::pair<double, double> positionBounds(
     lower = std::max(lower, tightened->second.first);
     upper = std::min(upper, tightened->second.second);
   }
+  if (controllerSafety(options, single_arm)) {
+    const auto task = options.tp_joint_limits.find(name);
+    if (task != options.tp_joint_limits.end()) {
+      const double margin = options.tp_joint_alpha + options.tp_activation_buffer;
+      lower = std::max(lower, task->second.first + margin);
+      upper = std::min(upper, task->second.second - margin);
+    }
+  }
   return {lower, upper};
+}
+
+bool collisionFree(
+  const planning_scene::PlanningScene & scene, moveit::core::RobotState & state,
+  const Options & options, bool single_arm, const char * subject, std::string * error = nullptr)
+{
+  if (controllerSafety(options, single_arm)) {
+    if (options.controller_collision.capsules.empty()) {
+      if (error) {*error = "Task Priority collision checking requires configured capsules";}
+      return false;
+    }
+    if (!options.controller_collision.outsideActivation(state, options.tp_activation_buffer)) {
+      if (error) {
+        std::string pair;
+        options.controller_collision.outsideActivation(state, options.tp_activation_buffer, &pair);
+        *error = std::string(subject) + " violates Task Priority collision clearance: " + pair;
+      }
+      return false;
+    }
+    if (options.self_collision_model == "controller") {
+      if (scene.getWorld()->size() == 0) {return true;}
+      collision_detection::CollisionResult result;
+      state.updateCollisionBodyTransforms();
+      scene.getCollisionEnv()->checkRobotCollision(
+        collision_detection::CollisionRequest(), result, state, scene.getAllowedCollisionMatrix());
+      if (!result.collision) {return true;}
+      if (error) {*error = std::string(subject) + " intersects the planning scene world";}
+      return false;
+    }
+  }
+  if (!scene.isStateColliding(state)) {return true;}
+  if (error) {*error = std::string(subject) + " intersects the planning scene";}
+  return false;
 }
 
 bool insidePhaseLimits(
@@ -388,7 +447,7 @@ public:
       {
         error = "Non-finite configured position bounds: " + name; return false;
       }
-      std::tie(lower(i), upper(i)) = positionBounds(bounds, options, name);
+      std::tie(lower(i), upper(i)) = positionBounds(bounds, options, name, single_arm);
       if (lower(i) > upper(i) || !std::isfinite(q0(i)) || q0(i) < lower(i) || q0(i) > upper(i)) {
         error = "Initial state is outside the effective position bounds: " + name; return false;
       }
@@ -570,7 +629,7 @@ public:
     for (size_t i = 0; i < joint_names.size(); ++i) {
       state.setVariablePosition(joint_names[i], q(base_offset + static_cast<Eigen::Index>(i)));
     }
-    state.update();
+    state.updateLinkTransforms();
     return state;
   }
 
@@ -634,8 +693,7 @@ public:
       }
     }
     auto state = stateAt(q);
-    if (scene->isStateColliding(state)) {error = "Trajectory intersects the planning scene"; return false;}
-    return true;
+    return collisionFree(*scene, state, options, single_arm, "Trajectory", &error);
   }
 
   bool segmentValid(const Waypoint & a, const Waypoint & b, std::string & error) const
@@ -737,7 +795,7 @@ public:
         Eigen::VectorXd candidate = q + std::ldexp(1.0, -line) * increment.head(n);
         candidate = candidate.cwiseMax(lower).cwiseMin(upper);
         auto state = stateAt(candidate);
-        if (scene->isStateColliding(state)) {continue;}
+        if (!collisionFree(*scene, state, options, single_arm, "Trajectory")) {continue;}
         if (valid(candidate, progress, error) || merit(candidate, previous, progress, slack_weight) < old_merit - 1.0e-12) {
           q = std::move(candidate);
           accepted = true;
@@ -1531,15 +1589,26 @@ public:
         if (p_roots.empty() || v_roots.empty() || a_roots.empty()) {
           error = "Could not determine stored interpolation extrema"; return false;
         }
+        double margin_lower = lower(order[j]), margin_upper = upper(order[j]);
+        double activation = 0.0;
+        if (margins && controllerSafety(options, single_arm)) {
+          const auto task = options.tp_joint_limits.find(msg.joint_names[j]);
+          if (task != options.tp_joint_limits.end()) {
+            std::tie(margin_lower, margin_upper) = task->second;
+            activation = options.tp_joint_alpha;
+          }
+        }
         for (double u : p_roots) {
           const double q = timing::evaluate(c, u);
           if (q < lower(order[j]) - 1.0e-9 || q > upper(order[j]) + 1.0e-9) {
             error = "Stored quintic curve violates joint position bounds"; return false;
           }
           if (margins) {
-            margins->joints = std::min({margins->joints,
-              lower(order[j]) > -OSQP_INFTY ? q - lower(order[j]) : margins->joints,
-              upper(order[j]) < OSQP_INFTY ? upper(order[j]) - q : margins->joints});
+            const double margin = std::min(
+              margin_lower > -OSQP_INFTY ? q - margin_lower : std::numeric_limits<double>::infinity(),
+              margin_upper < OSQP_INFTY ? margin_upper - q : std::numeric_limits<double>::infinity());
+            margins->joints = std::min(margins->joints, margin);
+            margins->joint_reserve = std::min(margins->joint_reserve, margin - activation);
           }
         }
         double peak = 0.0;
@@ -1579,9 +1648,14 @@ public:
         }
         if (margins) {
           auto state = stateAt(q);
-          state.updateCollisionBodyTransforms();
-          const double clearance = std::min(scene->distanceToCollision(state),
-            scene->getCollisionEnvUnpadded()->distanceSelf(state, scene->getAllowedCollisionMatrix()));
+          double clearance;
+          if (controllerSafety(options, single_arm)) {
+            clearance = options.controller_collision.distance(state);
+          } else {
+            state.updateCollisionBodyTransforms();
+            clearance = std::min(scene->distanceToCollision(state),
+              scene->getCollisionEnvUnpadded()->distanceSelf(state, scene->getAllowedCollisionMatrix()));
+          }
           if (clearance < std::numeric_limits<double>::max()) {
             margins->clearance = std::min(margins->clearance, clearance);
           }
@@ -1752,6 +1826,13 @@ bool validOptions(
 {
   const auto finite_positive = [](double value) {return std::isfinite(value) && value > 0.0;};
   if (!single_arm) {
+    if (options.self_collision_model != "controller" && options.self_collision_model != "moveit" &&
+      options.self_collision_model != "both")
+    {error = "Unknown self_collision_model: " + options.self_collision_model; return false;}
+    if (controllerSafety(options) &&
+      (options.controller_collision.capsules.empty() || !std::isfinite(options.tp_activation_buffer) ||
+      options.tp_activation_buffer < 0.0))
+    {error = "Task Priority collision checking requires capsules and a valid activation buffer"; return false;}
     const auto & request = goal.facing;
     facing::PureAxis axis;
     if (!facing::pureAxis(request.left_pointing_axis, axis, error)) {
@@ -2083,17 +2164,30 @@ bool BimanualCartesianPlanner::optimizeInitialPosture(
             context.upper(i) - context.lower(i) : 2.0 * std::acos(-1.0);
           if (range > 0.0) {normalized += std::pow(movement(i) / range, 2);}
         }
+        const double clearance_reserve = margins.clearance -
+          (controllerSafety(options) ? options.controller_collision.activation_distance : 0.0);
         const double cost = search.movement_weight * normalized +
-          search.joint_weight * penalty(margins.joints, search.joint_buffer) +
-          search.clearance_weight * penalty(margins.clearance, search.clearance_buffer);
+          search.joint_weight * penalty(margins.joint_reserve, search.joint_buffer) +
+          search.clearance_weight * penalty(clearance_reserve, search.clearance_buffer);
         if (measured) {output.measured_cost = cost;}
-        if (cost + 1.0e-9 >= output.proposed_cost) {return;}
-        output.proposed_cost = cost;
-        output.largest_joint_move = movement.maxCoeff();
-        output.minimum_joint_margin = margins.joints;
-        output.minimum_clearance = margins.clearance;
-        output.facing = std::move(facing_plan);
-        output.repositioning = std::move(repositioning);
+        auto & candidates = output.alternatives;
+        const auto position = std::upper_bound(candidates.begin(), candidates.end(), cost,
+          [](double value, const InitialPostureProposal::Candidate & candidate) {
+            return value < candidate.cost;
+          });
+        candidates.insert(position, InitialPostureProposal::Candidate{
+          std::move(facing_plan), std::move(repositioning), cost,
+          movement.maxCoeff(), margins.joints, margins.clearance});
+        if (candidates.size() > static_cast<std::size_t>(search.stpik_candidates)) {
+          // Keep the measured plan as a fallback whenever there is room for it.
+          auto last = std::prev(candidates.end());
+          if (search.stpik_candidates > 1 && !last->repositioning.trajectory) {--last;}
+          candidates.erase(last);
+        }
+      };
+    const auto search_more = [&]() {
+        return output.alternatives.size() < static_cast<std::size_t>(search.stpik_candidates) ||
+          output.alternatives.back().cost > 1.0e-9;
       };
 
     if (progress) {progress(0.0, "evaluating_measured_posture");}
@@ -2104,7 +2198,7 @@ bool BimanualCartesianPlanner::optimizeInitialPosture(
     }
     evaluate(context.q0, PlannedTrajectory(), PostureMargins(), true, baseline_error);
     context.deadline = deadline;
-    if (output.proposed_cost > 1.0e-9 && search.candidates > 1) {
+    if (search.candidates > 1 && search_more()) {
       context.prepareRepositioning();
       std::string error;
       // A start outside the protection envelope rules out every repositioning path.
@@ -2112,7 +2206,7 @@ bool BimanualCartesianPlanner::optimizeInitialPosture(
         std::mt19937 random(7U), path_random(7U);
         const auto local_slice = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(std::min(search.budget, std::max(1.0, 0.5 * goal.planning_time))));
-        for (int i = 1; i < search.candidates && output.proposed_cost > 1.0e-9; ++i) {
+        for (int i = 1; i < search.candidates && search_more(); ++i) {
           context.deadline = deadline;
           if (context.stopped(error)) {break;}
           if (progress) {progress(static_cast<double>(i) / search.candidates, "searching_initial_posture");}
@@ -2161,7 +2255,7 @@ bool BimanualCartesianPlanner::optimizeInitialPosture(
           context.recordReferences(repositioning);
           evaluate(posture, std::move(repositioning), margins, false, error);
         }
-      } else if (!output.facing.trajectory) {
+      } else if (output.alternatives.empty()) {
         baseline_error += ". Repositioning unavailable: " + error;
       }
     }
@@ -2170,8 +2264,12 @@ bool BimanualCartesianPlanner::optimizeInitialPosture(
       message = "Initial posture planning canceled";
       return false;
     }
+    if (!output.alternatives.empty()) {
+      output.select(output.alternatives.front());
+      message = output.summary();
+      return true;
+    }
     message = output.summary();
-    if (output.facing.trajectory) {return true;}
     message = "No feasible initial posture found. Measured posture: " + baseline_error + ". " + message;
     return false;
   } catch (const std::exception & exception) {
@@ -2186,6 +2284,7 @@ bool BimanualCartesianPlanner::validateRepositioningState(
   const FacingGoal & goal, const Options & options, const PlannedTrajectory & plan, std::string & error)
 {
   auto state = scene->getCurrentState();
+  state.updateLinkTransforms();
   for (const auto & name : plan.joint_trajectory.joint_names) {
     const auto [lower, upper] = positionBounds(state.getRobotModel()->getVariableBounds(name), options, name);
     const double value = state.getVariablePosition(name);
@@ -2197,8 +2296,7 @@ bool BimanualCartesianPlanner::validateRepositioningState(
   if (!insidePhaseLimits(arm_a.controlledPose(state),
       arm_b.controlledPose(state), plan.facing_left_goal, plan.facing_right_goal,
       roll, plan.facing_phases, options, error)) {return false;}
-  if (scene->isStateColliding(state)) {error = "Measured posture intersects the planning scene"; return false;}
-  return true;
+  return collisionFree(*scene, state, options, false, "Measured posture", &error);
 }
 
 bool BimanualCartesianPlanner::plan(

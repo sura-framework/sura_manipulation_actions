@@ -112,6 +112,10 @@
     # Extra angle [rad] beyond the start-to-goal range of each pointing axis and of the roll.
     planning.facing_phase_pointing_margin: 0.35
     planning.facing_phase_roll_margin: 0.35
+    # Self collision: controller capsules/planes, MoveIt meshes, or both.
+    planning.self_collision_model: controller
+    # Reserve above the controller activation thresholds [m for clearance, joint units for limits].
+    planning.tp_activation_buffer: 0.005
     # Arms-only initial posture search (separate from whole-trajectory optimization).
     planning.initial_posture.movement_weight: 0.05
     planning.initial_posture.joint_weight: 1.0
@@ -120,6 +124,10 @@
     planning.initial_posture.clearance_buffer: 0.06
     planning.initial_posture.budget: 30.0
     planning.initial_posture.candidates: 24
+    # Check this many feasible candidates in cost order before publishing.
+    planning.initial_posture.stpik_candidates: 3
+    # Total time for the candidate STPIK checks [s].
+    planning.initial_posture.stpik_budget: 60.0
     # Goal tolerance_ramp: pointing and roll tolerances are multiplied by up to 1 + 99 * ramp
     # at the near distance [m], falling linearly to 1 at the far distance.
     planning.facing_ramp_near_distance: 0.03

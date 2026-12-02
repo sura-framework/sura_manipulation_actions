@@ -143,6 +143,7 @@ struct SyntheticRobot
   static Options options()
   {
     Options options;
+    options.self_collision_model = "moveit";
     options.optimize_trajectory = false;
     options.velocity_scaling = 0.5;
     options.acceleration_scaling = 0.5;
@@ -168,6 +169,58 @@ struct SyntheticRobot
     ASSERT_TRUE(scene->processCollisionObjectMsg(object));
   }
 };
+
+TEST(BimanualFacingPlanner, ControllerRejectsActivationZonesMoveItAllows)
+{
+  SyntheticRobot robot;
+  const auto & state = robot.scene->getCurrentState();
+  ASSERT_FALSE(robot.scene->isStateColliding(state));
+  auto options = robot.options();
+  const auto goal = robot.goal(0.0);
+  BimanualCartesianPlanner planner;
+  PlannedTrajectory plan;
+  std::string error;
+  ASSERT_TRUE(planner.plan(robot.scene, state, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+
+  options.self_collision_model = "controller";
+  auto & model = options.controller_collision;
+  model.capsules = {{"left", robot.left.tip_frame, robot.left.tip_frame, 0.28},
+    {"right", robot.right.tip_frame, robot.right.tip_frame, 0.28}};
+  model.capsule_pairs = {{0, 1}};
+  model.safe_distance = 0.02;
+  model.activation_distance = 0.04;
+  model.release_distance = 0.06;
+  EXPECT_NEAR(model.distance(state), model.activation_distance, 1e-12);
+  PlannedTrajectory rejected;
+  EXPECT_FALSE(planner.plan(robot.scene, state, robot.left, robot.right, robot.pair,
+    goal, options, rejected, error));
+  EXPECT_NE(error.find("Task Priority collision clearance: left,right"), std::string::npos) << error;
+  EXPECT_FALSE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error));
+  EXPECT_NE(error.find("Task Priority collision clearance: left,right"), std::string::npos) << error;
+
+  model.activation_distance = 0.03;
+  ASSERT_TRUE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+  const auto & joint = robot.left.joint_names.front();
+  options.tp_joint_limits[joint] = {-0.05, 1.0};
+  options.tp_joint_alpha = 0.10;
+  options.tp_joint_delta = 0.15;
+  EXPECT_FALSE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error));
+  EXPECT_NE(error.find(joint), std::string::npos) << error;
+  options.self_collision_model = "moveit";
+  EXPECT_TRUE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error)) << error;
+
+  options.tp_joint_limits.clear();
+  options.self_collision_model = "controller";
+  robot.obstacle(-0.3);
+  EXPECT_FALSE(planner.validatePlan(robot.scene, robot.left, robot.right, robot.pair,
+    goal, options, plan, error));
+  EXPECT_NE(error.find("intersects the planning scene world"), std::string::npos) << error;
+}
 
 trajectory_msgs::msg::JointTrajectory singleJointTrajectory()
 {
@@ -484,6 +537,10 @@ TEST(BimanualFacingPlanner, InitialPostureImprovesWorstMarginAndValidatesTheTime
   ASSERT_TRUE(planner.optimizeInitialPosture(robot.scene, start, robot.left, robot.right, robot.pair,
     goal, options, search, proposal, error)) << error;
   ASSERT_TRUE(proposal.repositioning.trajectory) << proposal.summary();
+  ASSERT_EQ(proposal.alternatives.size(), 2U);
+  EXPECT_DOUBLE_EQ(proposal.alternatives.front().cost, proposal.proposed_cost);
+  EXPECT_DOUBLE_EQ(proposal.alternatives.back().cost, proposal.measured_cost);
+  EXPECT_FALSE(proposal.alternatives.back().repositioning.trajectory);
   EXPECT_LT(proposal.proposed_cost, proposal.measured_cost);
   EXPECT_NEAR(proposal.largest_joint_move, 0.01, 1e-8);
   EXPECT_GT(proposal.minimum_joint_margin, 0.15);

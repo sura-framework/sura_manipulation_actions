@@ -116,6 +116,7 @@ protected:
       rclcpp::Parameter("planning.default_planning_time", 3.0),
       rclcpp::Parameter("planning.optimize_trajectory", false),
       rclcpp::Parameter("planning.initial_posture.candidates", 2),
+      rclcpp::Parameter("planning.initial_posture.joint_buffer", 0.20),
       // Untyped empty YAML arrays may arrive as another ROS array type.
       rclcpp::Parameter("planning.limit_joint_names", std::vector<uint8_t>{}),
       rclcpp::Parameter("planning.lower_limits", std::vector<uint8_t>{}),
@@ -174,16 +175,55 @@ protected:
     const auto tasks = ns_ + "/controller/task_priority";
     const auto offset_task = tasks + "/tasks/EndEffectors_Facing";
     const std::string parameter_prefix = "tasks.EndEffectors_Facing.";
+    const std::string collision = "tasks.self_collision_avoidance.";
+    const std::string limits = "tasks.joint_limits.";
+    const std::vector<rclcpp::Parameter> safety{
+      {"left_arm_joints", std::vector<std::string>{"cirtesub/left_joint"}},
+      {"right_arm_joints", std::vector<std::string>{"cirtesub/right_joint"}},
+      {"base_frame", "cirtesub/base"},
+      {collision + "capsule_names", std::vector<std::string>{"left", "right"}},
+      {collision + "ignored_collision_pairs", std::vector<std::string>{}},
+      {collision + "plane_names", std::vector<std::string>{"guard"}},
+      {collision + "safe_distance", 0.02},
+      {collision + "activation_distance", 0.03},
+      {collision + "release_distance", 0.045},
+      {collision + "parallel_epsilon", 1e-8},
+      {collision + "segment_length_epsilon", 1e-9},
+      {collision + "degenerate_axis_distance", 1e-6},
+      {collision + "capsules.left.start_frame", "cirtesub/left_tip"},
+      {collision + "capsules.left.end_frame", "cirtesub/left_tip"},
+      {collision + "capsules.left.radius", 0.025},
+      {collision + "capsules.right.start_frame", "cirtesub/right_tip"},
+      {collision + "capsules.right.end_frame", "cirtesub/right_tip"},
+      {collision + "capsules.right.radius", 0.025},
+      {collision + "planes.guard.reference_frame", ""},
+      {collision + "planes.guard.normal_axis", "z"},
+      {collision + "planes.guard.position", 0.0},
+      {collision + "planes.guard.allowed_side", "positive"},
+      {collision + "planes.guard.bounds_min", std::vector<double>{10.0, 10.0}},
+      {collision + "planes.guard.bounds_max", std::vector<double>{11.0, 11.0}},
+      {collision + "planes.guard.checked_capsules", std::vector<std::string>{"left"}},
+      {limits + "lower_limits", std::vector<double>{-0.5, -0.5}},
+      {limits + "upper_limits", std::vector<double>{0.5, 0.5}},
+      {limits + "alpha", 0.01},
+      {limits + "delta", 0.05}};
     parameters_service_ = fake_->create_service<rcl_interfaces::srv::GetParameters>(
       ns_ + "/controller/task_priority_controller/get_parameters",
-      [this, parameter_prefix](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
+      [this, parameter_prefix, safety](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
       rcl_interfaces::srv::GetParameters::Response::SharedPtr response) {
         for (const auto & name : request->names) {
           rcl_interfaces::msg::ParameterValue value;
           value.type = rcl_interfaces::msg::ParameterType::PARAMETER_BOOL;
           if (name == parameter_prefix + "use_left_offset") {value.bool_value = use_left_offset_.load();}
           else if (name == parameter_prefix + "use_right_offset") {value.bool_value = use_right_offset_.load();}
-          else {value.type = rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET;}
+          else {
+            const auto param = std::find_if(safety.begin(), safety.end(),
+              [&](const rclcpp::Parameter & entry) {return entry.get_name() == name;});
+            value.type = rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET;
+            if (safety_available_.load() && param != safety.end()) {
+              value = param->get_parameter_value().to_value_msg();
+            }
+          }
           response->values.push_back(value);
         }
       });
@@ -249,8 +289,15 @@ protected:
           std::lock_guard<std::mutex> lock(observation_mutex_);
           checked_.push_back(*handle->get_goal());
         }
-        ++stpik_checks_;
+        const int check = ++stpik_checks_;
         auto result = std::make_shared<CheckAction::Result>();
+        if (check <= rejected_stpik_checks_.load()) {
+          result->outcome = CheckAction::Result::FAIL;
+          result->code = "FIXTURE_REJECTED";
+          result->message = "Rejected check " + std::to_string(check);
+          handle->abort(result);
+          return;
+        }
         result->outcome = CheckAction::Result::SUCCESS;
         handle->succeed(result);
       });
@@ -261,7 +308,7 @@ protected:
         std::lock_guard<std::mutex> lock(observation_mutex_);
         nominals_.push_back(*message);
         if (!follow_nominal_.load()) {return;}
-        const double offset = stpik_checks_.load() == 1 ? settled_offset_.load() : 0.0;
+        const double offset = stpik_checks_.load() == 2 ? settled_offset_.load() : 0.0;
         for (std::size_t i = 0; i < message->joint_names.size(); ++i) {
           (message->joint_names[i] == "left_joint" ? left_position_ : right_position_)
           .store(message->positions[i] + offset);
@@ -387,6 +434,8 @@ protected:
   rclcpp_action::Server<CheckAction>::SharedPtr checker_;
   std::vector<CheckAction::Goal> checked_;
   std::atomic_int stpik_checks_{0};
+  std::atomic_int rejected_stpik_checks_{0};
+  std::atomic_bool safety_available_{true};
   std::atomic<double> settled_offset_{0.0};
   bool local_seed_failed_ = false;
   std::vector<msg::RobotNominalReference> nominals_;
@@ -882,7 +931,7 @@ TEST_F(InitialPostureActionServerTest, PendingInitialPostureRepositionsThenRepla
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
   EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  EXPECT_EQ(stpik_checks_.load(), 0);
+  EXPECT_EQ(stpik_checks_.load(), 1);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !published_.points.empty();
@@ -903,9 +952,9 @@ TEST_F(InitialPostureActionServerTest, PendingInitialPostureRepositionsThenRepla
   }));
   {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    ASSERT_EQ(checked_.size(), 2U);
-    const auto & before = checked_[0];
-    const auto & after = checked_[1];
+    ASSERT_EQ(checked_.size(), 3U);
+    const auto & before = checked_[1];
+    const auto & after = checked_[2];
     for (const auto * check : {&before, &after}) {
       EXPECT_EQ(check->nominal_activation,
         (std::vector<bool>{false, false, false, false, false, false, true, true}));
@@ -929,6 +978,80 @@ TEST_F(InitialPostureActionServerTest, PendingInitialPostureRepositionsThenRepla
   EXPECT_NE(finished.result->message.find("minimum clearance"), std::string::npos);
 }
 
+TEST_F(InitialPostureActionServerTest, PublishesSecondCandidateWhenBestFailsStpik)
+{
+  rejected_stpik_checks_.store(1);
+  auto handle = sendGoal(initialPostureGoal());
+  ASSERT_TRUE(handle);
+  ASSERT_TRUE(waitUntil([this]() {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    return !published_.points.empty();
+  }));
+  ASSERT_TRUE(waitUntil([this]() {return waiting("measured posture selected");}));
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(checked_.size(), 2U);
+  const auto & combined = checked_[0];
+  const auto & measured = checked_[1];
+  ASSERT_EQ(combined.nominal_progress.size(), combined.nominal_joints.points.size());
+  ASSERT_GE(combined.nominal_progress.size(), 3U);
+  const auto seconds = [](const auto & point) {return rclcpp::Duration(point.time_from_start).seconds();};
+  const double total = seconds(combined.nominal_joints.points.back());
+  const auto joint = std::find(combined.nominal_joints.joint_names.begin(),
+    combined.nominal_joints.joint_names.end(), "left_joint");
+  ASSERT_NE(joint, combined.nominal_joints.joint_names.end());
+  const auto column = joint - combined.nominal_joints.joint_names.begin();
+  EXPECT_TRUE(std::any_of(combined.nominal_joints.points.begin(), combined.nominal_joints.points.end(),
+    [column](const auto & point) {return std::abs(point.positions[column] - 0.34) < 1e-8;}));
+  EXPECT_DOUBLE_EQ(combined.nominal_progress.front(), 0.0);
+  EXPECT_DOUBLE_EQ(combined.nominal_progress.back(), 1.0);
+  for (std::size_t i = 1; i < combined.nominal_progress.size(); ++i) {
+    EXPECT_GT(combined.nominal_progress[i], combined.nominal_progress[i - 1]);
+    EXPECT_NEAR(combined.nominal_progress[i], seconds(combined.nominal_joints.points[i]) / total, 1e-9);
+  }
+  const auto & knots = combined.facing_path.points;
+  ASSERT_GE(knots.size(), 3U);
+  EXPECT_DOUBLE_EQ(knots.front().progress, 0.0);
+  EXPECT_DOUBLE_EQ(knots.back().progress, 1.0);
+  for (std::size_t i = 1; i < knots.size(); ++i) {
+    EXPECT_GT(knots[i].progress, knots[i - 1].progress);
+  }
+  EXPECT_NEAR(knots.front().distance, 2.0, 1e-9);
+  EXPECT_NEAR(knots.back().distance, 2.02, 1e-9);
+  EXPECT_EQ(published_.joint_names, measured.nominal_joints.joint_names);
+  EXPECT_EQ(published_.points, measured.nominal_joints.points);
+}
+
+TEST_F(InitialPostureActionServerTest, AllStpikRejectionsAreReportedWithoutPublishing)
+{
+  rejected_stpik_checks_.store(2);
+  auto handle = sendGoal(initialPostureGoal());
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_FALSE(finished.result->success);
+  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
+  EXPECT_NE(finished.result->message.find("Candidate 1/2: STPIK FIXTURE_REJECTED"), std::string::npos);
+  EXPECT_NE(finished.result->message.find("Candidate 2/2: STPIK FIXTURE_REJECTED"), std::string::npos);
+  EXPECT_EQ(stpik_checks_.load(), 2);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_TRUE(published_.points.empty());
+}
+
+TEST_F(CartesianActionServerTest, MissingControllerSafetyConfigurationFailsPlanning)
+{
+  safety_available_.store(false);
+  auto handle = sendGoal(goal());
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_FALSE(finished.result->success);
+  EXPECT_NE(finished.result->message.find("Cannot read Task Priority safety configuration"), std::string::npos);
+}
+
 TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTrajectory)
 {
   facing_ready_.store(true);
@@ -943,7 +1066,7 @@ TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTra
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_NE(finished.result->message.find("measured posture selected"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 1);
+  EXPECT_EQ(stpik_checks_.load(), 2);
 }
 
 TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsAtRestBeforeReplanning)
@@ -964,7 +1087,7 @@ TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsA
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
   ASSERT_TRUE(finished.result);
   EXPECT_NE(finished.result->message.find("Initial posture repositioning"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 1);
+  EXPECT_EQ(stpik_checks_.load(), 2);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !references_.empty() && references_.back().distance_rate == 0.0 &&

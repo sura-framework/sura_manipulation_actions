@@ -1,4 +1,5 @@
 #include "sura_manipulation_actions/plan_bimanual_cartesian_trajectory_action_server.hpp"
+#include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
 
 #include <moveit_msgs/msg/robot_trajectory.hpp>
 
@@ -68,6 +69,61 @@ std::vector<std::string> activeVariables(const moveit::core::JointModelGroup * g
     names.insert(names.end(), variables.begin(), variables.end());
   }
   return names;
+}
+
+bimanual_cartesian::PlannedTrajectory concatenatePosture(
+  const bimanual_cartesian::PlannedTrajectory & repositioning,
+  const bimanual_cartesian::PlannedTrajectory & facing_plan)
+{
+  using bimanual_cartesian::timing::seconds;
+  auto combined = facing_plan;
+  if (!repositioning.trajectory) {return combined;}
+  combined.trajectory = std::make_shared<robot_trajectory::RobotTrajectory>(*repositioning.trajectory);
+  combined.trajectory->append(*facing_plan.trajectory,
+    facing_plan.trajectory->getWayPointDurationFromPrevious(1), 1);
+  moveit_msgs::msg::RobotTrajectory motion;
+  combined.trajectory->getRobotTrajectoryMsg(motion, facing_plan.joint_trajectory.joint_names);
+  combined.joint_trajectory = std::move(motion.joint_trajectory);
+  combined.model_from_reference = repositioning.model_from_reference;
+  combined.facing_start = repositioning.facing_start;
+  const auto & points = combined.joint_trajectory.points;
+  const double total = seconds(points.back().time_from_start);
+  combined.progress_values.clear();
+  for (const auto & point : points) {
+    combined.progress_values.push_back(seconds(point.time_from_start) / total);
+  }
+  combined.facing_path.clear();
+  combined.facing_path.push_back(repositioning.facing_path.front());
+  const auto append = [&](const bimanual_cartesian::PlannedTrajectory & plan, std::size_t offset) {
+      // Include waypoint times, where the original progress-to-time slope can change.
+      auto knot = plan.facing_path.begin() + 1;
+      const auto & progress = plan.progress_values;
+      for (std::size_t i = 1; i < progress.size(); ++i) {
+        const double a = combined.progress_values[offset + i - 1];
+        const double b = combined.progress_values[offset + i];
+        while (knot->progress < progress[i]) {
+          const double fraction = (knot->progress - progress[i - 1]) / (progress[i] - progress[i - 1]);
+          const double s = a + fraction * (b - a);
+          if (s > combined.facing_path.back().progress && s < b) {
+            combined.facing_path.push_back({s, knot->reference});
+          }
+          ++knot;
+        }
+        if (knot->progress == progress[i]) {
+          combined.facing_path.push_back({b, knot->reference});
+          ++knot;
+        } else {
+          const auto & before = *(knot - 1);
+          const double fraction = (progress[i] - before.progress) / (knot->progress - before.progress);
+          combined.facing_path.push_back({b, facing::interpolate(before.reference, knot->reference, fraction)});
+        }
+      }
+    };
+  append(repositioning, 0);
+  append(facing_plan, repositioning.progress_values.size() - 1);
+  combined.facing_path.front().progress = 0.0;
+  combined.facing_path.back().progress = 1.0;
+  return combined;
 }
 }  // namespace
 
@@ -147,6 +203,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   p.velocity_scaling = parameter<double>(*this, "planning.velocity_scaling", 0.1);
   p.acceleration_scaling = parameter<double>(*this, "planning.acceleration_scaling", 0.1);
   p.optimize_trajectory = parameter<bool>(*this, "planning.optimize_trajectory", true);
+  p.self_collision_model = parameter<std::string>(*this, "planning.self_collision_model", "controller");
+  p.tp_activation_buffer = parameter<double>(*this, "planning.tp_activation_buffer", 0.005);
+  if ((p.self_collision_model != "controller" && p.self_collision_model != "moveit" &&
+    p.self_collision_model != "both") || !std::isfinite(p.tp_activation_buffer) ||
+    p.tp_activation_buffer < 0.0)
+  {error = "Invalid planning.self_collision_model or planning.tp_activation_buffer"; return false;}
   p.facing_min_distance = parameter<double>(*this, "planning.facing_min_distance", 0.02);
   p.facing_orientation_fraction = parameter<double>(*this, "planning.facing_orientation_fraction", 0.4);
   if (!std::isfinite(p.facing_orientation_fraction) || p.facing_orientation_fraction < 0.0 ||
@@ -171,11 +233,20 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   search.movement_weight = parameter<double>(*this, "planning.initial_posture.movement_weight", 0.05);
   search.joint_weight = parameter<double>(*this, "planning.initial_posture.joint_weight", 1.0);
   search.clearance_weight = parameter<double>(*this, "planning.initial_posture.clearance_weight", 1.0);
+  const auto & overrides = get_node_parameters_interface()->get_parameter_overrides();
+  explicit_joint_buffer_ = overrides.count("planning.initial_posture.joint_buffer") != 0;
+  explicit_clearance_buffer_ = overrides.count("planning.initial_posture.clearance_buffer") != 0;
   search.joint_buffer = parameter<double>(*this, "planning.initial_posture.joint_buffer", 0.20);
   search.clearance_buffer = parameter<double>(*this, "planning.initial_posture.clearance_buffer", 0.06);
   search.budget = parameter<double>(*this, "planning.initial_posture.budget", 30.0);
   search.candidates = parameter<int>(*this, "planning.initial_posture.candidates", 24);
-  if (!search.valid()) {error = "Invalid planning.initial_posture parameters"; return false;}
+  search.stpik_candidates = parameter<int>(*this, "planning.initial_posture.stpik_candidates", 3);
+  posture_stpik_budget_ = parameter<double>(*this, "planning.initial_posture.stpik_budget", 60.0);
+  const double max_budget = std::chrono::duration<double>(
+    std::chrono::steady_clock::duration::max() / 2).count();
+  if (!search.valid() || !std::isfinite(posture_stpik_budget_) || posture_stpik_budget_ <= 0.0 ||
+    posture_stpik_budget_ >= max_budget)
+  {error = "Invalid planning.initial_posture parameters"; return false;}
   auto & ramp = p.facing_ramp;
   ramp.near_distance = parameter<double>(*this, "planning.facing_ramp_near_distance", 0.03);
   ramp.far_distance = parameter<double>(*this, "planning.facing_ramp_far_distance", 0.3);
@@ -633,6 +704,9 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     if (!context_->snapshot(names, state_timeout_, state_max_age_, scene, error, canceled) ||
       !visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, error))
     {finish(pending, false, error); return;}
+    if (pending->options.self_collision_model != "moveit" && !readControllerSafety(*pending, error)) {
+      finish(pending, false, "Cannot read Task Priority safety configuration: " + error); return;
+    }
     if (pending->backend == "facing") {
       std::array<bool, 2> use{};
       if (!readFacingOffsetFlags(*pending, use, error) ||
@@ -647,14 +721,52 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
       }
     } else if (pending->optimize_initial_posture) {
       bimanual_cartesian::InitialPostureProposal proposal;
+      auto search = initial_posture_options_;
+      const auto & options = pending->options;
+      if (options.self_collision_model != "moveit") {
+        if (!explicit_clearance_buffer_) {
+          search.clearance_buffer = options.controller_collision.release_distance -
+            options.controller_collision.activation_distance + options.tp_activation_buffer;
+        }
+        if (!explicit_joint_buffer_) {
+          search.joint_buffer = options.tp_joint_delta - options.tp_joint_alpha +
+            options.tp_activation_buffer;
+        }
+      }
       if (!planner.optimizeInitialPosture(scene, scene->getCurrentState(), pending->arm_a, pending->arm_b,
-          pending->pair, pending->goal, pending->options, initial_posture_options_, proposal, error,
+          pending->pair, pending->goal, options, search, proposal, error,
           canceled, [this, pending](double value, const std::string & stage) {
-            feedback(pending->handle, static_cast<float>(0.1 + 0.7 * value), stage,
+            feedback(pending->handle, static_cast<float>(0.1 + 0.6 * value), stage,
               "Evaluating initial postures over the facing trajectory");
           }))
       {finish(pending, false, error); return;}
-      pending->initial_posture_summary = proposal.summary();
+      const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(posture_stpik_budget_));
+      std::ostringstream failures;
+      failures << "No initial posture candidate passed STPIK";
+      const auto count = proposal.alternatives.size();
+      for (std::size_t i = 0; i < count; ++i) {
+        if (canceled()) {finish(pending, false, "Planning canceled"); return;}
+        const auto & candidate = proposal.alternatives[i];
+        const auto label = "Candidate " + std::to_string(i + 1) + "/" + std::to_string(count);
+        feedback(pending->handle, static_cast<float>(0.7 + 0.1 * i / count),
+          "stpik_initial_posture_candidate", "Checking " + label);
+        bool retryable = false;
+        if (std::chrono::steady_clock::now() >= deadline) {
+          error = "STPIK budget exhausted before check";
+        } else if (checkFacingStpik(pending, concatenatePosture(candidate.repositioning, candidate.facing),
+            retryable, error, deadline))
+        {
+          proposal.select(candidate);
+          pending->initial_posture_summary = proposal.summary();
+          break;
+        }
+        failures << ". " << label << ": " << error;
+      }
+      if (pending->initial_posture_summary.empty()) {
+        finish(pending, false, canceled() ? "Planning canceled" : failures.str()); return;
+      }
       pending->plan = std::move(proposal.facing);
       pending->repositioning = std::move(proposal.repositioning);
       // A NaN roll keeps the value measured when the operator requested the plan.
@@ -667,15 +779,7 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     {finish(pending, false, error); return;}
     if (canceled()) {finish(pending, false, "Planning canceled"); return;}
     if (pending->repositioning.trajectory) {
-      auto preview = pending->plan;
-      preview.trajectory = std::make_shared<robot_trajectory::RobotTrajectory>(
-        *pending->repositioning.trajectory);
-      preview.trajectory->append(*pending->plan.trajectory,
-        pending->plan.trajectory->getWayPointDurationFromPrevious(1), 1);
-      moveit_msgs::msg::RobotTrajectory motion;
-      preview.trajectory->getRobotTrajectoryMsg(motion, pending->plan.joint_trajectory.joint_names);
-      preview.joint_trajectory = std::move(motion.joint_trajectory);
-      preview.model_from_reference = pending->repositioning.model_from_reference;
+      const auto preview = concatenatePosture(pending->repositioning, pending->plan);
       pending->views = visualization_->publish(preview, pending->arm_a, pending->arm_b);
       context_->display(*preview.trajectory);
     } else {
@@ -990,8 +1094,9 @@ void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_
   } catch (const std::exception & ex) {executor_->cancel(); finish(pending, false, std::string("Execution exception: ") + ex.what());}
 }
 
-bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
-  const PendingPlan & pending, std::array<bool, 2> & use, std::string & error)
+bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
+  const PendingPlan & pending, const std::vector<std::string> & names,
+  std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error)
 {
   const auto & client = facing_.parameters;
   const auto canceled = [this, &pending]() {
@@ -1000,34 +1105,217 @@ bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::duration<double>(execution_options_.controller_wait_timeout);
   while (!client->wait_for_service(std::chrono::milliseconds(20))) {
-    if (canceled()) {error = "Facing offset configuration check canceled"; return false;}
+    if (canceled()) {error = "Facing controller parameter read canceled"; return false;}
     if (std::chrono::steady_clock::now() >= deadline) {
       error = "Facing controller parameter service unavailable: " + std::string(client->get_service_name());
       return false;
     }
   }
   auto request = std::make_shared<GetParameters::Request>();
-  for (const auto * side : facing_sides) {
-    request->names.push_back("tasks." + facing_.facing_task + ".use_" + side + "_offset");
-  }
+  request->names = names;
   auto future = client->async_send_request(request);
   while (future.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
     if (canceled() || std::chrono::steady_clock::now() >= deadline) {
       client->remove_pending_request(future);
-      error = canceled() ? "Facing offset configuration check canceled" :
-        "Timed out reading facing controller offset parameters";
+      error = canceled() ? "Facing controller parameter read canceled" :
+        "Timed out reading facing controller parameters";
       return false;
     }
   }
-  const auto response = future.get();
-  if (response->values.size() != use.size()) {
-    error = "Facing offset parameter request returned an unexpected number of values"; return false;
+  values = future.get()->values;
+  if (values.size() != names.size()) {
+    error = "Facing controller parameter request returned an unexpected number of values"; return false;
   }
+  return true;
+}
+
+bool PlanBimanualCartesianTrajectoryActionServer::readControllerSafety(
+  PendingPlan & pending, std::string & error)
+{
+  const std::string collision = "tasks.self_collision_avoidance.";
+  const std::string limits = "tasks.joint_limits.";
+  std::map<std::string, rclcpp::Parameter> parameters;
+  const auto read = [&](const std::vector<std::string> & names) {
+      std::vector<rcl_interfaces::msg::ParameterValue> values;
+      if (!readFacingParameters(pending, names, values, error)) {return false;}
+      for (std::size_t i = 0; i < names.size(); ++i) {
+        parameters.emplace(names[i], rclcpp::Parameter(names[i], rclcpp::ParameterValue(values[i])));
+      }
+      return true;
+    };
+  const auto get = [&](const std::string & name) -> const rclcpp::Parameter & {
+      const auto & value = parameters.at(name);
+      if (value.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+        throw std::invalid_argument("missing parameter " + name);
+      }
+      return value;
+    };
+  const auto & robot = *context_->model();
+  const auto resolve = [](std::string name, const auto & exists) {
+      name.erase(0, name.find_first_not_of('/'));
+      if (exists(name)) {return name;}
+      const auto slash = name.find('/');
+      if (slash != std::string::npos && exists(name.substr(slash + 1))) {
+        return name.substr(slash + 1);
+      }
+      throw std::invalid_argument("unknown MoveIt link or joint " + name);
+    };
+  const auto link = [&](const std::string & name) {
+      return resolve(name, [&](const std::string & frame) {return robot.hasLinkModel(frame);});
+    };
+  try {
+    if (!read({collision + "capsule_names", collision + "ignored_collision_pairs",
+      collision + "plane_names", collision + "safe_distance", collision + "activation_distance",
+      collision + "release_distance", collision + "parallel_epsilon",
+      collision + "segment_length_epsilon", collision + "degenerate_axis_distance",
+      limits + "lower_limits", limits + "upper_limits", limits + "alpha", limits + "delta",
+      "left_arm_joints", "right_arm_joints", "base_frame"})) {return false;}
+
+    auto & options = pending.options;
+    auto & model = options.controller_collision;
+    model.safe_distance = get(collision + "safe_distance").as_double();
+    model.activation_distance = get(collision + "activation_distance").as_double();
+    model.release_distance = get(collision + "release_distance").as_double();
+    model.parallel_epsilon = get(collision + "parallel_epsilon").as_double();
+    model.segment_length_epsilon = get(collision + "segment_length_epsilon").as_double();
+    model.degenerate_axis_distance = get(collision + "degenerate_axis_distance").as_double();
+    for (double value : {model.safe_distance, model.activation_distance, model.release_distance,
+      model.parallel_epsilon, model.segment_length_epsilon, model.degenerate_axis_distance})
+    {
+      if (!std::isfinite(value)) {throw std::invalid_argument("nonfinite collision distance or epsilon");}
+    }
+    if (model.safe_distance < 0.0 || model.activation_distance < model.safe_distance ||
+      model.release_distance <= model.activation_distance || model.parallel_epsilon <= 0.0 ||
+      model.parallel_epsilon >= 1.0 || model.segment_length_epsilon <= 0.0 ||
+      model.degenerate_axis_distance <= 0.0)
+    {throw std::invalid_argument("invalid self_collision_avoidance distances or epsilons");}
+
+    const auto & capsules = get(collision + "capsule_names").as_string_array();
+    const auto & planes = get(collision + "plane_names").as_string_array();
+    if (capsules.empty()) {throw std::invalid_argument("capsule_names is empty");}
+    std::vector<std::string> fields;
+    for (const auto & name : capsules) {
+      const auto prefix = collision + "capsules." + name + ".";
+      for (const auto * field : {"start_frame", "end_frame", "radius"}) {fields.push_back(prefix + field);}
+    }
+    for (const auto & name : planes) {
+      const auto prefix = collision + "planes." + name + ".";
+      for (const auto * field : {"reference_frame", "normal_axis", "position", "allowed_side",
+        "bounds_min", "bounds_max", "checked_capsules"}) {fields.push_back(prefix + field);}
+    }
+    if (!read(fields)) {return false;}
+
+    std::map<std::string, std::size_t> indices;
+    for (const auto & name : capsules) {
+      if (name.empty() || !indices.emplace(name, model.capsules.size()).second) {
+        throw std::invalid_argument("empty or duplicate capsule name " + name);
+      }
+      const auto prefix = collision + "capsules." + name + ".";
+      const double radius = get(prefix + "radius").as_double();
+      if (!std::isfinite(radius) || radius <= 0.0) {
+        throw std::invalid_argument("invalid capsule radius for " + name);
+      }
+      model.capsules.push_back({name, link(get(prefix + "start_frame").as_string()),
+        link(get(prefix + "end_frame").as_string()), radius});
+    }
+    std::set<std::array<std::size_t, 2>> ignored;
+    for (const auto & pair : get(collision + "ignored_collision_pairs").as_string_array()) {
+      const auto comma = pair.find(',');
+      const auto a = indices.find(pair.substr(0, comma));
+      const auto b = comma == std::string::npos ? indices.end() : indices.find(pair.substr(comma + 1));
+      if (a == indices.end() || b == indices.end() || a == b) {
+        throw std::invalid_argument("invalid ignored collision pair " + pair);
+      }
+      ignored.insert({std::min(a->second, b->second), std::max(a->second, b->second)});
+    }
+    for (std::size_t i = 0; i < capsules.size(); ++i) {
+      for (std::size_t j = i + 1; j < capsules.size(); ++j) {
+        if (!ignored.count({i, j})) {model.capsule_pairs.push_back({i, j});}
+      }
+    }
+    std::set<std::string> plane_names;
+    for (const auto & name : planes) {
+      const auto prefix = collision + "planes." + name + ".";
+      const auto & frame = get(prefix + "reference_frame").as_string();
+      const auto & axis = get(prefix + "normal_axis").as_string();
+      const auto & side = get(prefix + "allowed_side").as_string();
+      const double position = get(prefix + "position").as_double();
+      const auto & minimum = get(prefix + "bounds_min").as_double_array();
+      const auto & maximum = get(prefix + "bounds_max").as_double_array();
+      if (name.empty() || !plane_names.insert(name).second || !std::isfinite(position) ||
+        (axis != "x" && axis != "y" && axis != "z") || (side != "positive" && side != "negative") ||
+        minimum.size() != 2 || maximum.size() != 2)
+      {throw std::invalid_argument("invalid bounded plane " + name);}
+      const Eigen::Vector2d min(minimum[0], minimum[1]), max(maximum[0], maximum[1]);
+      if (!min.allFinite() || !max.allFinite() || (min.array() >= max.array()).any() ||
+        !(max - min).allFinite())
+      {throw std::invalid_argument("invalid bounds for plane " + name);}
+      const std::size_t plane_index = model.planes.size();
+      const int normal_axis = axis == "x" ? 0 : (axis == "y" ? 1 : 2);
+      model.planes.push_back({name, link(frame.empty() ? get("base_frame").as_string() : frame),
+        normal_axis, position, side == "positive" ? 1.0 : -1.0, min, max});
+      const auto & selected = get(prefix + "checked_capsules").as_string_array();
+      std::set<std::string> checked;
+      for (const auto & capsule : selected.empty() ? capsules : selected) {
+        const auto it = indices.find(capsule);
+        if (it == indices.end() || !checked.insert(capsule).second) {
+          throw std::invalid_argument("invalid checked capsule " + capsule + " for plane " + name);
+        }
+        model.plane_pairs.push_back({it->second, plane_index});
+      }
+    }
+
+    // JointLimitsTask uses WholeBodyModel::all_joint_names(), left then right.
+    auto joints = get("left_arm_joints").as_string_array();
+    const auto & right = get("right_arm_joints").as_string_array();
+    joints.insert(joints.end(), right.begin(), right.end());
+    const auto & lower = get(limits + "lower_limits").as_double_array();
+    const auto & upper = get(limits + "upper_limits").as_double_array();
+    options.tp_joint_alpha = get(limits + "alpha").as_double();
+    options.tp_joint_delta = get(limits + "delta").as_double();
+    if (lower.size() > joints.size() || upper.size() > joints.size() ||
+      !std::isfinite(options.tp_joint_alpha) || options.tp_joint_alpha < 0.0 ||
+      !std::isfinite(options.tp_joint_delta) || options.tp_joint_delta <= options.tp_joint_alpha)
+    {throw std::invalid_argument("invalid joint_limits arrays or alpha/delta");}
+    const auto & variables = robot.getVariableNames();
+    std::set<std::string> resolved;
+    for (std::size_t i = 0; i < joints.size(); ++i) {
+      const auto name = resolve(joints[i], [&](const std::string & value) {
+          return std::find(variables.begin(), variables.end(), value) != variables.end();
+        });
+      const double lo = i < lower.size() ? lower[i] : 0.0;
+      const double hi = i < upper.size() ? upper[i] : 0.0;
+      if (!resolved.insert(name).second || !std::isfinite(lo) || !std::isfinite(hi)) {
+        throw std::invalid_argument("invalid joint_limits entry for " + name);
+      }
+      if (hi > lo) {options.tp_joint_limits.emplace(name, std::make_pair(lo, hi));}
+    }
+    for (const auto * arm : {&pending.arm_a, &pending.arm_b}) {
+      for (const auto & name : arm->joint_names) {
+        if (!resolved.count(name)) {throw std::invalid_argument("missing Task Priority joint " + name);}
+      }
+    }
+    return true;
+  } catch (const std::exception & exception) {
+    error = exception.what();
+    return false;
+  }
+}
+
+bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
+  const PendingPlan & pending, std::array<bool, 2> & use, std::string & error)
+{
+  std::vector<std::string> names;
+  for (const auto * side : facing_sides) {
+    names.push_back("tasks." + facing_.facing_task + ".use_" + side + "_offset");
+  }
+  std::vector<rcl_interfaces::msg::ParameterValue> values;
+  if (!readFacingParameters(pending, names, values, error)) {return false;}
   using Type = rcl_interfaces::msg::ParameterType;
   for (std::size_t i = 0; i < use.size(); ++i) {
-    const auto & value = response->values[i];
+    const auto & value = values[i];
     if (value.type != Type::PARAMETER_BOOL && value.type != Type::PARAMETER_NOT_SET) {
-      error = request->names[i] + " must be a boolean parameter"; return false;
+      error = names[i] + " must be a boolean parameter"; return false;
     }
     use[i] = value.type == Type::PARAMETER_BOOL && value.bool_value;
   }
@@ -1130,14 +1418,20 @@ bool PlanBimanualCartesianTrajectoryActionServer::wholeBodyNominal(
 
 bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-  bool & retryable, std::string & error)
+  bool & retryable, std::string & error,
+  std::optional<std::chrono::steady_clock::time_point> planning_deadline)
 {
   retryable = true;
-  const auto canceled = [this, pending]() {
-      return stopped_.load() || !execution_active_.load() ||
+  const auto canceled = [this, pending, planning_deadline]() {
+      return stopped_.load() || (!planning_deadline && !execution_active_.load()) ||
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(stpik_timeout_);
+  if (canceled()) {error = "STPIK canceled"; return false;}
+  const auto now = std::chrono::steady_clock::now();
+  const double timeout = planning_deadline ? std::min(stpik_timeout_,
+    std::chrono::duration<double>(*planning_deadline - now).count()) : stpik_timeout_;
+  if (timeout <= 0.0) {error = "STPIK budget exhausted before check"; return false;}
+  const auto deadline = now + std::chrono::duration<double>(timeout);
   while (!facing_.checker->action_server_is_ready()) {
     if (canceled()) {error = "STPIK canceled"; return false;}
     if (std::chrono::steady_clock::now() >= deadline) {
