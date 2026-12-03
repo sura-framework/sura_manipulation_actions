@@ -176,14 +176,23 @@ CartesianViews CartesianTrajectoryVisualization::publish(
   views.arm_b_path.header = views.arm_a_path.header;
 
   const Eigen::Isometry3d reference_from_model = plan.model_from_reference.inverse();
-  const auto count = plan.trajectory->getWayPointCount();
+  const auto count = plan.facing_timing ? plan.facing_right_poses.size() :
+    plan.trajectory->getWayPointCount();
+  Eigen::Isometry3d left, right;
   for (std::size_t i = 0; i < count; ++i) {
-    const auto & state = plan.trajectory->getWayPoint(i);
+    if (plan.facing_timing) {
+      left = reference_from_model * plan.initial_arm_a_pose;
+      right = reference_from_model * plan.facing_right_poses[i];
+    } else {
+      const auto & state = plan.trajectory->getWayPoint(i);
+      left = reference_from_model * arm_a.controlledPose(state);
+      right = reference_from_model * arm_b.controlledPose(state);
+    }
     geometry_msgs::msg::PoseStamped pose;
     pose.header = views.arm_a_path.header;
-    pose.pose = poseMessage(reference_from_model * arm_a.controlledPose(state));
+    pose.pose = poseMessage(left);
     views.arm_a_path.poses.push_back(pose);
-    pose.pose = poseMessage(reference_from_model * arm_b.controlledPose(state));
+    pose.pose = poseMessage(right);
     views.arm_b_path.poses.push_back(pose);
   }
   auto joints = plan.joint_trajectory;
@@ -203,13 +212,8 @@ CartesianViews CartesianTrajectoryVisualization::publish(
     markers.markers.push_back(pathMarker(views.arm_b_path,
       marker_namespace_ + "/arm_b_path", 1.0F, 0.5F, 0.1F));
   }
-  if (publish_markers_) {
+  if (publish_markers_ && count > 0) {
     // Line between both final tools and the goal pointing axis of each one.
-    const auto & last = plan.trajectory->getLastWayPoint();
-    const Eigen::Isometry3d left =
-      reference_from_model * arm_a.controlledPose(last);
-    const Eigen::Isometry3d right =
-      reference_from_model * arm_b.controlledPose(last);
     markers.markers.push_back(segmentMarker(views.arm_a_path.header,
       marker_namespace_ + "/facing_line", 0, left.translation(), right.translation(), false,
       0.7F, 0.3F, 1.0F));

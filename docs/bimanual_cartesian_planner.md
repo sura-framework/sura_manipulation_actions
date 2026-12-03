@@ -1,13 +1,11 @@
 # Planificación bimanual de *facing*
 
-`PlanBimanualCartesianTrajectory` planifica una trayectoria articular conjunta en la que las dos herramientas se encaran: cada una apunta hacia la otra a lo largo de la línea que las une, con un roll relativo y una distancia pedidos. Solo se mueven las articulaciones de los brazos; la base queda fija. No usa planner local. De cada plan salen dos referencias ligadas por el progreso geométrico `s ∈ [0,1]`:
-
-| Prioridad | Referencia | Destino (backend `facing`) |
-| --- | --- | --- |
-| Primaria | `facing_path`: referencia de facing en función de `s`, sin tiempos | `EndEffectors_Facing` |
-| Secundaria | `joint_trajectory` temporizada, con `nominal_progress` por punto | `robot_nominal`, solo brazos |
-
-La acción planifica por defecto sin ejecutar; no activa tareas ni cambia controladores.
+`PlanBimanualCartesianTrajectory` acerca y orienta las dos herramientas a partir
+del estado medido. El backend `facing` genera por defecto un camino geométrico y
+el controlador aplica su jerarquía al seguirlo. Los backends articulares
+`controller` y `task` calculan una trayectoria conjunta con IK y comprobaciones
+de colisión. La acción deja el plan pendiente por defecto y el operador activa
+las tareas y los controladores.
 
 ## Lanzamiento y lifecycle
 
@@ -31,18 +29,18 @@ La acción por defecto es `/cirtesub/manipulation/plan_bimanual_cartesian_trajec
 
 ## Offsets de la punta y la ranura
 
-Con el backend `facing`, el servidor lee `tasks.EndEffectors_Facing.use_left_offset`
-y `tasks.EndEffectors_Facing.use_right_offset` del controlador al planificar.
-Cada flag activo hace que el eje de apuntado, el roll y la distancia se calculen
-en el frame desplazado de ese lado. La pose controlada es la pose de la
-herramienta multiplicada por el offset local. La previsualización y los
-marcadores bimanuales representan esos mismos puntos.
+Con el backend `facing`, el servidor lee `use_left_offset` y
+`use_right_offset` de las tareas de seguimiento y de seguridad del par.
+La primera tarea de seguimiento (`Facing_pointing` por defecto) define la
+geometría del plan, de los marcadores y del seguimiento.
+Cada pose controlada es la pose de la herramienta multiplicada por su offset local.
 
-`zip_tie_facing_offsets:=true` en `manipulation_actions.launch.py` reenvía
-`brida/head_insertion_pose` a `EndEffectors_Facing/left_offset` y
-`brida/tip_pose` a `EndEffectors_Facing/right_offset` bajo el prefijo de tareas
-del controlador. Los mensajes son `PoseStamped` en el frame local de la
-herramienta (`cirtesub/alpha_{left,right}/standard_jaws_tool` por defecto).
+`zip_tie_facing_offsets:=true` reenvía `brida/head_insertion_pose` al
+`left_offset` de las cuatro tareas. Reenvía `brida/tip_pose` al `right_offset`
+de `Facing_max_distance` y desplaza ese punto 0.11 m a lo largo de su Z negativa
+para `Facing_pointing`, `Facing_roll` y `Facing_distance`. Los mensajes son
+`PoseStamped` en el frame local de la herramienta. El parámetro de launch
+`facing_insertion_shift` ajusta ese desplazamiento.
 Se pueden configurar los tópicos del planificador con
 `arms.<arm>.facing_offset_topic`. Los relays están desactivados por defecto y
 los flags se configuran en el controlador. `zip_tie_tip_offset` sigue
@@ -70,10 +68,10 @@ envía un nuevo goal.
 | `left_pointing_axis`, `right_pointing_axis` | Eje puro con signo (±x, ±y, ±z) de cada herramienta, en su propio frame, que apunta a la otra. |
 | `roll_angle` | Roll relativo alrededor de la línea izquierda → derecha [rad]. `NaN` mantiene el medido. |
 | `distance` | Distancia entre herramientas [m], no menor que `planning.facing_min_distance`. |
-| `pointing_tolerance` | Ángulo admitido entre cada eje y su referencia [rad], en todo el recorrido. |
-| `roll_tolerance`, `distance_tolerance` | Tolerancias de roll [rad] y distancia [m]. Cero es estricto (`1e-6`). |
-| `cartesian_step`, `planning_time` | Resolución lineal y presupuesto temporal. Valores no positivos usan el YAML. |
-| `velocity_scaling`, `acceleration_scaling` | Factores de límites articulares en `(0, 1]`; cero usa el YAML. |
+| `pointing_tolerance` | Ángulo admitido entre cada eje y su referencia [rad] en el planificador articular. |
+| `roll_tolerance`, `distance_tolerance` | Tolerancias de roll [rad] y distancia [m] para el planificador articular. Cero es estricto (`1e-6`). |
+| `cartesian_step`, `planning_time` | Resolución de muestreo lineal y presupuesto de cálculo del planificador articular. Valores no positivos usan el YAML. |
+| `velocity_scaling`, `acceleration_scaling` | Factores de los límites geométricos o articulares en `(0, 1]`; cero usa el YAML. |
 | `execute` | `false`: publicar y esperar el servicio de ejecución. |
 | `execution_backend` | `controller`, `task` o `facing`; vacío usa el parámetro del servidor. |
 | `use_stpik` | Simula el seguimiento antes de ejecutar con el backend `facing`. Obligatorio con cualquiera de las dos opciones de optimización. |
@@ -83,15 +81,51 @@ El goal no elige brazos: son `pairs.<active_pair>.arms`, en orden `[izquierdo, d
 
 El cero del roll usa un eje de referencia cíclico de cada herramienta, con el signo de su eje de apuntado: ±x → ±y, ±y → ±z, ±z → ±x. El roll es el ángulo con signo, alrededor de la línea, desde la referencia izquierda hasta la derecha, ambas proyectadas en el plano normal. Es la misma geometría que usa `EndEffectorsFacingTask` (`facing_geometry.hpp`).
 
-La referencia empieza en la geometría medida, así que el robot no necesita estar encarado: distancia y roll (arco corto) se interpolan linealmente y el eje de apuntado de cada herramienta recorre el arco corto desde su dirección actual hacia la otra herramienta hasta el eje pedido. Se rechazan el estado inicial con herramientas a menos de la distancia mínima, con roll indefinido (un eje de referencia paralelo a la línea) o con una herramienta apuntando exactamente en sentido contrario, y cualquier recorrido en el que la geometría deje de estar definida. El primer punto articular conserva la configuración medida.
+La referencia empieza en la geometría medida. Cada eje de apuntado sigue el
+arco corto desde la dirección medida hasta el eje pedido. El camino geométrico
+elige un arco determinista cuando los ejes son antipodales y usa roll cero si el
+roll inicial está indefinido. La distancia mínima sigue siendo necesaria para
+medir la línea entre ambas herramientas.
 
-**Primero dirección y roll, después distancia.** Con `a` en `[0, 1)`, tomado del campo `facing_orientation_fraction` del goal o, si es negativo (el valor por defecto del goal), de `planning.facing_orientation_fraction` (0.4 por defecto), el camino tiene dos tramos: hasta `s = a` los ejes de apuntado y el roll llegan al objetivo manteniendo la distancia medida; después solo cambia la distancia. Cada tramo arranca y termina suave y hay un nudo exacto en `s = a`. Si el cambio angular es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que 2 mm, no hay tramos. Con `a = 0` todo cambia a la vez. Se aplica al planner punto a punto y al modo optimizado, y si la búsqueda punto a punto falla, el mensaje indica el tramo (orientación o distancia). `facing_path` contiene los nudos del camino y `nominal_progress` sitúa cada punto de la trayectoria en él.
+## Plan geométrico
 
-La velocidad se elige antes de planificar; para cambiarla en un plan pendiente, envía un goal nuevo. `planning_time` limita el cálculo, no la duración del movimiento.
+Con ambas opciones de optimización desactivadas, una vez capturada la geometría
+el servidor construye `facing_path` sin resolver IK ni buscar colisiones. El
+primer tramo cambia el apuntado y el roll hasta el objetivo, manteniendo la
+distancia medida salvo que se especifique `orientation_phase_distance`. El
+segundo tramo solo cambia la distancia. La frontera de progreso se toma de
+`facing_orientation_fraction` o de `planning.facing_orientation_fraction`
+(0.4 por defecto). Los cambios menores que `planning.angular_step` en ángulo o
+2 mm en distancia pueden compartir un tramo, salvo con una distancia de fase
+explícita. Con fracción cero todos los cambios comparten un tramo y
+`orientation_phase_distance` se ignora.
 
-`relative_reference_frame` (en Alpha `cirtesub/base_link`) debe ser un link que no se mueva con las articulaciones comandadas; en él se expresan paths y markers.
+Cada fase tiene un perfil trapezoidal independiente de reposo a reposo. El
+mayor cambio de apuntado o roll y el cambio de distancia determinan su duración.
+`facing.angular_velocity` y `facing.angular_acceleration` valen 0.2 rad/s y
+0.2 rad/s² por defecto. `facing.linear_velocity` y `facing.linear_acceleration`
+valen 0.02 m/s y 0.02 m/s². Los factores del goal escalan los límites
+correspondientes. STPIK y el ejecutor usan ese mismo perfil y su derivada.
 
-**Distancia de la fase de orientación.** El campo `orientation_phase_distance` del goal es la distancia a la que debe llegarse al terminar la fase (`s = a`); desde ella la segunda fase va hasta `distance`. Negativo (por defecto) conserva la medida. Con `a = 0` se ignora.
+El resultado contiene `facing_path`, `left_path` y `right_path`, con un
+valor de `nominal_progress` por pose de la previsualización y una
+`joint_trajectory` vacía. La previsualización fija la pose medida del punto
+controlado izquierdo. Coloca el punto derecho a la distancia de referencia
+sobre el eje de apuntado izquierdo de cada muestra y orienta la herramienta
+derecha para cumplir su apuntado y su roll. Si el roll está indefinido, usa
+la rotación mínima desde la orientación medida para alinear el eje derecho.
+Los paths están expresados en `relative_reference_frame` (por ejemplo,
+`cirtesub/base_link`). Son poses deseadas. El movimiento de ambos brazos lo
+determina la jerarquía del controlador.
+
+## Plan con IK
+
+El planificador articular conserva la configuración medida en el primer
+punto y valida colisiones, límites articulares y tolerancias. Con una
+fracción positiva puede omitir la división en dos fases si el cambio angular
+es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que
+2 mm, salvo cuando se pide una distancia de fase explícita. El mismo planner
+se usa en la búsqueda opcional de postura inicial.
 
 **Primera fase en espacio articular** (`planning.facing_joint_orientation_phase: true`). La primera fase no sigue una referencia impuesta: se busca una postura en `s = a` que cumpla el objetivo de orientación a esa distancia y desde la que la fase de distancia sea completable, y se une con la postura inicial en articulaciones (recta o RRT-Connect). En todo ese tramo se respetan límites articulares, colisiones y: distancia dentro de `facing_phase_distance_margin` de [inicial, fase] y nunca por encima de `facing_phase_max_distance` (0 = sin máximo); cada apuntado y el roll dentro de `facing_phase_pointing_margin` / `facing_phase_roll_margin` de su recorrido de inicio a objetivo. `facing_path` se calcula en ese tramo por cinemática directa sobre la trayectoria temporizada, así que facing, STPIK y la ejecución lo siguen igual que antes. El objeto que une las herramientas no se modela: estos límites son su única protección.
 
@@ -99,7 +133,8 @@ La velocidad se elige antes de planificar; para cambiarla en un plan pendiente, 
 
 ## Optimización de toda la trayectoria (`optimize_trajectory_nominal`)
 
-Con este campo (casilla **Optimize whole trajectory (robot_nominal)** en RQT), el servidor usa el planificador local como semilla del optimizador global del controlador (`task_priority/prepare_cartesian_posture`).
+Las tareas separadas rechazan este campo antes de planificar. En una jerarquía
+con un único plugin `EndEffectorsFacingTask`, esta opción (casilla **Optimize whole trajectory (robot_nominal)** en RQT), el servidor usa el planificador local como semilla del optimizador global del controlador (`task_priority/prepare_cartesian_posture`).
 
 1. El servidor envía el camino de facing del plan local, sus fases y las posiciones articulares en función del progreso. Usa la mayor duración entre la del plan local y la estimada con `facing.max_linear_velocity` y `facing.max_angular_velocity` multiplicadas por `velocity_scaling`. Si falla el plan local, avisa por feedback y el controlador proyecta la semilla sobre la referencia por tramos.
 2. El controlador interpola la semilla por progreso con un perfil quíntico de reposo a reposo y optimiza la trayectoria completa con SQP. Si falla, recurre a la búsqueda por capas con programación dinámica. El coste secundario `posture.nominal.phase_weight` penaliza los excesos sobre los límites de la primera fase y sobre las tolerancias de orientación durante la fase de distancia.
@@ -337,33 +372,53 @@ colcon test-result --verbose
 
 ## Backend `facing`
 
-Se elige por goal (`execution_backend:=facing`) o como valor del servidor; el valor `pose` del launch común se trata como `facing`. Requisitos, que el servidor comprueba con el servicio `.../task_priority/check_facing_execution` sin cambiar la jerarquía:
+Se elige por goal (`execution_backend:=facing`) o como valor del servidor.
+El valor `pose` del launch común se trata como `facing`. El servicio
+`.../task_priority/check_facing_execution` comprueba cada tarea configurada
+sin cambiar la jerarquía. Con `task_priority_controller` activo, habilita
+`Facing_max_distance`, `Facing_pointing`, `Facing_roll` y `Facing_distance`
+sobre los frames de herramienta del planificador. Deshabilita `left_pose`,
+`right_pose` y `bimanual_joint_trajectory` según `pairs.<nombre>.disabled_tasks`.
 
-- `task_priority_controller` activo.
-- `EndEffectors_Facing` habilitada, sobre los mismos frames de herramienta y con `min_distance` no mayor que `planning.facing_min_distance`.
-- `robot_nominal` habilitada y con prioridad por debajo de la de facing.
-- `left_pose`, `right_pose` y `bimanual_joint_trajectory` deshabilitadas. Las tareas de pose de las puntas no intervienen ni en la simulación ni en la ejecución.
+| Tarea | Prioridad en Alpha y Bravo | Función |
+| --- | --- | --- |
+| `Facing_max_distance` | 3 | Límite euclídeo con activación a 0.45 m, consigna de retención 0.43 m y límite duro 0.50 m. |
+| `Facing_pointing` | 24 | Igualdad de cuatro filas para apuntar ambas herramientas. Define la geometría de referencia. |
+| `Facing_roll` | 25 | Banda de roll activa cuando ambos ejes están alineados. |
+| `Facing_distance` | 26 | Igualdad de distancia firmada. |
 
-El servidor comprueba la jerarquía y el estado inicial. Con `use_stpik`, simula el seguimiento antes de ejecutar o durante la planificación si se optimiza la postura inicial. Durante la ejecución publica las dos referencias cada 10 ms con el reloj ROS, usando el mismo progreso `s(t)`.
+Con `use_stpik: true`, `check_cartesian_trajectory` recibe `facing_path`,
+`facing_timing` y la lista ordenada de tareas de seguimiento y seguridad
+antes del primer envío. Las tareas de seguridad conservan sus propios
+límites y participan en la simulación sin recibir la referencia. STPIK
+trata cualquier distancia euclídea en modo `set_based` como límite físico.
+Si la simulación falla, la acción devuelve el código y mensaje de STPIK. Con
+`use_stpik: false`, el servidor empieza directamente después de comprobar
+la disponibilidad de la jerarquía.
 
-- `.../tasks/EndEffectors_Facing/facing_reference`, con feedforward `dref/ds · ds/dt`.
-- `.../tasks/robot_nominal/reference`, con las articulaciones y velocidades planificadas y la máscara `activation` que anula las seis filas de base. Con la base anulada, `robot_nominal` solo sigue los brazos y no reapunta `base_pose`.
+Cada 10 ms el servidor publica el mismo `FacingReference` en
+`.../tasks/<id>/facing_reference` de cada tarea de seguimiento, con feedforward
+`dref/ds · ds/dt` calculado con el reloj ROS. Un plan con nominal articular
+también publica en `.../tasks/robot_nominal/reference`, con las seis filas de
+base enmascaradas. Ese modo requiere `robot_nominal` habilitada por debajo de
+las tareas de igualdad de facing. STPIK usa la nominal y `nominal_progress`
+como fuente de tiempo en ese caso.
 
-El servidor mide el facing con los estados articulares: aborta si sale de `execution.facing_path_tolerance` durante el recorrido, termina al entrar en `execution.facing_goal_tolerance` una vez acabado el tiempo y falla si no lo consigue en `execution.goal_time_tolerance`. En todos los casos deja ambas referencias con velocidad cero donde se detuvieron (en el objetivo si tuvo éxito).
+El seguimiento mide las seis filas geométricas de la primera tarea y aplica
+la rampa de tolerancias y las reglas de activación de roll. El servidor
+comprueba `execution.facing_path_tolerance` durante el recorrido y
+`execution.facing_goal_tolerance` hasta `execution.goal_time_tolerance`
+después de terminar el perfil. Al detenerse deja las referencias publicadas
+con velocidad cero.
 
-```bash
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: left_pose, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: right_pose, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: bimanual_joint_trajectory, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: EndEffectors_Facing, enabled: true}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: robot_nominal, enabled: true}'
-```
-
-STPIK recibe en `check_cartesian_trajectory` el `facing_path`, la nominal (articulaciones, base y máscara) y `nominal_progress`, y simula la jerarquía completa. Las tolerancias `execution.facing_path_tolerance` y `execution.facing_goal_tolerance` siguen el orden de las filas; junto a `execution.goal_time_tolerance` y `facing.stpik_timeout` son parámetros del servidor. Con la ganancia por defecto de facing (0.2) la convergencia final puede requerir ampliar `execution.goal_time_tolerance`.
-
-Parámetros por par (`pairs.<nombre>.`): `facing_task`, `nominal_task`, `facing_reference_topic`, `nominal_reference_topic`, `facing_stpik_action`, `facing_ready_service` y `disabled_tasks`.
+`pairs.<nombre>.facing_tasks` tiene por defecto
+`[Facing_pointing, Facing_roll, Facing_distance]`. Una lista vacía usa
+`pairs.<nombre>.facing_task` (`Facing_pointing` por defecto).
+`pairs.<nombre>.facing_guard_tasks` tiene por defecto
+`[Facing_max_distance]`. Un valor `[]` en la configuración de launch
+deja vacía la lista de guardas comprobada por el servidor. Un ID presente en
+ambas listas conserva su función de seguridad. Las comprobaciones de
+disponibilidad y de offsets abarcan ambas listas. Solo las tareas de
+seguimiento requieren un suscriptor de referencia.
+Los tópicos de la primera tarea de seguimiento pueden configurarse con
+`facing_reference_topic` y `arms.<arm>.facing_offset_topic`.

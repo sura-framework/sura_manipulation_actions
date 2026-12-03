@@ -37,6 +37,10 @@ def _setup(context):
         if argument(launch_name):
             config[parameter_name] = argument(launch_name)
 
+    arms = config["arm_names"][:1]
+    facing_marker = {}
+    if bimanual:
+        arms, _, facing_marker = settings.configure_facing(config)
     parameters = [
         {
             "robot_description": settings.description_parameter(),
@@ -55,7 +59,6 @@ def _setup(context):
     )]
     if argument("launch_planning_markers").lower() == "true":
         mode = "bimanual" if bimanual else "cartesian"
-        arms = config["arm_names"][:2 if bimanual else 1]
         actions.append(Node(
             package="task_priority_kinematic_control_rqt",
             executable="planning_marker_server", name="planning_marker_server",
@@ -65,6 +68,7 @@ def _setup(context):
                 f"{mode}.reference_frame": config[reference],
                 f"{mode}.arm_names": arms,
                 f"{mode}.tool_frames": [config[f"arms.{arm}.tip_frame"] for arm in arms],
+                **facing_marker,
             }]))
     if argument("launch_marker_visualization").lower() == "true":
         actions.insert(0, Node(

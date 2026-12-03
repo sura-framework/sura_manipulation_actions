@@ -10,6 +10,7 @@
 
 #include "sura_manipulation_actions/controller_collision_model.hpp"
 #include "sura_manipulation_actions/facing_geometry.hpp"
+#include "sura_manipulation_actions/facing_timing.hpp"
 #include "sura_manipulation_actions/msg/facing_phases.hpp"
 
 #include <functional>
@@ -189,7 +190,7 @@ struct PlannedTrajectory
   trajectory_msgs::msg::MultiDOFJointTrajectory base_trajectory;
   Eigen::Isometry3d base_reference_pose = Eigen::Isometry3d::Identity();
   std::vector<bool> available_dofs;
-  // One nominal-path parameter per final (possibly refined) trajectory waypoint.
+  // One geometric progress value per joint waypoint or desired tool pose sample.
   std::vector<double> progress_values;
   std::string reference_frame;
   Eigen::Isometry3d model_from_reference = Eigen::Isometry3d::Identity();
@@ -201,11 +202,19 @@ struct PlannedTrajectory
   facing::PureAxis facing_left_goal, facing_right_goal;
   facing::Reference facing_start, facing_target;
   std::vector<facing::Knot> facing_path;
+  std::optional<facing::Timing> facing_timing;
+  // Model-frame preview of the right controlled tip. The left stays at initial_arm_a_pose.
+  std::vector<Eigen::Isometry3d> facing_right_poses;
   msg::FacingPhases facing_phases;
   bool facing_repositioning = false;
   double repositioning_end_progress = 0.0;
   msg::FacingPhases repositioning_phases;
 };
+
+bool planGeometricFacing(
+  const moveit::core::RobotState & start, const Arm & left, const Arm & right,
+  const GoalSpec & goal, const Options & options, facing::MotionLimits limits,
+  PlannedTrajectory & output, std::string & error);
 
 struct InitialPostureProposal
 {

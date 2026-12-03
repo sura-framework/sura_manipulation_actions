@@ -18,7 +18,7 @@ float64 cartesian_step
 float64 planning_time
 # false keeps the goal pending until execute_pending_trajectory is called.
 bool execute
-# Joint velocity/acceleration limit factors in (0, 1]; zero uses server defaults.
+# Joint or geometric facing velocity/acceleration factors in (0, 1]; zero uses server defaults.
 # These determine trajectory timing, not the planning computation budget.
 float64 velocity_scaling
 float64 acceleration_scaling
@@ -50,11 +50,13 @@ float64 tolerance_ramp 0.0
 bool success
 string message
 trajectory_msgs/JointTrajectory joint_trajectory
-# Geometric progress in [0, 1] of each joint_trajectory point.
+# Geometric progress in [0, 1] of each tool pose sample for a geometric facing plan,
+# or each joint_trajectory point for a plan with joints.
 float64[] nominal_progress
 # Facing reference as a function of progress (no timing).
 FacingPath facing_path
-# Tool paths reached by forward kinematics, in relative_reference_frame (zero stamp).
+# Desired controlled tip poses for geometric facing, or poses from forward kinematics.
+# Both use relative_reference_frame and zero stamps.
 nav_msgs/Path left_path
 nav_msgs/Path right_path
 ---

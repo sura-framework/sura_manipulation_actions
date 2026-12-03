@@ -54,6 +54,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RobotNominalReference.msg"
   "msg/FacingPathPoint.msg"
   "msg/FacingPath.msg"
+  "msg/FacingPhaseTiming.msg"
   "msg/FacingPhases.msg"
   "msg/FacingReference.msg"
   "srv/UpdatePlanningTarget.srv"
@@ -86,6 +87,7 @@ ament_target_dependencies(trajectory_execution control_msgs rclcpp rclcpp_action
 
 add_library(bimanual_cartesian_planning STATIC
   src/bimanual_cartesian_planner.cpp
+  src/geometric_facing_plan.cpp
   src/controller_collision_model.cpp
   src/cartesian_trajectory_timing.cpp
   src/cartesian_moveit_context.cpp

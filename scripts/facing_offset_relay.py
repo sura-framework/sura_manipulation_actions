@@ -34,7 +34,7 @@ def main(args=None):
             shifted = self.declare_parameter(
                 "shifted_tasks", ["Facing_pointing", "Facing_roll", "Facing_distance"]).value
             unshifted = self.declare_parameter(
-                "unshifted_tasks", ["Facing_max_distance", "EndEffectors_Facing"]).value
+                "unshifted_tasks", ["Facing_max_distance"]).value
             self.shift = self.declare_parameter("insertion_shift", 0.11).value
             if not isfinite(self.shift) or self.shift < 0.0:
                 raise ValueError("insertion_shift must be finite and nonnegative")

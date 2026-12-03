@@ -110,28 +110,8 @@ def _setup(context):
                 config[f"arms.{arm}.task_action"] = endpoint
         mode = "bimanual" if flag == "launch_bimanual_cartesian" else "cartesian"
         if mode == "bimanual":
-            pair = config.get("active_pair", config["pair_names"][0])
-            selected = config[f"pairs.{pair}.arms"]
-            pair_prefix = f"pairs.{pair}"
-            manager = config.get(f"{pair_prefix}.task_manager_service", "")
-            manager_suffix = "/controller_manager/list_controllers"
-            controller_ns = (manager[:-len(manager_suffix)] if manager.endswith(manager_suffix)
-                             else settings.manager_topic)
-            facing_task_prefix = f"{controller_ns}/task_priority/tasks"
-            facing_tasks_key = f"{pair_prefix}.facing_tasks"
-            tasks = config.get(facing_tasks_key,
-                               ["Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"])
-            if not tasks:
-                # Humble launch cannot pass an empty list in an inline parameter dictionary.
-                tasks = [config.get(f"{pair_prefix}.facing_task", "EndEffectors_Facing")]
-            config[facing_tasks_key] = tasks
-            facing_topic = f"{facing_task_prefix}/{tasks[0]}"
-            marker_parameters["facing.offset_max_age"] = config.get("facing.offset_max_age", 0.5)
-            for arm, side in zip(selected, ("left", "right")):
-                offset = f"arms.{arm}.facing_offset_topic"
-                marker_parameters[offset] = config.get(offset, f"{facing_topic}/{side}_offset")
-                use_offset = f"arms.{arm}.facing_use_offset_topic"
-                marker_parameters[use_offset] = f"{facing_topic}/{side}_use_offset"
+            selected, facing_task_prefix, facing_marker = settings.configure_facing(config)
+            marker_parameters.update(facing_marker)
         else:
             selected = config["arm_names"][:1]
         marker_parameters.update({
@@ -156,6 +136,7 @@ def _setup(context):
                 "task_topic_prefix": facing_task_prefix,
                 "tip_pose_topic": settings.topic("brida/tip_pose"),
                 "head_insertion_pose_topic": settings.topic("brida/head_insertion_pose"),
+                "unshifted_tasks": ["Facing_max_distance"],
                 "insertion_shift": float(arg("facing_insertion_shift")),
                 "use_sim_time": enabled("use_sim_time"),
             }]))

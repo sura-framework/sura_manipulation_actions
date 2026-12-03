@@ -299,14 +299,15 @@ inline Eigen::Vector3d interpolateAxis(
   const Eigen::Vector3d c = from.cross(to);
   const double sine = c.norm();
   const double angle = std::atan2(sine, from.dot(to));
-  if (sine < kAlignedEpsilon) {
+  if (sine == 0.0 && angle == 0.0) {
     if (rate) {rate->setZero();}
-    return u < 1.0 ? from : to;
+    return from;
   }
-  const Eigen::Vector3d normal = c / sine;
+  // Exactly antipodal axes admit any great circle. Use a deterministic one.
+  const Eigen::Vector3d normal = sine > 0.0 ? Eigen::Vector3d(c / sine) : from.unitOrthogonal();
   const Eigen::Vector3d out = Eigen::AngleAxisd(u * angle, normal) * from;
   if (rate) {*rate = angle * normal.cross(out);}
-  return out;
+  return u >= 1.0 ? to : out;
 }
 
 // Linear distance and shortest-arc roll/axes between two references, u in [0, 1].
@@ -334,7 +335,7 @@ struct Knot
 };
 
 // Piecewise path of facing references parametrized by geometric progress in [0, 1]. It
-// carries no timing: the caller maps time to progress with the joint trajectory.
+// carries no timing: the caller supplies the time-to-progress map.
 class Path
 {
 public:
@@ -394,14 +395,15 @@ private:
 inline bool endpoints(
   const Eigen::Isometry3d & left, const Eigen::Isometry3d & right,
   const PureAxis & left_goal, const PureAxis & right_goal, double roll_request, double distance,
-  double min_distance, Reference & start, Reference & target, std::string & error)
+  double min_distance, Reference & start, Reference & target, std::string & error,
+  bool require_unambiguous = true)
 {
   Reference goal_axes;
   goal_axes.left_axis = left_goal.vector();
   goal_axes.right_axis = right_goal.vector();
   const auto measured = evaluate(left, right, {}, {}, left_goal, right_goal, goal_axes, min_distance);
   if (!measured.valid) {error = "Initial tools are closer than the facing minimum distance"; return false;}
-  if (!measured.roll_valid) {
+  if (require_unambiguous && !measured.roll_valid) {
     error = "Initial facing roll is undefined: a roll reference axis is parallel to the line between the tools";
     return false;
   }
@@ -412,7 +414,7 @@ inline bool endpoints(
   for (const double cosine : {start.left_axis.dot(goal_axes.left_axis),
     start.right_axis.dot(goal_axes.right_axis)})
   {
-    if (cosine < -1.0 + 1.0e-6) {
+    if (require_unambiguous && cosine < -1.0 + 1.0e-6) {
       error = "A tool points exactly away from the other one; the shortest pointing path is ambiguous";
       return false;
     }

@@ -155,6 +155,32 @@ class RobotSettings:
             raise ValueError(f"{filename} must contain /**: ros__parameters:")
         return self.render(document["/**"]["ros__parameters"])
 
+    def configure_facing(self, config):
+        pair = config.get("active_pair", config["pair_names"][0])
+        prefix = f"pairs.{pair}"
+        arms = config[f"{prefix}.arms"]
+        manager = config.get(f"{prefix}.task_manager_service", "")
+        suffix = "/controller_manager/list_controllers"
+        controller_ns = manager[:-len(suffix)] if manager.endswith(suffix) else self.manager_topic
+        task_prefix = f"{controller_ns}/task_priority/tasks"
+        tasks_key = f"{prefix}.facing_tasks"
+        guards_key = f"{prefix}.facing_guard_tasks"
+        guards = config.get(guards_key, ["Facing_max_distance"])
+        followers = [task for task in config.get(
+            tasks_key, ["Facing_pointing", "Facing_roll", "Facing_distance"]) if task not in guards]
+        if not followers:
+            followers = [config.get(f"{prefix}.facing_task", "Facing_pointing")]
+        config[tasks_key] = followers
+        # Humble cannot load [] from a ROS parameter file.
+        config[guards_key] = guards or [""]
+        reference_topic = f"{task_prefix}/{followers[0]}"
+        marker = {"facing.offset_max_age": config.get("facing.offset_max_age", 0.5)}
+        for arm, side in zip(arms, ("left", "right")):
+            offset = f"arms.{arm}.facing_offset_topic"
+            marker[offset] = config.get(offset, f"{reference_topic}/{side}_offset")
+            marker[f"arms.{arm}.facing_use_offset_topic"] = f"{reference_topic}/{side}_use_offset"
+        return arms, task_prefix, marker
+
     def controller(self, arm):
         return f"{self.manager_topic}/{arm}_joint_trajectory_controller"
 

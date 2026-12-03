@@ -1,16 +1,28 @@
 # Plan: facing con planner global, optimización completa y planner local
 
-Estado: fases 1 (secundaria en `robot_nominal` con máscara de base) y 2 (optimizador global con facing) implementadas; ver `bimanual_cartesian_planner.md`. Fase 3 (dirección y roll antes que distancia) implementada. Pendiente: planner local. Retoma el planner local que quedó fuera del plan inicial.
+## Modo disponible
 
-## Objetivo
+El backend `facing` prepara un camino geométrico de apuntado y roll
+seguido por el cambio de distancia. Cada fase tiene tiempos propios. La
+comprobación opcional STPIK simula la jerarquía con esos tiempos antes del
+streaming. `Facing_pointing` define las filas de seguimiento y comparte la
+referencia con `Facing_roll` y `Facing_distance`. `Facing_max_distance`
+mantiene su límite físico en la jerarquía sin recibir la referencia.
+El modo geométrico no necesita una referencia de `robot_nominal`.
 
-Aplicar al facing bimanual la cadena del cartesian planner de un brazo:
+La búsqueda de postura inicial sigue produciendo una nominal articular y
+la valida con STPIK. La optimización de toda la trayectoria sigue disponible
+con el plugin combinado `EndEffectorsFacingTask`. Para usarla con las tareas
+separadas habrá que generalizar el optimizador. El predictor local de facing
+también queda pendiente. Consulta [la guía de planificación bimanual](bimanual_cartesian_planner.md)
+para configurar y ejecutar el modo actual.
 
-```
-global (camino + postura por punto) → optimización de toda la trayectoria → ejecución con planner local
-```
+## Objetivo del trabajo pendiente
 
-Primaria: `EndEffectors_Facing` siguiendo `facing_path` por progreso `s`. Secundaria: referencia articular de los 8 joints, enviada por streaming. Base fija.
+Extender al facing bimanual la cadena de optimización y predicción local del
+planificador cartesiano de un brazo. La optimización necesita representar
+las igualdades y restricciones de las tareas separadas a lo largo del camino
+y calcular una referencia articular opcional para `robot_nominal`.
 
 ## Lo que ya existe
 
@@ -28,8 +40,8 @@ Primaria: `EndEffectors_Facing` siguiendo `facing_path` por progreso `s`. Secund
 | --- | --- | --- |
 | Tarea secundaria | `robot_nominal`, con la base desactivada | Optimizador y predictor ya dependen de ella. Sustituye a `bimanual_joint_trajectory` en este modo |
 | Base | Mantenida por `base_pose`, por encima de facing; el planner no la mueve | El facing no tiene columnas de base: sin esa tarea, el espacio nulo incluiría la base |
-| Manipulabilidad (25, 26) | Desactivada durante la ejecución | Está por encima de `robot_nominal` (27) y compite por los 2 grados de libertad libres |
-| Planner actual | Se mantiene como modo rápido | El modo optimizado no depende de su IK punto a punto |
+| Manipulabilidad (27, 28) | Desactivada durante la ejecución | Está por encima de `robot_nominal` (29) y compite por los 2 grados de libertad libres |
+| Planner actual | Se mantiene como modo rápido | El modo geométrico ya usa el camino temporizado y STPIK opcional |
 
 La activación de `robot_nominal` es compartida con el modo de un brazo: cambiarla afecta a ambos. Hay que decidir si se cambia por servicio antes de ejecutar o si el servidor solo la comprueba (recomendado, como hasta ahora).
 

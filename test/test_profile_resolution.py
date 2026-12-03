@@ -14,9 +14,9 @@ import sura_manipulation_launch as profiles
 PACKAGE = Path(__file__).resolve().parents[1]
 
 
-def load_unified_launch():
+def load_launch(filename):
     spec = importlib.util.spec_from_file_location(
-        "manipulation_actions_launch", PACKAGE / "launch/manipulation_actions.launch.py")
+        "manipulation_actions_launch", PACKAGE / "launch" / filename)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -24,17 +24,17 @@ def load_unified_launch():
 
 @pytest.fixture
 def launch_actions(monkeypatch, tmp_path):
-    launch = load_unified_launch()
-
     def share(package):
         return str(PACKAGE if package == "sura_manipulation_actions" else tmp_path / package)
 
     monkeypatch.setattr(profiles, "get_package_share_directory", share)
     monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "log"))
-    monkeypatch.setattr(launch, "Node", dict)
-    monkeypatch.setattr(launch, "LifecycleNode", dict)
 
-    def actions(namespace, description_profile="", **overrides):
+    def actions(namespace, description_profile="", filename="manipulation_actions.launch.py",
+                **overrides):
+        launch = load_launch(filename)
+        monkeypatch.setattr(launch, "Node", dict)
+        monkeypatch.setattr(launch, "LifecycleNode", dict)
         context = LaunchContext()
         context.launch_configurations.update(
             robot_namespace=namespace, description_profile=description_profile,
@@ -69,8 +69,12 @@ def test_cirtesub_defaults(launch_actions, monkeypatch):
     assert cartesian["arms.alpha_right.pose_target_topic"] == (
         f"{manager}/task_priority/tasks/right_pose/target")
     assert cartesian["arms.alpha_left.tip_frame"] == "cirtesub/alpha_left/standard_jaws_tool"
-    assert parameters(actions, "bimanual_cartesian")["pairs.dual_alpha.task_manager_service"] == (
+    bimanual = parameters(actions, "bimanual_cartesian")
+    assert bimanual["pairs.dual_alpha.task_manager_service"] == (
         f"{manager}/controller_manager/list_controllers")
+    assert bimanual["pairs.dual_alpha.facing_tasks"] == [
+        "Facing_pointing", "Facing_roll", "Facing_distance"]
+    assert bimanual["pairs.dual_alpha.facing_guard_tasks"] == ["Facing_max_distance"]
     assert f"{manager}/task_priority/tasks/right_pose/offset" in relay_destinations(actions)
     relay = actions["zip_tie_facing_offsets"]
     assert relay["executable"] == "facing_offset_relay.py"
@@ -78,6 +82,7 @@ def test_cirtesub_defaults(launch_actions, monkeypatch):
         "task_topic_prefix": f"{manager}/task_priority/tasks",
         "tip_pose_topic": "/cirtesub/brida/tip_pose",
         "head_insertion_pose_topic": "/cirtesub/brida/head_insertion_pose",
+        "unshifted_tasks": ["Facing_max_distance"],
         "insertion_shift": 0.11,
         "use_sim_time": False,
     }
@@ -88,8 +93,9 @@ def test_cirtesub_defaults(launch_actions, monkeypatch):
         f"{manager}/task_priority/tasks/Facing_pointing/right_use_offset")
 
 
-def test_facing_legacy_fallback_keeps_the_planner_and_markers_on_the_same_task(
-        launch_actions, monkeypatch):
+@pytest.mark.parametrize("fallback", [None, "custom_pointing"])
+def test_facing_fallback_keeps_the_planner_and_markers_on_the_same_task(
+        launch_actions, monkeypatch, fallback):
     monkeypatch.setattr(profiles, "_load_profile", lambda namespace, profile: ({}, {}))
     read_config = profiles.RobotSettings.planner_config
 
@@ -98,17 +104,46 @@ def test_facing_legacy_fallback_keeps_the_planner_and_markers_on_the_same_task(
         if "pair_names" in params:
             pair = params.get("active_pair", params["pair_names"][0])
             params[f"pairs.{pair}.facing_tasks"] = []
-            params[f"pairs.{pair}.facing_task"] = "legacy_facing"
+            if fallback is not None:
+                params[f"pairs.{pair}.facing_task"] = fallback
+            else:
+                params.pop(f"pairs.{pair}.facing_task", None)
         return params
 
     monkeypatch.setattr(profiles.RobotSettings, "planner_config", planner_config)
     actions = launch_actions("cirtesub", facing_insertion_shift="0.13")
     assert actions["zip_tie_facing_offsets"]["parameters"][0]["insertion_shift"] == 0.13
     bimanual = parameters(actions, "bimanual_cartesian")
-    assert bimanual["pairs.dual_alpha.facing_tasks"] == ["legacy_facing"]
+    task = fallback or "Facing_pointing"
+    assert bimanual["pairs.dual_alpha.facing_tasks"] == [task]
     marker = actions["planning_marker_server"]["parameters"][0]
     assert marker["arms.alpha_right.facing_offset_topic"] == (
-        "/cirtesub/alpha/controller/task_priority/tasks/legacy_facing/right_offset")
+        f"/cirtesub/alpha/controller/task_priority/tasks/{task}/right_offset")
+
+
+@pytest.mark.parametrize("filename", [
+    "manipulation_actions.launch.py", "manipulation_cartesian_actions.launch.py",
+])
+@pytest.mark.parametrize("guards", [[], ["separation_guard"]])
+def test_facing_marker_uses_the_first_follower(launch_actions, monkeypatch, filename, guards):
+    monkeypatch.setattr(profiles, "_load_profile", lambda namespace, profile: ({}, {}))
+    read_config = profiles.RobotSettings.planner_config
+
+    def planner_config(settings, filename):
+        params = read_config(settings, filename)
+        if "pair_names" in params:
+            params["pairs.dual_alpha.facing_tasks"] = [*guards, "custom_pointing"]
+            params["pairs.dual_alpha.facing_guard_tasks"] = guards
+        return params
+
+    monkeypatch.setattr(profiles.RobotSettings, "planner_config", planner_config)
+    actions = launch_actions("cirtesub", filename=filename)
+    bimanual = parameters(actions, "bimanual_cartesian")
+    assert bimanual["pairs.dual_alpha.facing_tasks"] == ["custom_pointing"]
+    assert bimanual["pairs.dual_alpha.facing_guard_tasks"] == (guards or [""])
+    marker = actions["planning_marker_server"]["parameters"][0]
+    assert marker["arms.alpha_right.facing_use_offset_topic"] == (
+        "/cirtesub/alpha/controller/task_priority/tasks/custom_pointing/right_use_offset")
 
 
 @pytest.mark.parametrize("layout", ["dual", "single"])

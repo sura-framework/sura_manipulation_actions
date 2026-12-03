@@ -18,18 +18,23 @@ trajectory_msgs/JointTrajectory nominal_joints
 trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
 # Non-empty points select the facing check: task_id is the geometry reference facing task,
-# nominal_joints/nominal_base are streamed to robot_nominal with nominal_activation (as the
-# facing executor does) and nominal_progress gives the progress of each of their points.
+# facing_timing supplies geometric timing without a robot_nominal stream. Otherwise
+# nominal_joints/nominal_base are streamed to robot_nominal with nominal_activation and
+# nominal_progress gives the progress of each joint trajectory point.
 # path/goal tolerances then follow the facing rows [left pointing(2), right pointing(2),
 # roll, distance]; trajectory, samples, tip_frame and tolerance_orientation are ignored.
 FacingPath facing_path
+FacingPhaseTiming[] facing_timing
 float64[] nominal_progress
 bool[] nominal_activation
 # Enable the listed facing tasks and robot_nominal in the isolated simulation only.
 bool simulate_tasks_enabled false
-# Ordered facing tasks used by the executor. Empty keeps task_id as the only task to
-# enable and uses the enabled hierarchy to find a roll task.
+# Ordered followers followed by guards. Empty keeps task_id as the only task to
+# enable and uses the enabled hierarchy to find a roll follower.
 string[] facing_tasks
+# Guard IDs from facing_tasks. Guards participate in the hierarchy and safety checks
+# without receiving the path reference. Set-based euclidean distance tasks always guard.
+string[] facing_guard_tasks
 ---
 uint8 SUCCESS=0
 uint8 FAIL=1

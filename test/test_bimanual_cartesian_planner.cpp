@@ -170,6 +170,103 @@ struct SyntheticRobot
   }
 };
 
+TEST(GeometricFacingPlan, TimesEachPhaseWithinScaledLimitsForAnUnreachableGoal)
+{
+  // Two prismatic joints on each arm cannot realize the requested orientations or distance.
+  SyntheticRobot robot(2, 2);
+  auto goal = robot.goal();
+  goal.facing.left_pointing_axis = -Eigen::Vector3d::UnitX();
+  goal.facing.right_pointing_axis = Eigen::Vector3d::UnitZ();
+  goal.facing.roll = 0.1;
+  goal.facing.distance = 5.0;
+  auto options = robot.options();
+  options.velocity_scaling = 0.5;
+  options.acceleration_scaling = 0.25;
+  const facing::MotionLimits limits;
+  for (const double phase_distance : {-1.0, 0.8}) {
+    goal.facing.orientation_phase_distance = phase_distance;
+    PlannedTrajectory plan;
+    std::string error;
+    ASSERT_TRUE(planGeometricFacing(robot.scene->getCurrentState(), robot.left, robot.right,
+      goal, options, limits, plan, error)) << error;
+    EXPECT_TRUE(plan.joint_trajectory.points.empty());
+    ASSERT_TRUE(plan.facing_timing);
+    ASSERT_EQ(plan.facing_path.size(), 3U);
+    const auto & stage = plan.facing_path[1];
+    EXPECT_DOUBLE_EQ(stage.progress, options.facing_orientation_fraction);
+    EXPECT_DOUBLE_EQ(stage.reference.distance, phase_distance < 0.0 ? 0.6 : phase_distance);
+    EXPECT_TRUE(stage.reference.left_axis.isApprox(plan.facing_target.left_axis));
+    EXPECT_TRUE(stage.reference.right_axis.isApprox(plan.facing_target.right_axis));
+    EXPECT_DOUBLE_EQ(stage.reference.roll, plan.facing_target.roll);
+    EXPECT_TRUE(std::is_sorted(plan.progress_values.begin(), plan.progress_values.end()));
+    ASSERT_EQ(plan.facing_right_poses.size(), plan.progress_values.size());
+    EXPECT_DOUBLE_EQ(plan.progress_values.front(), 0.0);
+    EXPECT_DOUBLE_EQ(plan.progress_values.back(), 1.0);
+    const auto final = facing::evaluate(plan.initial_arm_a_pose, plan.facing_right_poses.back(),
+      {}, {}, plan.facing_left_goal, plan.facing_right_goal, plan.facing_target,
+      options.facing_min_distance);
+    ASSERT_TRUE(final.valid);
+    ASSERT_TRUE(final.roll_valid);
+    EXPECT_LT(final.error.norm(), 1e-10);
+
+    facing::Path path;
+    ASSERT_TRUE(path.init(plan.facing_path, error)) << error;
+    const auto & timing = *plan.facing_timing;
+    ASSERT_EQ(timing.phases().size(), 2U);
+    double rate = -1.0;
+    EXPECT_DOUBLE_EQ(timing.progress(timing.phases().front().duration, &rate), stage.progress);
+    EXPECT_DOUBLE_EQ(rate, 0.0);
+    double previous_s = 0.0, previous_linear = 0.0, previous_angular = 0.0;
+    const int steps = 10000;
+    const double dt = timing.duration() / steps;
+    for (int i = 0; i <= steps; ++i) {
+      const double s = timing.progress(i * dt, &rate);
+      ASSERT_GE(s, previous_s);
+      facing::ReferenceRate tangent;
+      path.sample(s, &tangent);
+      const double linear = rate * tangent.distance;
+      const double angular = rate * std::max({
+        tangent.left_axis.norm(), tangent.right_axis.norm(), std::abs(tangent.roll)});
+      ASSERT_LE(std::abs(linear), limits.linear_velocity * options.velocity_scaling + 1e-10);
+      ASSERT_LE(angular, limits.angular_velocity * options.velocity_scaling + 1e-10);
+      ASSERT_LE(std::abs(linear - previous_linear) / dt,
+        limits.linear_acceleration * options.acceleration_scaling + 1e-10);
+      ASSERT_LE(std::abs(angular - previous_angular) / dt,
+        limits.angular_acceleration * options.acceleration_scaling + 1e-10);
+      previous_s = s;
+      previous_linear = linear;
+      previous_angular = angular;
+    }
+    EXPECT_DOUBLE_EQ(previous_s, 1.0);
+    EXPECT_NEAR(rate, 0.0, 1e-12);
+  }
+}
+
+TEST(GeometricFacingPlan, HandlesZeroMotionAndSimultaneousTiming)
+{
+  SyntheticRobot robot;
+  auto options = robot.options();
+  auto goal = robot.goal(0.0);
+  PlannedTrajectory plan;
+  std::string error;
+  ASSERT_TRUE(planGeometricFacing(robot.scene->getCurrentState(), robot.left, robot.right,
+    goal, options, {}, plan, error)) << error;
+  ASSERT_TRUE(plan.facing_timing);
+  EXPECT_DOUBLE_EQ(plan.facing_timing->duration(), 0.0);
+  double rate = -1.0;
+  EXPECT_DOUBLE_EQ(plan.facing_timing->progress(0.0, &rate), 1.0);
+  EXPECT_DOUBLE_EQ(rate, 0.0);
+
+  options.facing_orientation_fraction = 0.0;
+  goal.facing.roll = 0.0;
+  goal.facing.distance = 0.7;
+  ASSERT_TRUE(planGeometricFacing(robot.scene->getCurrentState(), robot.left, robot.right,
+    goal, options, {}, plan, error)) << error;
+  ASSERT_TRUE(plan.facing_timing);
+  EXPECT_EQ(plan.facing_timing->phases().size(), 1U);
+  EXPECT_NEAR(plan.facing_timing->progress(plan.facing_timing->duration() / 2.0), 0.5, 1e-12);
+}
+
 TEST(BimanualFacingPlanner, ControllerRejectsActivationZonesMoveItAllows)
 {
   SyntheticRobot robot;

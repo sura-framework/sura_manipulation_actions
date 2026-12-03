@@ -55,7 +55,13 @@ private:
   };
   struct FacingEndpoint
   {
-    std::vector<std::string> tasks, reference_topics;
+    std::vector<std::string> tasks, guard_tasks, reference_topics;
+    std::vector<std::string> checkedTasks() const
+    {
+      auto checked = tasks;
+      checked.insert(checked.end(), guard_tasks.begin(), guard_tasks.end());
+      return checked;
+    }
     std::string nominal_task, nominal_topic, check_action, ready_service;
     std::string prepare_action, controller_node;
     rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr parameters;
@@ -168,6 +174,7 @@ private:
   bool explicit_joint_buffer_{false}, explicit_clearance_buffer_{false};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
+  facing::MotionLimits facing_motion_limits_;
   bimanual_cartesian::InitialPostureOptions initial_posture_options_;
   ExecutionOptions execution_options_;
   std::map<std::string, bimanual_cartesian::Arm> arms_;
