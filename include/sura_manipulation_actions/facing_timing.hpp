@@ -6,6 +6,9 @@
 namespace sura_manipulation_actions::facing
 {
 
+// The joint transition must settle inside the posture preparation tolerance.
+inline constexpr double kTransitionJointTolerance = 0.035;
+
 struct MotionLimits
 {
   double angular_velocity = 0.2;

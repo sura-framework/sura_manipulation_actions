@@ -18,7 +18,8 @@ trajectory_msgs/JointTrajectory nominal_joints
 trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
 # Non-empty points select the facing check: task_id is the geometry reference facing task,
-# facing_timing supplies geometric timing without a robot_nominal stream. Otherwise
+# facing_timing supplies geometric timing. If a nominal is also supplied, it
+# drives an initial joint transition during the first timing phase. Otherwise
 # nominal_joints/nominal_base are streamed to robot_nominal with nominal_activation and
 # nominal_progress gives the progress of each joint trajectory point.
 # path/goal tolerances then follow the facing rows [left pointing(2), right pointing(2),
@@ -35,6 +36,8 @@ string[] facing_tasks
 # Guard IDs from facing_tasks. Guards participate in the hierarchy and safety checks
 # without receiving the path reference. Set-based euclidean distance tasks always guard.
 string[] facing_guard_tasks
+# Tasks to disable in an isolated facing check when simulate_tasks_enabled is true.
+string[] facing_disabled_tasks
 ---
 uint8 SUCCESS=0
 uint8 FAIL=1

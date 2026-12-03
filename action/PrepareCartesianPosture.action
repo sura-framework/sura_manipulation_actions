@@ -17,14 +17,19 @@ string robot_description_semantic
 # initial posture as its first knot (no separate posture search); APPLY repositions,
 # then replans the nominal from the settled state.
 bool full_trajectory false
-# End-effectors facing (non-empty points, implies full_trajectory): task_id is the
-# EndEffectorsFacingTask and path/goal tolerances follow its rows [left pointing(2),
-# right pointing(2), roll, distance]. The path is timed by the rest-to-rest quintic
-# progress over facing_duration and starts at the measured posture (PLAN only).
-# nominal_activation masks robot_nominal; false base rows keep the base where it is.
-# trajectory, tip_frame and tolerance_orientation are ignored.
+# End-effectors facing (non-empty points, PLAN only). task_id is the geometry
+# reference follower. Tolerances follow [left pointing(2), right pointing(2), roll, distance].
+# Full-trajectory mode uses quintic progress over facing_duration. Initial-posture
+# mode rebuilds the geometric path from each candidate using the settings below.
 FacingPath facing_path
 float64 facing_duration
+# Scaled linear/angular velocity, then linear/angular acceleration.
+float64[4] facing_motion_limits
+float64 facing_orientation_fraction
+float64 facing_orientation_phase_distance -1.0
+float64 facing_angular_step 0.05
+string[] facing_tasks
+string[] facing_guard_tasks
 # Optional facing seed: arm joint positions at strictly increasing geometric progress.
 # An empty joint trajectory requests the projection seed.
 trajectory_msgs/JointTrajectory warm_nominal_joints

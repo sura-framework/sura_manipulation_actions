@@ -119,8 +119,7 @@ protected:
       rclcpp::Parameter("relative_reference_frame", "base"),
       rclcpp::Parameter("planning.default_planning_time", 3.0),
       rclcpp::Parameter("planning.optimize_trajectory", false),
-      rclcpp::Parameter("planning.initial_posture.candidates", 2),
-      rclcpp::Parameter("planning.initial_posture.joint_buffer", 0.20),
+      rclcpp::Parameter("planning.initial_posture.transition_duration", 0.6),
       // Untyped empty YAML arrays may arrive as another ROS array type.
       rclcpp::Parameter("planning.limit_joint_names", std::vector<uint8_t>{}),
       rclcpp::Parameter("planning.lower_limits", std::vector<uint8_t>{}),
@@ -290,6 +289,19 @@ protected:
         {std::lock_guard<std::mutex> lock(observation_mutex_); prepared_.push_back(*goal);}
         auto result = std::make_shared<PrepareAction::Result>();
         result->success = true;
+        if (!goal->full_trajectory) {
+          auto & proposal = result->proposal;
+          proposal.baseline_feasible = true;
+          proposal.baseline_cost = 10.0;
+          proposal.cost = 1.0;
+          proposal.minimum_joint_margin = 0.1;
+          proposal.minimum_clearance = 0.05;
+          proposal.configuration.joint_names = {"right_joint", "left_joint"};
+          proposal.configuration.positions = {
+            right_position_.load(), left_position_.load() + posture_joint_delta_};
+          handle->succeed(result);
+          return;
+        }
         result->nominal_method = "fake";
         if (!goal->warm_nominal_joints.points.empty()) {
           result->facing_path = goal->facing_path;
@@ -343,6 +355,7 @@ protected:
         nominals_.push_back(*message);
         if (!follow_nominal_.load()) {return;}
         for (std::size_t i = 0; i < message->joint_names.size(); ++i) {
+          if (!message->activation.empty() && !message->activation[6 + i]) {continue;}
           (message->joint_names[i] == "left_joint" ? left_position_ : right_position_)
           .store(message->positions[i]);
         }
@@ -485,6 +498,7 @@ protected:
   std::atomic_bool facing_ready_{false};
   std::atomic_bool guard_ready_{true};
   std::atomic_int guard_references_{0};
+  double posture_joint_delta_ = 0.0;
   std::atomic_bool follow_nominal_{true};
   std::atomic_bool follow_facing_{false};
   std::atomic<double> measured_facing_distance_{2.0};
@@ -524,6 +538,7 @@ protected:
   {
     left_position_.store(0.35);
     right_position_.store(0.35);
+    posture_joint_delta_ = -0.01;
     CartesianActionServerTest::SetUp();
   }
 
@@ -1117,28 +1132,34 @@ TEST_F(CartesianActionServerTest, InitialPostureRequiresFacingAndStpikAndExclude
   EXPECT_EQ(stpik_checks_.load(), 0);
 }
 
-TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOffsets)
+TEST_F(InitialPostureActionServerTest, PreparesFromTheMeasuredPathAndStreamsFromTheProposal)
 {
   const auto offsets = publishOffsets();
   ASSERT_TRUE(waitUntil([this]() {return offset_samples_.load() >= 3;}));
   auto request = initialPostureGoal();
   request.distance -= 0.03;
   request.tolerance_ramp = 0.5;
-  facing_ready_.store(false);
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
-  EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
-  EXPECT_EQ(stpik_checks_.load(), 1);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !published_.points.empty() && !path_view_.poses.empty();
   }));
-  builtin_interfaces::msg::Time preview_stamp;
   {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    preview_stamp = published_.header.stamp;
+    ASSERT_EQ(prepared_.size(), 1U);
+    const auto & preparation = prepared_.front();
+    EXPECT_EQ(preparation.operation, PrepareAction::Goal::PLAN);
+    EXPECT_FALSE(preparation.full_trajectory);
+    EXPECT_EQ(preparation.task_id, facing_ids_.front());
+    EXPECT_EQ(preparation.facing_tasks, checkedFacingIds());
+    EXPECT_EQ(preparation.facing_guard_tasks, guard_ids_);
+    EXPECT_GT(preparation.facing_motion_limits[0], 0.0);
+    ASSERT_FALSE(preparation.facing_path.points.empty());
+    EXPECT_NEAR(preparation.facing_path.points.front().distance, 1.97, 1e-9);
+    EXPECT_DOUBLE_EQ(preparation.facing_path.points.back().distance, request.distance);
     ASSERT_EQ(checked_.size(), 1U);
     const auto & check = checked_.front();
     EXPECT_TRUE(check.simulate_tasks_enabled);
@@ -1146,33 +1167,24 @@ TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOff
     EXPECT_EQ(check.facing_guard_tasks, guard_ids_);
     EXPECT_EQ(check.nominal_activation,
       (std::vector<bool>{false, false, false, false, false, false, true, true}));
-    EXPECT_EQ(published_.joint_names, check.nominal_joints.joint_names);
+    ASSERT_EQ(check.nominal_joints.points.size(), 2U);
     EXPECT_EQ(published_.points, check.nominal_joints.points);
-    EXPECT_NEAR(published_.points.front().positions.front(), 0.35, 1e-8);
-    EXPECT_NEAR(path_view_.poses.front().pose.position.x, -0.64, 1e-9);
-    ASSERT_FALSE(check.facing_path.points.empty());
-    EXPECT_NEAR(check.facing_path.points.front().distance, 1.97, 1e-9);
-    const double split = check.facing_path.ramp_start_progress;
+    EXPECT_NEAR(check.nominal_joints.points.front().positions.front(), 0.35, 1e-8);
+    EXPECT_NEAR(check.nominal_joints.points.back().positions.front(), 0.34, 1e-8);
+    EXPECT_TRUE(check.nominal_progress.empty());
+    ASSERT_GE(check.facing_timing.size(), 2U);
+    const double split = check.facing_timing.front().end_progress;
     ASSERT_GT(split, 0.0);
-    ASSERT_LT(split, 1.0);
-    const auto ramp = facing::rampFromMessage(check.facing_path);
-    EXPECT_DOUBLE_EQ(ramp.apply(0.01, ramp.near_distance, split / 2.0), 0.01);
-    EXPECT_GT(ramp.apply(0.01, ramp.near_distance, split), 0.01);
-    const auto junction = std::find(check.nominal_progress.begin(), check.nominal_progress.end(), split);
-    ASSERT_NE(junction, check.nominal_progress.end());
-    const auto i = junction - check.nominal_progress.begin();
-    const auto & joint_point = check.nominal_joints.points[i];
-    EXPECT_NEAR(joint_point.positions.front(), 0.34, 1e-8);
-    EXPECT_EQ(joint_point.velocities, (std::vector<double>{0.0, 0.0}));
-    EXPECT_EQ(joint_point.accelerations, (std::vector<double>{0.0, 0.0}));
-    const auto knot = std::find_if(check.facing_path.points.begin(), check.facing_path.points.end(),
-      [split](const auto & point) {return point.progress == split;});
-    ASSERT_NE(knot, check.facing_path.points.end());
-    EXPECT_NEAR(knot->distance, 1.97, 1e-9);
+    EXPECT_DOUBLE_EQ(check.facing_path.ramp_start_progress, split);
+    ASSERT_GE(check.facing_path.points.size(), 3U);
+    EXPECT_DOUBLE_EQ(check.facing_path.points[1].progress, split);
+    EXPECT_NEAR(check.facing_path.points[1].distance, 1.98, 1e-9);
+    EXPECT_NEAR(path_view_.poses.front().pose.position.x, -0.65, 1e-9);
     EXPECT_TRUE(nominals_.empty());
     EXPECT_TRUE(references_.empty());
   }
-  facing_ready_.store(true);
+  follow_facing_.store(true);
+  measured_facing_distance_.store(2.32);
   const auto response = trigger(execute_);
   ASSERT_TRUE(response);
   ASSERT_TRUE(response->success) << response->message;
@@ -1182,26 +1194,19 @@ TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOff
   ASSERT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_NE(finished.result->message.find("Measured cost"), std::string::npos);
   EXPECT_NE(finished.result->message.find("minimum clearance"), std::string::npos);
-  ASSERT_FALSE(finished.result->right_path.poses.empty());
-  EXPECT_NEAR(finished.result->right_path.poses.front().pose.position.x, 1.33, 1e-9);
-  ASSERT_TRUE(waitUntil([this, &request]() {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    return !references_.empty() && std::abs(references_.back().distance - request.distance) < 1e-9;
-  }));
   std::lock_guard<std::mutex> lock(observation_mutex_);
-  ASSERT_EQ(checked_.size(), 1U);
-  EXPECT_EQ(published_.header.stamp, preview_stamp);
-  EXPECT_EQ(finished.result->joint_trajectory.points, checked_.front().nominal_joints.points);
-  EXPECT_EQ(finished.result->nominal_progress, checked_.front().nominal_progress);
+  ASSERT_EQ(checked_.size(), 2U);
+  EXPECT_FALSE(checked_.back().simulate_tasks_enabled);
   EXPECT_EQ(finished.result->facing_path, checked_.front().facing_path);
   ASSERT_EQ(readiness_requests_.size(), checkedFacingIds().size());
   EXPECT_TRUE(readiness_requests_.front().use_left_offset);
   EXPECT_TRUE(readiness_requests_.front().use_right_offset);
+  ASSERT_FALSE(references_.empty());
   EXPECT_NEAR(references_.front().distance, 1.97, 1e-9);
   ASSERT_FALSE(nominals_.empty());
   EXPECT_NEAR(nominals_.front().positions.front(), 0.35, 1e-6);
-  EXPECT_EQ(std::find(stages_.begin(), stages_.end(), "stpik_check"), stages_.end());
-  EXPECT_EQ(std::find(stages_.begin(), stages_.end(), "replanning_from_measured_posture"), stages_.end());
+  EXPECT_EQ(nominals_.back().activation, std::vector<bool>(8, false));
+  EXPECT_EQ(guard_references_.load(), 0);
 }
 
 TEST_F(InitialPostureActionServerTest, RejectsAChangedStartBeforeStreaming)
@@ -1253,53 +1258,9 @@ TEST_F(InitialPostureActionServerTest, RejectsAChangedOffsetBeforeStreaming)
   EXPECT_TRUE(references_.empty());
 }
 
-TEST_F(InitialPostureActionServerTest, PublishesSecondCandidateWhenBestFailsStpik)
+TEST_F(InitialPostureActionServerTest, StpikRejectionPreventsPublishingTheProposal)
 {
   rejected_stpik_checks_.store(1);
-  auto handle = sendGoal(initialPostureGoal());
-  ASSERT_TRUE(handle);
-  ASSERT_TRUE(waitUntil([this]() {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    return !published_.points.empty();
-  }));
-  ASSERT_TRUE(waitUntil([this]() {return waiting("measured posture selected");}));
-  std::lock_guard<std::mutex> lock(observation_mutex_);
-  ASSERT_EQ(checked_.size(), 2U);
-  const auto & combined = checked_[0];
-  const auto & measured = checked_[1];
-  ASSERT_EQ(combined.nominal_progress.size(), combined.nominal_joints.points.size());
-  ASSERT_GE(combined.nominal_progress.size(), 3U);
-  EXPECT_TRUE(combined.simulate_tasks_enabled);
-  EXPECT_TRUE(measured.simulate_tasks_enabled);
-  EXPECT_GT(combined.facing_path.ramp_start_progress, 0.0);
-  EXPECT_DOUBLE_EQ(measured.facing_path.ramp_start_progress, 0.0);
-  const auto joint = std::find(combined.nominal_joints.joint_names.begin(),
-    combined.nominal_joints.joint_names.end(), "left_joint");
-  ASSERT_NE(joint, combined.nominal_joints.joint_names.end());
-  const auto column = joint - combined.nominal_joints.joint_names.begin();
-  EXPECT_TRUE(std::any_of(combined.nominal_joints.points.begin(), combined.nominal_joints.points.end(),
-    [column](const auto & point) {return std::abs(point.positions[column] - 0.34) < 1e-8;}));
-  EXPECT_DOUBLE_EQ(combined.nominal_progress.front(), 0.0);
-  EXPECT_DOUBLE_EQ(combined.nominal_progress.back(), 1.0);
-  for (std::size_t i = 1; i < combined.nominal_progress.size(); ++i) {
-    EXPECT_GT(combined.nominal_progress[i], combined.nominal_progress[i - 1]);
-  }
-  const auto & knots = combined.facing_path.points;
-  ASSERT_GE(knots.size(), 3U);
-  EXPECT_DOUBLE_EQ(knots.front().progress, 0.0);
-  EXPECT_DOUBLE_EQ(knots.back().progress, 1.0);
-  for (std::size_t i = 1; i < knots.size(); ++i) {
-    EXPECT_GT(knots[i].progress, knots[i - 1].progress);
-  }
-  EXPECT_NEAR(knots.front().distance, 2.0, 1e-9);
-  EXPECT_NEAR(knots.back().distance, 2.02, 1e-9);
-  EXPECT_EQ(published_.joint_names, measured.nominal_joints.joint_names);
-  EXPECT_EQ(published_.points, measured.nominal_joints.points);
-}
-
-TEST_F(InitialPostureActionServerTest, AllStpikRejectionsAreReportedWithoutPublishing)
-{
-  rejected_stpik_checks_.store(2);
   auto handle = sendGoal(initialPostureGoal());
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1308,9 +1269,8 @@ TEST_F(InitialPostureActionServerTest, AllStpikRejectionsAreReportedWithoutPubli
   ASSERT_TRUE(finished.result);
   EXPECT_FALSE(finished.result->success);
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
-  EXPECT_NE(finished.result->message.find("Candidate 1/2: STPIK FIXTURE_REJECTED"), std::string::npos);
-  EXPECT_NE(finished.result->message.find("Candidate 2/2: STPIK FIXTURE_REJECTED"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 2);
+  EXPECT_NE(finished.result->message.find("STPIK FIXTURE_REJECTED"), std::string::npos);
+  EXPECT_EQ(stpik_checks_.load(), 1);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_TRUE(published_.points.empty());
 }
@@ -1331,6 +1291,7 @@ TEST_F(CartesianActionServerTest, MissingControllerSafetyConfigurationFailsPlann
 TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTrajectory)
 {
   facing_ready_.store(true);
+  follow_facing_.store(true);
   auto request = goal(true);
   request.execution_backend = "facing";
   request.optimize_initial_posture = true;
@@ -1341,8 +1302,13 @@ TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTra
   const auto finished = result.get();
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
-  EXPECT_NE(finished.result->message.find("measured posture selected"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 1);
+  EXPECT_TRUE(finished.result->joint_trajectory.points.empty());
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(checked_.size(), 2U);
+  EXPECT_TRUE(checked_.front().nominal_joints.points.empty());
+  EXPECT_FALSE(checked_.front().facing_timing.empty());
+  EXPECT_TRUE(nominals_.empty());
+  EXPECT_EQ(stpik_checks_.load(), 2);
 }
 
 TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsAtRest)
@@ -1363,7 +1329,7 @@ TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsA
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
   ASSERT_TRUE(finished.result);
   EXPECT_NE(finished.result->message.find("Facing execution canceled"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 1);
+  EXPECT_EQ(stpik_checks_.load(), 2);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !references_.empty() && references_.back().distance_rate == 0.0 &&

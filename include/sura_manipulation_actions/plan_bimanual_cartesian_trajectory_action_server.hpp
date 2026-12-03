@@ -107,6 +107,9 @@ private:
   rclcpp_action::CancelResponse handleCancel(const std::shared_ptr<Handle> & handle);
   void handleAccepted(const std::shared_ptr<Handle> & handle);
   void planGoal(const std::shared_ptr<PendingPlan> & pending);
+  bool planInitialPosture(
+    const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
+    std::string & error);
   bool planOptimized(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
     std::string & error);
@@ -171,11 +174,10 @@ private:
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
   double posture_stpik_budget_{60.0};
-  bool explicit_joint_buffer_{false}, explicit_clearance_buffer_{false};
+  double posture_transition_duration_{6.0};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
   facing::MotionLimits facing_motion_limits_;
-  bimanual_cartesian::InitialPostureOptions initial_posture_options_;
   ExecutionOptions execution_options_;
   std::map<std::string, bimanual_cartesian::Arm> arms_;
   std::map<std::string, bimanual_cartesian::Pair> pairs_;
