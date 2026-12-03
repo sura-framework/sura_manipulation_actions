@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -41,7 +40,7 @@ private:
   };
 
   using PredefinedPoseMap =
-    std::unordered_map<std::string, std::unordered_map<std::string, std::array<double, 4>>>;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::vector<double>>>;
 
   void configure();
   bool loadPredefinedPoses(std::string & error_message);
@@ -49,11 +48,11 @@ private:
   bool validateGoal(
     const PlanJointTrajectory::Goal & goal,
     ArmConfig & arm,
-    std::array<double, 4> & target,
+    std::vector<double> & target,
     std::string & error_message) const;
   HybridPlanner::Goal buildHybridGoal(
     const ArmConfig & arm,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     double planning_time,
     double goal_tolerance) const;
   bool sendHybridGoal(
@@ -88,6 +87,8 @@ private:
 
   std::string robot_namespace_;
   std::string action_name_;
+  std::string left_arm_name_;
+  std::string right_arm_name_;
   std::string left_group_name_;
   std::string right_group_name_;
   std::string left_hybrid_action_;

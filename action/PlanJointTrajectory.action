@@ -1,6 +1,7 @@
 string arm_name
 string predefined_pose
-float64[4] joint_positions
+# In configured arm joint order. Ignored when predefined_pose is set.
+float64[] joint_positions
 float64 planning_time
 float64 goal_tolerance
 bool execute
@@ -13,4 +14,4 @@ string state
 string message
 float64 closest_distance
 string closest_object
-float64[4] joint_error
+float64[] joint_error

@@ -347,8 +347,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     const auto & pair = pairs_.at(active_pair_);
     const auto prefix = "pairs." + active_pair_ + ".";
     const auto manager_suffix = pair.task_manager_service.rfind("/controller_manager/list_controllers");
+    const auto arm_manager = parameter<std::string>(*this, "arm_manager_namespace", "controller");
     const auto controller_namespace = manager_suffix != std::string::npos ?
-      pair.task_manager_service.substr(0, manager_suffix) : topic("controller");
+      pair.task_manager_service.substr(0, manager_suffix) : topic(arm_manager);
     facing_.facing_task = parameter<std::string>(*this, prefix + "facing_task", "EndEffectors_Facing");
     facing_.nominal_task = parameter<std::string>(*this, prefix + "nominal_task", "robot_nominal");
     facing_.controller_node = parameter<std::string>(*this, prefix + "facing_controller_node",
@@ -400,8 +401,9 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
       } else {moveit_node_->set_parameter(value);}
     }
     context_ = std::make_unique<CartesianMoveItContext>(moveit_node_);
+    const auto arm_topic_prefix = parameter<std::string>(*this, "arm_topic_prefix", "alpha");
     if (!context_->start(
-        parameter<std::string>(*this, "joint_states_topic", topic("alpha/joint_states")),
+        parameter<std::string>(*this, "joint_states_topic", topic(arm_topic_prefix + "/joint_states")),
         parameter<std::string>(*this, "planning_scene_input_topic", moveit_prefix + "/planning_scene"),
         parameter<std::string>(*this, "planning_scene_topic", moveit_prefix + "/monitored_planning_scene"),
         parameter<std::string>(*this, "display_trajectory_topic", moveit_prefix + "/display_planned_path"),

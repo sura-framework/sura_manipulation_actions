@@ -9,6 +9,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(ament_cmake_python REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(builtin_interfaces REQUIRED)
 find_package(control_msgs REQUIRED)
@@ -204,6 +205,8 @@ install(
   DESTINATION include
 )
 
+ament_python_install_package(sura_manipulation_launch)
+
 install(
   DIRECTORY launch/
   DESTINATION share/${PROJECT_NAME}/launch
@@ -229,6 +232,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_marker_visualization test/test_marker_visualization.py)
+  ament_add_pytest_test(test_profile_resolution test/test_profile_resolution.py
+    APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   find_package(shape_msgs REQUIRED)
   find_package(srdfdom REQUIRED)
   find_package(urdf REQUIRED)

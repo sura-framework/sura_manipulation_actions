@@ -268,17 +268,17 @@ inline Rows evaluate(
   if (roll.valid) {
     out.error(4) = wrapAngle(reference.roll - roll.roll);
     if (jacobians) {
-      const double alpha_left = d.dot(b_left);
-      const double alpha_right = d.dot(b_right);
+      const double left_projection = d.dot(b_left);
+      const double right_projection = d.dot(b_right);
       const Eigen::Vector3d bl_x_br = b_left.cross(b_right);
       const Eigen::RowVectorXd dy =
         bl_x_br.transpose() * d_jacobian +
         b_left.cross(b_right.cross(d)).transpose() * left_angular +
         b_right.cross(d.cross(b_left)).transpose() * right_angular;
       const Eigen::RowVectorXd dx =
-        -(alpha_right * b_left + alpha_left * b_right).transpose() * d_jacobian +
-        (bl_x_br - alpha_right * b_left.cross(d)).transpose() * left_angular +
-        (-bl_x_br - alpha_left * b_right.cross(d)).transpose() * right_angular;
+        -(right_projection * b_left + left_projection * b_right).transpose() * d_jacobian +
+        (bl_x_br - right_projection * b_left.cross(d)).transpose() * left_angular +
+        (-bl_x_br - left_projection * b_right.cross(d)).transpose() * right_angular;
       out.jacobian.row(4) = (roll.x * dy - roll.y * dx) / (roll.x * roll.x + roll.y * roll.y);
     }
   } else if (jacobians) {

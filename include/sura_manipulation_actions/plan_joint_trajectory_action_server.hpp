@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -63,7 +62,7 @@ private:
   };
 
   using PredefinedPoseMap =
-    std::unordered_map<std::string, std::unordered_map<std::string, std::array<double, 4>>>;
+    std::unordered_map<std::string, std::unordered_map<std::string, std::vector<double>>>;
 
   CallbackReturn on_configure(const rclcpp_lifecycle::State & previous_state) override;
   CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
@@ -93,21 +92,21 @@ private:
   bool validateGoal(
     const PlanJointTrajectory::Goal & goal,
     ArmConfig & arm,
-    std::array<double, 4> & target,
+    std::vector<double> & target,
     std::string & error_message) const;
   bool getCurrentState(moveit::core::RobotState & state, std::string & error_message) const;
   bool isStateCollisionFree(
     const moveit::core::RobotState & state,
     CollisionSummary & summary) const;
   CollisionSummary collisionSummary(const moveit::core::RobotState & state) const;
-  std::array<double, 4> computeJointError(
+  std::vector<double> computeJointError(
     const moveit::core::RobotState & state,
     const ArmConfig & arm,
-    const std::array<double, 4> & target) const;
-  double computeErrorNorm(const std::array<double, 4> & error) const;
+    const std::vector<double> & target) const;
+  double computeErrorNorm(const std::vector<double> & error) const;
   bool planTrajectory(
     const ArmConfig & arm,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     double planning_time,
     double goal_tolerance,
     robot_trajectory::RobotTrajectoryPtr & trajectory,
@@ -119,21 +118,21 @@ private:
     const ArmConfig & arm,
     const trajectory_msgs::msg::JointTrajectory & trajectory,
     const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     std::string & error_message,
     double & final_error_norm);
   bool sendTrajectoryToController(
     const ArmConfig & arm,
     const trajectory_msgs::msg::JointTrajectory & trajectory,
     const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     std::string & error_message,
     double & final_error_norm);
   bool sendTrajectoryToTask(
     const ArmConfig & arm,
     const trajectory_msgs::msg::JointTrajectory & trajectory,
     const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     std::string & error_message,
     double & final_error_norm);
   bool executeTransport(
@@ -141,7 +140,7 @@ private:
     const trajectory_msgs::msg::JointTrajectory & trajectory,
     const ExecutionTarget & execution_target,
     const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     const std::string & feedback_message,
     std::string & error_message,
     double & final_error_norm);
@@ -153,7 +152,7 @@ private:
   bool publishFeedback(
     const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
     const ArmConfig & arm,
-    const std::array<double, 4> & target,
+    const std::vector<double> & target,
     const std::string & state,
     const std::string & message) const;
   void publishDisplayTrajectory(const robot_trajectory::RobotTrajectory & trajectory) const;
@@ -201,7 +200,7 @@ private:
   std::atomic_bool stop_requested_{false};
   std::shared_ptr<GoalHandlePlanJointTrajectory> pending_goal_handle_;
   ArmConfig pending_arm_;
-  std::array<double, 4> pending_target_{};
+  std::vector<double> pending_target_{};
   robot_trajectory::RobotTrajectoryPtr pending_robot_trajectory_;
   trajectory_msgs::msg::JointTrajectory pending_joint_trajectory_;
   std::string pending_plan_id_;
@@ -215,6 +214,8 @@ private:
   std::string display_trajectory_topic_;
   std::string planning_scene_topic_;
   std::string collision_debug_topic_;
+  std::string left_arm_name_;
+  std::string right_arm_name_;
   std::string left_group_name_;
   std::string right_group_name_;
   std::string left_controller_action_;

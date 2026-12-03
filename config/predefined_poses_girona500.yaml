@@ -1,0 +1,6 @@
+# Home state from bravo_groups.srdf.xacro, in controller joint1 through joint6 order.
+predefined_poses:
+  bravo_left:
+    home: [0.0, 0.7853, -0.7853, 0.0, -1.57, 0.0]
+  bravo_right:
+    home: [0.0, 0.7853, -0.7853, 0.0, -1.57, 0.0]

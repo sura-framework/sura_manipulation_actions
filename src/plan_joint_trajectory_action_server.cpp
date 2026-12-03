@@ -27,8 +27,6 @@ namespace sura_manipulation_actions
 {
 namespace
 {
-constexpr std::size_t kAlphaJointCount = 4;
-
 template<typename T, typename NodeT>
 T getOrDeclareParameter(NodeT & node, const std::string & name, const T & default_value)
 {
@@ -49,7 +47,7 @@ std::vector<std::string> splitAdapters(const std::string & adapters)
   return result;
 }
 
-bool allFinite(const std::array<double, kAlphaJointCount> & values)
+bool allFinite(const std::vector<double> & values)
 {
   return std::all_of(values.begin(), values.end(), [](double value) {
       return std::isfinite(value);
@@ -128,10 +126,14 @@ PlanJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State &)
     *this,
     "action_name",
     namespacedTopic("manipulation/plan_joint_trajectory"));
+  const auto arm_manager = getOrDeclareParameter(
+    *this, "arm_manager_namespace", std::string("alpha/controller"));
+  const auto arm_topic_prefix = getOrDeclareParameter(
+    *this, "arm_topic_prefix", std::string("alpha"));
   joint_states_topic_ = getOrDeclareParameter(
     *this,
     "joint_states_topic",
-    namespacedTopic("alpha/joint_states"));
+    namespacedTopic(arm_topic_prefix + "/joint_states"));
   display_trajectory_topic_ = getOrDeclareParameter(
     *this,
     "display_trajectory_topic",
@@ -144,25 +146,29 @@ PlanJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State &)
     *this,
     "collision_debug_topic",
     namespacedTopic("manipulation/marker_plans"));
-  left_group_name_ = getOrDeclareParameter(*this, "left_group_name", std::string("alpha_left"));
-  right_group_name_ = getOrDeclareParameter(*this, "right_group_name", std::string("alpha_right"));
+  left_arm_name_ = getOrDeclareParameter(*this, "left_arm_name", std::string("alpha_left"));
+  right_arm_name_ = getOrDeclareParameter(*this, "right_arm_name", std::string("alpha_right"));
+  left_group_name_ = getOrDeclareParameter(*this, "left_group_name", left_arm_name_);
+  right_group_name_ = getOrDeclareParameter(*this, "right_group_name", right_arm_name_);
   left_controller_action_ = getOrDeclareParameter(
     *this,
     "left_controller_action",
-    namespacedTopic("alpha/controller/alpha_left_joint_trajectory_controller/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/" + left_arm_name_ +
+      "_joint_trajectory_controller/follow_joint_trajectory"));
   right_controller_action_ = getOrDeclareParameter(
     *this,
     "right_controller_action",
-    namespacedTopic("alpha/controller/alpha_right_joint_trajectory_controller/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/" + right_arm_name_ +
+      "_joint_trajectory_controller/follow_joint_trajectory"));
   execution_backend_ = getOrDeclareParameter(*this, "execution_backend", std::string("controller"));
   left_task_action_ = getOrDeclareParameter(
     *this,
     "left_task_action",
-    namespacedTopic("alpha/controller/task_priority/tasks/left_joint_trajectory/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/task_priority/tasks/left_joint_trajectory/follow_joint_trajectory"));
   right_task_action_ = getOrDeclareParameter(
     *this,
     "right_task_action",
-    namespacedTopic("alpha/controller/task_priority/tasks/right_joint_trajectory/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/task_priority/tasks/right_joint_trajectory/follow_joint_trajectory"));
   execute_service_name_ = getOrDeclareParameter(
     *this,
     "execute_service_name",
@@ -212,24 +218,8 @@ PlanJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State &)
       "cirtesub/alpha_right/axis_d",
       "cirtesub/alpha_right/axis_e",
     });
-  left_task_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "left_task_joint_names",
-    {
-      "cirtesub/alpha_left/axis_b",
-      "cirtesub/alpha_left/axis_c",
-      "cirtesub/alpha_left/axis_d",
-      "cirtesub/alpha_left/axis_e",
-    });
-  right_task_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "right_task_joint_names",
-    {
-      "cirtesub/alpha_right/axis_b",
-      "cirtesub/alpha_right/axis_c",
-      "cirtesub/alpha_right/axis_d",
-      "cirtesub/alpha_right/axis_e",
-    });
+  left_task_joint_names_ = getOrDeclareParameter(*this, "left_task_joint_names", left_joint_names_);
+  right_task_joint_names_ = getOrDeclareParameter(*this, "right_task_joint_names", right_joint_names_);
 
   if (execution_backend_ != "controller" && execution_backend_ != "task") {
     RCLCPP_ERROR(
@@ -333,7 +323,7 @@ rclcpp_action::GoalResponse PlanJointTrajectoryActionServer::handleGoal(
   }
 
   ArmConfig arm;
-  std::array<double, kAlphaJointCount> target{};
+  std::vector<double> target{};
   std::string error_message;
   if (!validateGoal(*goal, arm, target, error_message)) {
     RCLCPP_WARN(get_logger(), "Rejecting goal: %s", error_message.c_str());
@@ -410,7 +400,7 @@ void PlanJointTrajectoryActionServer::planAcceptedGoal(
 {
   auto result = std::make_shared<PlanJointTrajectory::Result>();
   ArmConfig arm;
-  std::array<double, kAlphaJointCount> target{};
+  std::vector<double> target{};
   std::string error_message;
 
   if (!validateGoal(*goal_handle->get_goal(), arm, target, error_message)) {
@@ -498,7 +488,7 @@ void PlanJointTrajectoryActionServer::executePendingPlan()
 {
   std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle;
   ArmConfig arm;
-  std::array<double, kAlphaJointCount> target{};
+  std::vector<double> target{};
   trajectory_msgs::msg::JointTrajectory joint_trajectory;
   std::string plan_id;
 
@@ -638,17 +628,16 @@ bool PlanJointTrajectoryActionServer::loadPredefinedPoses(std::string & error_me
       for (const auto & pose_entry : arm_poses) {
         const std::string pose_name = normalizePoseName(pose_entry.first.as<std::string>());
         const YAML::Node positions = pose_entry.second;
-        if (!positions.IsSequence() || positions.size() != kAlphaJointCount) {
-          error_message =
-            "Predefined pose '" + pose_name + "' for arm '" + arm_name +
-            "' must contain exactly 4 joint positions";
+        const auto arm = resolveArm(arm_name);
+        if (!positions.IsSequence() || positions.size() == 0 ||
+          (arm && positions.size() != arm->joint_names.size()))
+        {
+          error_message = "Invalid joint count for predefined pose '" + pose_name +
+            "' on arm '" + arm_name + "'";
           return false;
         }
 
-        std::array<double, kAlphaJointCount> target{};
-        for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
-          target[i] = positions[i].as<double>();
-        }
+        auto target = positions.as<std::vector<double>>();
         if (!allFinite(target)) {
           error_message =
             "Predefined pose '" + pose_name + "' for arm '" + arm_name +
@@ -699,11 +688,15 @@ std::optional<PlanJointTrajectoryActionServer::ArmConfig>
 PlanJointTrajectoryActionServer::resolveArm(const std::string & arm_name) const
 {
   const auto name = normalizeArmName(arm_name);
-  if (name == "left" || name == "alpha_left" || name == "cirtesub/alpha_left") {
-    return ArmConfig{"alpha_left", left_group_name_, left_controller_action_, left_joint_names_};
+  const auto matches = [&](const std::string & side, const std::string & arm) {
+      return !arm.empty() && (name == side || name == normalizeArmName(arm) ||
+             name == normalizeArmName(namespacedTopic(arm).substr(1)));
+    };
+  if (matches("left", left_arm_name_)) {
+    return ArmConfig{left_arm_name_, left_group_name_, left_controller_action_, left_joint_names_};
   }
-  if (name == "right" || name == "alpha_right" || name == "cirtesub/alpha_right") {
-    return ArmConfig{"alpha_right", right_group_name_, right_controller_action_, right_joint_names_};
+  if (matches("right", right_arm_name_)) {
+    return ArmConfig{right_arm_name_, right_group_name_, right_controller_action_, right_joint_names_};
   }
   return std::nullopt;
 }
@@ -711,19 +704,20 @@ PlanJointTrajectoryActionServer::resolveArm(const std::string & arm_name) const
 bool PlanJointTrajectoryActionServer::validateGoal(
   const PlanJointTrajectory::Goal & goal,
   ArmConfig & arm,
-  std::array<double, kAlphaJointCount> & target,
+  std::vector<double> & target,
   std::string & error_message) const
 {
   const auto resolved_arm = resolveArm(goal.arm_name);
   if (!resolved_arm) {
-    error_message =
-      "Invalid arm_name '" + goal.arm_name +
-      "'. Valid names are left, alpha_left, cirtesub/alpha_left, right, alpha_right, cirtesub/alpha_right";
+    error_message = "Invalid arm_name '" + goal.arm_name + "'. Use left or " + left_arm_name_;
+    if (!right_arm_name_.empty()) {
+      error_message += ", right or " + right_arm_name_;
+    }
     return false;
   }
   arm = *resolved_arm;
-  if (arm.joint_names.size() != kAlphaJointCount) {
-    error_message = "Configured joint list for " + arm.canonical_name + " must contain exactly 4 arm joints";
+  if (arm.joint_names.empty()) {
+    error_message = "No joints configured for arm '" + arm.canonical_name + "'";
     return false;
   }
 
@@ -745,7 +739,12 @@ bool PlanJointTrajectoryActionServer::validateGoal(
     }
     target = pose->second;
   } else {
-    std::copy(goal.joint_positions.begin(), goal.joint_positions.end(), target.begin());
+    target = goal.joint_positions;
+  }
+  if (target.size() != arm.joint_names.size()) {
+    error_message = "Arm '" + arm.canonical_name + "' requires " +
+      std::to_string(arm.joint_names.size()) + " joint positions";
+    return false;
   }
   if (!allFinite(target)) {
     error_message = "All joint_positions must be finite";
@@ -826,20 +825,20 @@ PlanJointTrajectoryActionServer::collisionSummary(const moveit::core::RobotState
   return summary;
 }
 
-std::array<double, kAlphaJointCount> PlanJointTrajectoryActionServer::computeJointError(
+std::vector<double> PlanJointTrajectoryActionServer::computeJointError(
   const moveit::core::RobotState & state,
   const ArmConfig & arm,
-  const std::array<double, kAlphaJointCount> & target) const
+  const std::vector<double> & target) const
 {
-  std::array<double, kAlphaJointCount> error{};
-  for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
+  std::vector<double> error(target.size());
+  for (std::size_t i = 0; i < target.size(); ++i) {
     error[i] = target[i] - state.getVariablePosition(arm.joint_names[i]);
   }
   return error;
 }
 
 double PlanJointTrajectoryActionServer::computeErrorNorm(
-  const std::array<double, kAlphaJointCount> & error) const
+  const std::vector<double> & error) const
 {
   const double squared_sum = std::inner_product(error.begin(), error.end(), error.begin(), 0.0);
   return std::sqrt(squared_sum / static_cast<double>(error.size()));
@@ -847,7 +846,7 @@ double PlanJointTrajectoryActionServer::computeErrorNorm(
 
 bool PlanJointTrajectoryActionServer::planTrajectory(
   const ArmConfig & arm,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   double planning_time,
   double goal_tolerance,
   robot_trajectory::RobotTrajectoryPtr & trajectory,
@@ -879,7 +878,7 @@ bool PlanJointTrajectoryActionServer::planTrajectory(
   }
 
   moveit::core::RobotState goal_state(start_state);
-  for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
+  for (std::size_t i = 0; i < target.size(); ++i) {
     goal_state.setVariablePosition(arm.joint_names[i], target[i]);
   }
   goal_state.update();
@@ -905,7 +904,7 @@ bool PlanJointTrajectoryActionServer::planTrajectory(
 
   moveit_msgs::msg::Constraints goal_constraints;
   goal_constraints.name = arm.canonical_name + "_joint_goal";
-  for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
+  for (std::size_t i = 0; i < target.size(); ++i) {
     moveit_msgs::msg::JointConstraint constraint;
     constraint.joint_name = arm.joint_names[i];
     constraint.position = target[i];
@@ -952,8 +951,8 @@ trajectory_msgs::msg::JointTrajectory PlanJointTrajectoryActionServer::extractJo
   for (std::size_t point_index = 0; point_index < trajectory.getWayPointCount(); ++point_index) {
     const auto & state = trajectory.getWayPoint(point_index);
     trajectory_msgs::msg::JointTrajectoryPoint point;
-    point.positions.reserve(kAlphaJointCount);
-    point.velocities.reserve(kAlphaJointCount);
+    point.positions.reserve(arm.joint_names.size());
+    point.velocities.reserve(arm.joint_names.size());
     for (const auto & joint_name : arm.joint_names) {
       point.positions.push_back(state.getVariablePosition(joint_name));
       point.velocities.push_back(state.getVariableVelocity(joint_name));
@@ -973,7 +972,7 @@ bool PlanJointTrajectoryActionServer::sendTrajectory(
   const ArmConfig & arm,
   const trajectory_msgs::msg::JointTrajectory & trajectory,
   const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   std::string & error_message,
   double & final_error_norm)
 {
@@ -989,7 +988,7 @@ bool PlanJointTrajectoryActionServer::sendTrajectoryToController(
   const ArmConfig & arm,
   const trajectory_msgs::msg::JointTrajectory & trajectory,
   const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   std::string & error_message,
   double & final_error_norm)
 {
@@ -1002,11 +1001,11 @@ bool PlanJointTrajectoryActionServer::sendTrajectoryToTask(
   const ArmConfig & arm,
   const trajectory_msgs::msg::JointTrajectory & trajectory,
   const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   std::string & error_message,
   double & final_error_norm)
 {
-  const bool left = arm.canonical_name == "alpha_left";
+  const bool left = arm.canonical_name == left_arm_name_;
   const ExecutionTarget task{
     arm.canonical_name, left ? left_task_action_ : right_task_action_,
     left ? left_task_joint_names_ : right_task_joint_names_};
@@ -1020,7 +1019,7 @@ bool PlanJointTrajectoryActionServer::executeTransport(
   const trajectory_msgs::msg::JointTrajectory & trajectory,
   const ExecutionTarget & execution_target,
   const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   const std::string & feedback_message,
   std::string & error_message,
   double & final_error_norm)
@@ -1156,7 +1155,7 @@ void PlanJointTrajectoryActionServer::finishPendingActionCancel(
 bool PlanJointTrajectoryActionServer::publishFeedback(
   const std::shared_ptr<GoalHandlePlanJointTrajectory> goal_handle,
   const ArmConfig & arm,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   const std::string & state_label,
   const std::string & message) const
 {
@@ -1167,13 +1166,12 @@ bool PlanJointTrajectoryActionServer::publishFeedback(
   }
 
   const auto collision = collisionSummary(state);
-  const auto joint_error = computeJointError(state, arm, target);
   auto feedback = std::make_shared<PlanJointTrajectory::Feedback>();
   feedback->state = state_label;
   feedback->message = message;
   feedback->closest_distance = collision.closest_distance;
   feedback->closest_object = collision.closest_object;
-  std::copy(joint_error.begin(), joint_error.end(), feedback->joint_error.begin());
+  feedback->joint_error = computeJointError(state, arm, target);
   goal_handle->publish_feedback(feedback);
   return true;
 }

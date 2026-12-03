@@ -1,0 +1,122 @@
+/**:
+  ros__parameters:
+    robot_namespace: girona500
+    planning_frame: world_ned
+    base_frame: ${robot_namespace}/base_link
+    local_planner.enabled: false
+    local_planner.explore: true
+    local_planner.progress_rate_scale: 1.0
+    local_planner.period: 0.25
+    local_planner.horizon: 0.5
+    local_planner.budget: 1.0
+    local_planner.retreat_window: 0.05
+    local_planner.gain: 0.5
+    local_planner.amplitude: 0.2
+    local_planner.position_scale: 0.1
+    local_planner.angle_scale: 0.5
+    local_planner.recovery_threshold: 0.15
+    local_planner.improvement: 0.02
+    local_planner.weights: [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
+    execution_backend: controller
+    joint_states_topic: /${robot_namespace}/bravo/joint_states
+    arm_names:
+    - bravo_left
+    - bravo_right
+    arms.bravo_left.group: bravo_left
+    arms.bravo_left.whole_body_group: base_bravo_left
+    arms.bravo_left.tip_frame: ${robot_namespace}/bravo_left/tool
+    arms.bravo_left.controller_action: /${robot_namespace}/${arm_manager_namespace}/bravo_left_joint_trajectory_controller/follow_joint_trajectory
+    arms.bravo_left.controller_name: bravo_left_joint_trajectory_controller
+    arms.bravo_left.manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    arms.bravo_right.group: bravo_right
+    arms.bravo_right.whole_body_group: base_bravo_right
+    arms.bravo_right.tip_frame: ${robot_namespace}/bravo_right/tool
+    arms.bravo_right.controller_action: /${robot_namespace}/${arm_manager_namespace}/bravo_right_joint_trajectory_controller/follow_joint_trajectory
+    arms.bravo_right.controller_name: bravo_right_joint_trajectory_controller
+    arms.bravo_right.manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    current_state_timeout: 2.0
+    current_state_max_age: 2.0
+    planning.default_planning_time: 5.0
+    planning.cartesian_step: 0.02
+    planning.angular_step: 0.05
+    planning.max_iterations: 100
+    planning.max_waypoints: 2000
+    planning.recovery_seeds: 8
+    planning.max_subdivision_depth: 6
+    planning.position_weight: 10.0
+    planning.orientation_weight: 2.0
+    planning.continuity_weight: 5.0
+    planning.nominal_weight: 0.1
+    planning.smoothness_weight: 0.5
+    planning.optimize_trajectory: true
+    planning.smoothing_passes: 2
+    planning.velocity_scaling: 0.8
+    planning.acceleration_scaling: 0.4
+    # Pose mode limits apply to the Cartesian reference, before goal scaling.
+    pose.max_linear_velocity: 1.0
+    pose.max_angular_velocity: 0.5
+    pose.max_linear_acceleration: 0.4
+    pose.max_angular_acceleration: 0.2
+    # Used for Pose execution when the goal has use_stpik=true.
+    pose.stpik_timeout: 35.0
+    planning.base_joint_name: world_joint
+    planning.base_velocity_limits: [1.0, 1.0, 1.0, 0.5, 0.5, 0.5]
+    planning.base_acceleration_limits: [0.4, 0.4, 0.4, 0.2, 0.2, 0.2]
+    planning.validation_joint_step: 0.01
+    planning.validation_prismatic_step: 0.001
+    planning.validation_time_step: 0.01
+    planning.position_epsilon: 1.0e-06
+    planning.orientation_epsilon: 1.0e-06
+    planning.limit_joint_names:
+      - ${robot_namespace}/bravo_left/joint1
+      - ${robot_namespace}/bravo_left/joint2
+      - ${robot_namespace}/bravo_left/joint3
+      - ${robot_namespace}/bravo_left/joint4
+      - ${robot_namespace}/bravo_left/joint5
+      - ${robot_namespace}/bravo_left/joint6
+      - ${robot_namespace}/bravo_right/joint1
+      - ${robot_namespace}/bravo_right/joint2
+      - ${robot_namespace}/bravo_right/joint3
+      - ${robot_namespace}/bravo_right/joint4
+      - ${robot_namespace}/bravo_right/joint5
+      - ${robot_namespace}/bravo_right/joint6
+    planning.lower_limits: [-3.08, -1.55, -1.55, -3.08, -3.12, -3.12, -3.08, -1.55, -1.55, -3.08, -3.12, -3.12]
+    planning.upper_limits: [3.08, 1.55, 1.55, 3.08, -0.02, 3.12, 3.08, 1.55, 1.55, 3.08, -0.02, 3.12]
+    visualization.fixed_frame: world_ned
+    visualization.publish_paths: true
+    visualization.publish_markers: true
+    execution.controller_wait_timeout: 5.0
+    execution.acceptance_timeout: 2.0
+    execution.start_delay: 3.0
+    execution.wait_margin: 5.0
+    execution.feedback_rate: 10.0
+    execution.start_joint_tolerance: 0.001
+    execution.start_prismatic_tolerance: 0.0001
+    execution.base_position_tolerance: 0.05
+    execution.base_orientation_tolerance: 0.1
+    reference_frame: world_ned
+    execution.coordinated_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/follow_cartesian_trajectory
+    execution.base_manager_service: /${robot_namespace}/controller/controller_manager/list_controllers
+    execution.base_controller_name: body_velocity
+    execution.base_path_tolerance: [0.05, 0.05, 0.05, 0.3, 0.3, 0.3]
+    execution.base_goal_tolerance: [0.05, 0.05, 0.05, 0.3, 0.3, 0.3]
+    execution.tip_path_tolerance: [0.02, 0.02, 0.02, 0.3, 0.3, 0.3]
+    execution.tip_goal_tolerance: [0.02, 0.02, 0.02, 0.3, 0.3, 0.3]
+    execution.goal_time_tolerance: 0.5
+    arms.bravo_left.task_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/left_joint_trajectory/follow_joint_trajectory
+    arms.bravo_left.task_controller_name: task_priority_controller
+    arms.bravo_left.task_manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    arms.bravo_left.pose_task: left_pose
+    arms.bravo_left.pose_controller_node: /${robot_namespace}/${arm_manager_namespace}/task_priority_controller
+    # The bringup remaps pose topics to the public controller namespace.
+    arms.bravo_left.pose_target_topic: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/left_pose/target
+    arms.bravo_left.pose_feedforward_topic: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/left_pose/feedforward
+    arms.bravo_left.pose_stpik_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/check_cartesian_trajectory
+    arms.bravo_right.task_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/right_joint_trajectory/follow_joint_trajectory
+    arms.bravo_right.task_controller_name: task_priority_controller
+    arms.bravo_right.task_manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    arms.bravo_right.pose_task: right_pose
+    arms.bravo_right.pose_controller_node: /${robot_namespace}/${arm_manager_namespace}/task_priority_controller
+    arms.bravo_right.pose_target_topic: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/right_pose/target
+    arms.bravo_right.pose_feedforward_topic: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/right_pose/feedforward
+    arms.bravo_right.pose_stpik_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/check_cartesian_trajectory

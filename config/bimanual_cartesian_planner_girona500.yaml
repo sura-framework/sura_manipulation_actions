@@ -1,0 +1,121 @@
+/**:
+  ros__parameters:
+    # These substitutions are expanded by the Cartesian launch, not by ROS itself.
+    robot_namespace: girona500
+    relative_reference_frame: ${robot_namespace}/base_link
+    execution_backend: controller
+    joint_states_topic: /${robot_namespace}/bravo/joint_states
+    arm_names: [bravo_left, bravo_right]
+    pair_names: [dual_bravo]
+    arms.bravo_left.group: bravo_left
+    arms.bravo_left.tip_frame: ${robot_namespace}/bravo_left/tool
+    arms.bravo_left.controller_action: /${robot_namespace}/${arm_manager_namespace}/bravo_left_joint_trajectory_controller/follow_joint_trajectory
+    arms.bravo_left.controller_name: bravo_left_joint_trajectory_controller
+    arms.bravo_left.manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    arms.bravo_right.group: bravo_right
+    arms.bravo_right.tip_frame: ${robot_namespace}/bravo_right/tool
+    arms.bravo_right.controller_action: /${robot_namespace}/${arm_manager_namespace}/bravo_right_joint_trajectory_controller/follow_joint_trajectory
+    arms.bravo_right.controller_name: bravo_right_joint_trajectory_controller
+    arms.bravo_right.manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    pairs.dual_bravo.arms: [bravo_left, bravo_right]
+    pairs.dual_bravo.group: dual_bravo
+    pairs.dual_bravo.task_action: /${robot_namespace}/${arm_manager_namespace}/task_priority/tasks/bimanual_joint_trajectory/follow_joint_trajectory
+    pairs.dual_bravo.task_controller_name: task_priority_controller
+    pairs.dual_bravo.task_manager_service: /${robot_namespace}/${arm_manager_namespace}/controller_manager/list_controllers
+    current_state_timeout: 2.0
+    current_state_max_age: 2.0
+    planning.default_planning_time: 5.0
+    planning.cartesian_step: 0.005
+    planning.angular_step: 0.05
+    planning.max_iterations: 100
+    planning.max_waypoints: 2000
+    planning.recovery_seeds: 8
+    planning.max_subdivision_depth: 6
+    planning.position_weight: 10.0
+    planning.orientation_weight: 2.0
+    planning.continuity_weight: 5.0
+    # Additional cost of moving each joint away from its initial position.
+    # Active MoveIt order: bravo_left joint1–6; bravo_right joint1–6 (logged at configure).
+    # Higher weights discourage motion; zero adds no penalty and does not lock.
+    planning.weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    planning.nominal_weight: 0.1
+    planning.smoothness_weight: 0.5
+    planning.optimize_trajectory: true
+    planning.smoothing_passes: 2
+    planning.velocity_scaling: 0.1
+    planning.acceleration_scaling: 0.1
+    planning.validation_joint_step: 0.01
+    planning.validation_prismatic_step: 0.001
+    planning.validation_time_step: 0.01
+    planning.position_epsilon: 0.000001
+    planning.orientation_epsilon: 0.000001
+    # From tasks.joint_limits in ros2_control_params_dual_bravo.yaml. These
+    # tighten the loaded model only for this planner; old actions are unchanged.
+    planning.limit_joint_names:
+      - ${robot_namespace}/bravo_left/joint1
+      - ${robot_namespace}/bravo_left/joint2
+      - ${robot_namespace}/bravo_left/joint3
+      - ${robot_namespace}/bravo_left/joint4
+      - ${robot_namespace}/bravo_left/joint5
+      - ${robot_namespace}/bravo_left/joint6
+      - ${robot_namespace}/bravo_right/joint1
+      - ${robot_namespace}/bravo_right/joint2
+      - ${robot_namespace}/bravo_right/joint3
+      - ${robot_namespace}/bravo_right/joint4
+      - ${robot_namespace}/bravo_right/joint5
+      - ${robot_namespace}/bravo_right/joint6
+    planning.lower_limits: [-3.08, -1.55, -1.55, -3.08, -3.12, -3.12, -3.08, -1.55, -1.55, -3.08, -3.12, -3.12]
+    planning.upper_limits: [3.08, 1.55, 1.55, 3.08, -0.02, 3.12, 3.08, 1.55, 1.55, 3.08, -0.02, 3.12]
+    visualization.fixed_frame: world_ned
+    visualization.publish_paths: true
+    visualization.publish_markers: true
+    execution.controller_wait_timeout: 5.0
+    execution.acceptance_timeout: 2.0
+    execution.start_delay: 3.0
+    execution.wait_margin: 5.0
+    execution.feedback_rate: 10.0
+    execution.start_joint_tolerance: 0.001
+    execution.start_prismatic_tolerance: 0.0001
+    execution.base_position_tolerance: 0.05
+    execution.base_orientation_tolerance: 0.1
+    # Facing: left/right are pairs.<active_pair>.arms[0]/[1].
+    planning.facing_min_distance: 0.02
+    # Progress share used to reach pointing and roll before the distance changes; 0 = simultaneous.
+    planning.facing_orientation_fraction: 0.4
+    # Point-by-point planner: plan the orientation phase in joint space inside these limits.
+    planning.facing_joint_orientation_phase: true
+    # Distance stays within this margin [m] of [start, orientation-phase distance].
+    planning.facing_phase_distance_margin: 0.05
+    # Absolute maximum tool distance [m] in that phase, e.g. the usable link length; 0 = none.
+    planning.facing_phase_max_distance: 0.0
+    # Extra angle [rad] beyond the start-to-goal range of each pointing axis and of the roll.
+    planning.facing_phase_pointing_margin: 0.35
+    planning.facing_phase_roll_margin: 0.35
+    # Self collision: controller capsules/planes, MoveIt meshes, or both.
+    planning.self_collision_model: controller
+    # Reserve above the controller activation thresholds [m for clearance, joint units for limits].
+    planning.tp_activation_buffer: 0.005
+    # Arms-only initial posture search (separate from whole-trajectory optimization).
+    planning.initial_posture.movement_weight: 0.05
+    planning.initial_posture.joint_weight: 1.0
+    planning.initial_posture.clearance_weight: 1.0
+    planning.initial_posture.joint_buffer: 0.20
+    planning.initial_posture.clearance_buffer: 0.06
+    planning.initial_posture.budget: 30.0
+    planning.initial_posture.candidates: 24
+    # Check this many feasible candidates in cost order before publishing.
+    planning.initial_posture.stpik_candidates: 3
+    # Total time for the candidate STPIK checks [s].
+    planning.initial_posture.stpik_budget: 60.0
+    # Goal tolerance_ramp: pointing and roll tolerances are multiplied by up to 1 + 99 * ramp
+    # at the near distance [m], falling linearly to 1 at the far distance.
+    planning.facing_ramp_near_distance: 0.03
+    planning.facing_ramp_far_distance: 0.3
+    # Absolute ceiling [rad] of the relaxed tolerances.
+    planning.facing_ramp_max_tolerance: 0.5
+    # Last progress share where the relaxation fades out; 0 keeps it up to the end.
+    planning.facing_ramp_final_window: 0.1
+    # STPIK tolerances per row: left pointing (2), right pointing (2), roll, distance.
+    execution.facing_path_tolerance: [0.1, 0.1, 0.1, 0.1, 0.15, 0.02]
+    execution.facing_goal_tolerance: [0.05, 0.05, 0.05, 0.05, 0.1, 0.01]
+    facing.offset_replan_tolerance: [0.002, 0.02]  # [m, rad]

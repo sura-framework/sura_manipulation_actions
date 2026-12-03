@@ -89,10 +89,14 @@ PlanBimanualJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::St
     *this,
     "action_name",
     namespacedTopic("manipulation/plan_bimanual_joint_trajectory"));
+  const auto arm_manager = getOrDeclareParameter(
+    *this, "arm_manager_namespace", std::string("alpha/controller"));
+  const auto arm_topic_prefix = getOrDeclareParameter(
+    *this, "arm_topic_prefix", std::string("alpha"));
   joint_states_topic_ = getOrDeclareParameter(
     *this,
     "joint_states_topic",
-    namespacedTopic("alpha/joint_states"));
+    namespacedTopic(arm_topic_prefix + "/joint_states"));
   display_trajectory_topic_ = getOrDeclareParameter(
     *this,
     "display_trajectory_topic",
@@ -106,14 +110,20 @@ PlanBimanualJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::St
     "collision_debug_topic",
     namespacedTopic("manipulation/marker_plans"));
   group_name_ = getOrDeclareParameter(*this, "group_name", std::string("dual_alpha"));
+  const auto left_arm_name = getOrDeclareParameter(
+    *this, "left_arm_name", std::string("alpha_left"));
+  const auto right_arm_name = getOrDeclareParameter(
+    *this, "right_arm_name", std::string("alpha_right"));
   left_controller_action_ = getOrDeclareParameter(
     *this,
     "left_controller_action",
-    namespacedTopic("alpha/controller/alpha_left_joint_trajectory_controller/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/" + left_arm_name +
+      "_joint_trajectory_controller/follow_joint_trajectory"));
   right_controller_action_ = getOrDeclareParameter(
     *this,
     "right_controller_action",
-    namespacedTopic("alpha/controller/alpha_right_joint_trajectory_controller/follow_joint_trajectory"));
+    namespacedTopic(arm_manager + "/" + right_arm_name +
+      "_joint_trajectory_controller/follow_joint_trajectory"));
   planning_pipeline_namespace_ =
     getOrDeclareParameter(*this, "planning_pipeline_namespace", std::string("ompl"));
   planning_plugin_ =

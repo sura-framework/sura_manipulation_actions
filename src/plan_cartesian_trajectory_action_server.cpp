@@ -116,8 +116,9 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
   reference_frame_ = parameter<std::string>(*this, "planning_frame",
     reference_frame_.empty() ? "world_ned" : reference_frame_);
   base_frame_ = parameter<std::string>(*this, "base_frame", topic("base_link").substr(1));
+  const auto arm_manager = parameter<std::string>(*this, "arm_manager_namespace", "alpha/controller");
   coordinated_action_ = parameter<std::string>(*this, "execution.coordinated_action",
-    topic("alpha/controller/task_priority/follow_cartesian_trajectory"));
+    topic(arm_manager + "/task_priority/follow_cartesian_trajectory"));
   base_manager_service_ = parameter<std::string>(*this, "execution.base_manager_service",
     topic("controller/controller_manager/list_controllers"));
   base_controller_name_ = parameter<std::string>(*this, "execution.base_controller_name", "body_velocity");
@@ -315,8 +316,9 @@ PlanCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State 
       } else {moveit_node_->set_parameter(value);}
     }
     context_ = std::make_unique<CartesianMoveItContext>(moveit_node_);
+    const auto arm_topic_prefix = parameter<std::string>(*this, "arm_topic_prefix", "alpha");
     if (!context_->start(
-        parameter<std::string>(*this, "joint_states_topic", topic("alpha/joint_states")),
+        parameter<std::string>(*this, "joint_states_topic", topic(arm_topic_prefix + "/joint_states")),
         parameter<std::string>(*this, "planning_scene_input_topic", moveit_prefix + "/planning_scene"),
         parameter<std::string>(*this, "planning_scene_topic", moveit_prefix + "/monitored_planning_scene"),
         parameter<std::string>(*this, "display_trajectory_topic", moveit_prefix + "/display_planned_path"),

@@ -18,8 +18,6 @@ namespace sura_manipulation_actions
 {
 namespace
 {
-constexpr std::size_t kAlphaJointCount = 4;
-
 template<typename T, typename NodeT>
 T getOrDeclareParameter(NodeT & node, const std::string & name, const T & default_value)
 {
@@ -29,7 +27,7 @@ T getOrDeclareParameter(NodeT & node, const std::string & name, const T & defaul
   return node.template declare_parameter<T>(name, default_value);
 }
 
-bool allFinite(const std::array<double, kAlphaJointCount> & values)
+bool allFinite(const std::vector<double> & values)
 {
   return std::all_of(values.begin(), values.end(), [](double value) {
       return std::isfinite(value);
@@ -76,8 +74,10 @@ void HybridPlanJointTrajectoryActionServer::configure()
   robot_namespace_ = getOrDeclareParameter(*this, "robot_namespace", std::string("cirtesub"));
   action_name_ = getOrDeclareParameter(
     *this, "action_name", namespacedTopic("manipulation/hybrid_plan_joint_trajectory"));
-  left_group_name_ = getOrDeclareParameter(*this, "left_group_name", std::string("alpha_left"));
-  right_group_name_ = getOrDeclareParameter(*this, "right_group_name", std::string("alpha_right"));
+  left_arm_name_ = getOrDeclareParameter(*this, "left_arm_name", std::string("alpha_left"));
+  right_arm_name_ = getOrDeclareParameter(*this, "right_arm_name", std::string("alpha_right"));
+  left_group_name_ = getOrDeclareParameter(*this, "left_group_name", left_arm_name_);
+  right_group_name_ = getOrDeclareParameter(*this, "right_group_name", right_arm_name_);
   left_hybrid_action_ = getOrDeclareParameter(
     *this, "left_hybrid_action", std::string("/hybrid_planning_left/run_hybrid_planning"));
   right_hybrid_action_ = getOrDeclareParameter(
@@ -122,7 +122,9 @@ void HybridPlanJointTrajectoryActionServer::configure()
   }
 
   left_hybrid_client_ = rclcpp_action::create_client<HybridPlanner>(this, left_hybrid_action_);
-  right_hybrid_client_ = rclcpp_action::create_client<HybridPlanner>(this, right_hybrid_action_);
+  if (!right_arm_name_.empty()) {
+    right_hybrid_client_ = rclcpp_action::create_client<HybridPlanner>(this, right_hybrid_action_);
+  }
   action_server_ = rclcpp_action::create_server<PlanJointTrajectory>(
     this,
     action_name_,
@@ -165,15 +167,16 @@ bool HybridPlanJointTrajectoryActionServer::loadPredefinedPoses(std::string & er
       for (const auto & pose_entry : arm_poses) {
         const std::string pose_name = normalizeName(pose_entry.first.as<std::string>());
         const YAML::Node positions = pose_entry.second;
-        if (!positions.IsSequence() || positions.size() != kAlphaJointCount) {
-          error_message = "Predefined pose '" + pose_name + "' must contain exactly 4 joints";
+        const auto arm = resolveArm(arm_name);
+        if (!positions.IsSequence() || positions.size() == 0 ||
+          (arm && positions.size() != arm->joint_names.size()))
+        {
+          error_message = "Invalid joint count for predefined pose '" + pose_name +
+            "' on arm '" + arm_name + "'";
           return false;
         }
 
-        std::array<double, kAlphaJointCount> target{};
-        for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
-          target[i] = positions[i].as<double>();
-        }
+        auto target = positions.as<std::vector<double>>();
         if (!allFinite(target)) {
           error_message = "Predefined pose '" + pose_name + "' contains non-finite values";
           return false;
@@ -192,11 +195,15 @@ std::optional<HybridPlanJointTrajectoryActionServer::ArmConfig>
 HybridPlanJointTrajectoryActionServer::resolveArm(const std::string & arm_name) const
 {
   const auto name = normalizeName(arm_name);
-  if (name == "left" || name == "alpha_left" || name == "cirtesub/alpha_left") {
-    return ArmConfig{"alpha_left", left_group_name_, left_hybrid_action_, left_joint_names_};
+  const auto matches = [&](const std::string & side, const std::string & arm) {
+      return !arm.empty() && (name == side || name == normalizeName(arm) ||
+             name == normalizeName(namespacedTopic(arm).substr(1)));
+    };
+  if (matches("left", left_arm_name_)) {
+    return ArmConfig{left_arm_name_, left_group_name_, left_hybrid_action_, left_joint_names_};
   }
-  if (name == "right" || name == "alpha_right" || name == "cirtesub/alpha_right") {
-    return ArmConfig{"alpha_right", right_group_name_, right_hybrid_action_, right_joint_names_};
+  if (matches("right", right_arm_name_)) {
+    return ArmConfig{right_arm_name_, right_group_name_, right_hybrid_action_, right_joint_names_};
   }
   return std::nullopt;
 }
@@ -204,18 +211,20 @@ HybridPlanJointTrajectoryActionServer::resolveArm(const std::string & arm_name) 
 bool HybridPlanJointTrajectoryActionServer::validateGoal(
   const PlanJointTrajectory::Goal & goal,
   ArmConfig & arm,
-  std::array<double, kAlphaJointCount> & target,
+  std::vector<double> & target,
   std::string & error_message) const
 {
   const auto resolved_arm = resolveArm(goal.arm_name);
   if (!resolved_arm) {
-    error_message =
-      "Invalid arm_name '" + goal.arm_name + "'. Valid names are left/right or alpha_left/alpha_right";
+    error_message = "Invalid arm_name '" + goal.arm_name + "'. Use left or " + left_arm_name_;
+    if (!right_arm_name_.empty()) {
+      error_message += ", right or " + right_arm_name_;
+    }
     return false;
   }
   arm = *resolved_arm;
-  if (arm.joint_names.size() != kAlphaJointCount) {
-    error_message = "Configured joint list for " + arm.canonical_name + " must contain exactly 4 joints";
+  if (arm.joint_names.empty()) {
+    error_message = "No joints configured for arm '" + arm.canonical_name + "'";
     return false;
   }
 
@@ -233,9 +242,14 @@ bool HybridPlanJointTrajectoryActionServer::validateGoal(
     }
     target = pose->second;
   } else {
-    std::copy(goal.joint_positions.begin(), goal.joint_positions.end(), target.begin());
+    target = goal.joint_positions;
   }
 
+  if (target.size() != arm.joint_names.size()) {
+    error_message = "Arm '" + arm.canonical_name + "' requires " +
+      std::to_string(arm.joint_names.size()) + " joint positions";
+    return false;
+  }
   if (!allFinite(target)) {
     error_message = "All joint_positions must be finite";
     return false;
@@ -250,7 +264,7 @@ bool HybridPlanJointTrajectoryActionServer::validateGoal(
 HybridPlanJointTrajectoryActionServer::HybridPlanner::Goal
 HybridPlanJointTrajectoryActionServer::buildHybridGoal(
   const ArmConfig & arm,
-  const std::array<double, kAlphaJointCount> & target,
+  const std::vector<double> & target,
   double planning_time,
   double goal_tolerance) const
 {
@@ -264,7 +278,7 @@ HybridPlanJointTrajectoryActionServer::buildHybridGoal(
 
   moveit_msgs::msg::Constraints constraints;
   constraints.name = arm.canonical_name + "_joint_goal";
-  for (std::size_t i = 0; i < kAlphaJointCount; ++i) {
+  for (std::size_t i = 0; i < target.size(); ++i) {
     moveit_msgs::msg::JointConstraint constraint;
     constraint.joint_name = arm.joint_names[i];
     constraint.position = target[i];
@@ -295,7 +309,7 @@ rclcpp_action::GoalResponse HybridPlanJointTrajectoryActionServer::handleGoal(
   }
 
   ArmConfig arm;
-  std::array<double, kAlphaJointCount> target{};
+  std::vector<double> target{};
   std::string error_message;
   if (!validateGoal(*goal, arm, target, error_message)) {
     RCLCPP_WARN(get_logger(), "Rejecting hybrid goal: %s", error_message.c_str());
@@ -342,7 +356,7 @@ void HybridPlanJointTrajectoryActionServer::executeGoal(
   auto result = std::make_shared<PlanJointTrajectory::Result>();
 
   ArmConfig arm;
-  std::array<double, kAlphaJointCount> target{};
+  std::vector<double> target{};
   std::string error_message;
   if (!validateGoal(*goal_handle->get_goal(), arm, target, error_message)) {
     result->success = false;
@@ -389,7 +403,7 @@ bool HybridPlanJointTrajectoryActionServer::sendHybridGoal(
   const std::shared_ptr<GoalHandlePlanJointTrajectory> & goal_handle,
   std::string & error_message)
 {
-  auto client = arm.canonical_name == "alpha_left" ? left_hybrid_client_ : right_hybrid_client_;
+  auto client = arm.canonical_name == left_arm_name_ ? left_hybrid_client_ : right_hybrid_client_;
   if (!client || !client->wait_for_action_server(std::chrono::duration<double>(hybrid_server_timeout_))) {
     error_message = "Hybrid planner action server is unavailable: " + arm.hybrid_action;
     return false;
