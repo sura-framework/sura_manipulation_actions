@@ -347,7 +347,12 @@ bool PlanCartesianTrajectoryActionServer::poseBackendReady(
   const auto & endpoint = pose_endpoints_.at(pending.arm.name);
   {
     bool use_offset_now = false;
-    if (!readUseOffset(pending, use_offset_now, execution_options_.controller_wait_timeout, error)) {return false;}
+    // The controller can be slow to serve parameters while it replans; retry before giving up.
+    bool read = false;
+    for (int attempt = 0; attempt < 3 && !read; ++attempt) {
+      read = readUseOffset(pending, use_offset_now, execution_options_.controller_wait_timeout, error);
+    }
+    if (!read) {return false;}
     if (use_offset_now != pending.use_tip_offset) {
       error = std::string("use_offset of the pose task changed since planning (") +
         (pending.use_tip_offset ? "planned for the tip" : "planned for the tool") + "); send a new goal";
