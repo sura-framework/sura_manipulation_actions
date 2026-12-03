@@ -17,7 +17,7 @@ CartesianPoseSample[] samples
 trajectory_msgs/JointTrajectory nominal_joints
 trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
-# Non-empty points select the facing check: task_id is an EndEffectorsFacingTask,
+# Non-empty points select the facing check: task_id is the geometry reference facing task,
 # nominal_joints/nominal_base are streamed to robot_nominal with nominal_activation (as the
 # facing executor does) and nominal_progress gives the progress of each of their points.
 # path/goal tolerances then follow the facing rows [left pointing(2), right pointing(2),
@@ -25,8 +25,11 @@ LocalPrediction prediction
 FacingPath facing_path
 float64[] nominal_progress
 bool[] nominal_activation
-# Enable the selected facing task and robot_nominal in the isolated simulation only.
+# Enable the listed facing tasks and robot_nominal in the isolated simulation only.
 bool simulate_tasks_enabled false
+# Ordered facing tasks used by the executor. Empty keeps task_id as the only task to
+# enable and uses the enabled hierarchy to find a roll task.
+string[] facing_tasks
 ---
 uint8 SUCCESS=0
 uint8 FAIL=1

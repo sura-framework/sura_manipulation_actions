@@ -225,6 +225,7 @@ install(
 install(PROGRAMS
   scripts/plan_bimanual_cartesian_example.py
   scripts/manipulation_marker_visualization.py
+  scripts/facing_offset_relay.py
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY docs/ DESTINATION share/${PROJECT_NAME}/docs)
 
@@ -232,6 +233,7 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(test_marker_visualization test/test_marker_visualization.py)
+  ament_add_pytest_test(test_facing_offset_relay test/test_facing_offset_relay.py)
   ament_add_pytest_test(test_profile_resolution test/test_profile_resolution.py
     APPEND_ENV PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR})
   find_package(shape_msgs REQUIRED)

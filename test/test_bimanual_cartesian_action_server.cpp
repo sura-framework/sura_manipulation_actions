@@ -79,6 +79,8 @@ protected:
   static void SetUpTestSuite() {rclcpp::init(0, nullptr);}
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
+  virtual bool legacyFacing() const {return false;}
+
   void SetUp() override
   {
     static unsigned sequence = 0;
@@ -131,6 +133,11 @@ protected:
       rclcpp::Parameter("robot_description_planning.joint_limits.right_joint.has_acceleration_limits", true),
       rclcpp::Parameter("robot_description_planning.joint_limits.right_joint.max_acceleration", 1.0),
     });
+    if (legacyFacing()) {
+      node_options.append_parameter_override("pairs.AB.facing_tasks", std::vector<std::string>{});
+      node_options.append_parameter_override("pairs.AB.facing_task", std::string("legacy_facing"));
+      facing_ids_ = {"legacy_facing"};
+    }
     server_ = std::make_shared<PlanBimanualCartesianTrajectoryActionServer>(node_options);
     joint_pub_ = fake_->create_publisher<sensor_msgs::msg::JointState>(ns_ + "/joint_states", rclcpp::SensorDataQoS());
     state_timer_ = fake_->create_wall_timer(std::chrono::milliseconds(20), [this]() {
@@ -172,11 +179,9 @@ protected:
           handle->succeed(result);
         }));
     }
-    // Facing backend: the controller side is the readiness service, the reference
-    // subscriber and the joint task action.
+    // The fake controller receives each facing stream and the whole-body nominal.
     const auto tasks = ns_ + "/controller/task_priority";
-    const auto offset_task = tasks + "/tasks/EndEffectors_Facing";
-    const std::string parameter_prefix = "tasks.EndEffectors_Facing.";
+    const std::string parameter_prefix = "tasks." + facing_ids_.front() + ".";
     const std::string collision = "tasks.self_collision_avoidance.";
     const std::string limits = "tasks.joint_limits.";
     const std::vector<rclcpp::Parameter> safety{
@@ -208,7 +213,11 @@ protected:
       {limits + "lower_limits", std::vector<double>{-0.5, -0.5}},
       {limits + "upper_limits", std::vector<double>{0.5, 0.5}},
       {limits + "alpha", 0.01},
-      {limits + "delta", 0.05}};
+      {limits + "delta", 0.05},
+      {"tasks.Facing_roll.plugin", "task_priority_kinematic_control/FacingRollTask"},
+      {"tasks.Facing_roll.mode", "set_based"},
+      {"tasks.Facing_roll.align_activate", 0.35},
+      {"tasks.Facing_roll.activate_at", 0.45}};
     parameters_service_ = fake_->create_service<rcl_interfaces::srv::GetParameters>(
       ns_ + "/controller/task_priority_controller/get_parameters",
       [this, parameter_prefix, safety](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
@@ -218,6 +227,9 @@ protected:
           value.type = rcl_interfaces::msg::ParameterType::PARAMETER_BOOL;
           if (name == parameter_prefix + "use_left_offset") {value.bool_value = use_left_offset_.load();}
           else if (name == parameter_prefix + "use_right_offset") {value.bool_value = use_right_offset_.load();}
+          else if (name == "tasks.Facing_max_distance.use_right_offset") {
+            value.bool_value = max_distance_uses_right_offset_.load();
+          }
           else {
             const auto param = std::find_if(safety.begin(), safety.end(),
               [&](const rclcpp::Parameter & entry) {return entry.get_name() == name;});
@@ -235,17 +247,27 @@ protected:
       std::shared_ptr<srv::CheckFacingExecution::Response> response) {
         {
           std::lock_guard<std::mutex> lock(observation_mutex_);
-          readiness_request_ = *request;
+          readiness_requests_.push_back(*request);
         }
+        const bool primary = request->facing_task == facing_ids_.front();
+        const bool right_offset = primary ? use_right_offset_.load() :
+          request->facing_task == "Facing_max_distance" && max_distance_uses_right_offset_.load();
         response->success = facing_ready_.load() && request->left_frame == "left_tip" &&
-          request->right_frame == "right_tip";
+          request->right_frame == "right_tip" && (primary && use_left_offset_.load()) == request->use_left_offset &&
+          right_offset == request->use_right_offset &&
+          (request->facing_task != facing_ids_.back() || last_facing_task_ready_.load());
         response->message = response->success ? "ready" : "Enable the facing tasks";
       });
-    reference_sub_ = fake_->create_subscription<msg::FacingReference>(
-      offset_task + "/facing_reference", rclcpp::QoS(10).reliable(),
-      [this](msg::FacingReference::ConstSharedPtr message) {
-        std::lock_guard<std::mutex> lock(observation_mutex_); references_.push_back(*message);
-      });
+    extra_references_.resize(facing_ids_.size() - 1);
+    for (std::size_t i = 0; i < facing_ids_.size(); ++i) {
+      reference_subs_.push_back(fake_->create_subscription<msg::FacingReference>(
+        tasks + "/tasks/" + facing_ids_[i] + "/facing_reference", rclcpp::QoS(10).reliable(),
+        [this, i](msg::FacingReference::ConstSharedPtr message) {
+          std::lock_guard<std::mutex> lock(observation_mutex_);
+          auto & references = i == 0 ? references_ : extra_references_[i - 1];
+          references.push_back(*message);
+        }));
+    }
     // The controller's whole-trajectory planner: a straight left-joint motion to the goal.
     preparer_ = rclcpp_action::create_server<PrepareAction>(
       fake_, tasks + "/prepare_cartesian_posture",
@@ -426,9 +448,11 @@ protected:
   std::string suffix_, ns_, server_name_;
   rclcpp::Service<rcl_interfaces::srv::GetParameters>::SharedPtr parameters_service_;
   std::atomic_bool use_left_offset_{false}, use_right_offset_{false};
-  std::optional<srv::CheckFacingExecution::Request> readiness_request_;
+  std::atomic_bool max_distance_uses_right_offset_{false};
+  std::vector<std::string> facing_ids_{"Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"};
+  std::vector<srv::CheckFacingExecution::Request> readiness_requests_;
   rclcpp::Service<srv::CheckFacingExecution>::SharedPtr ready_service_;
-  rclcpp::Subscription<msg::FacingReference>::SharedPtr reference_sub_;
+  std::vector<rclcpp::Subscription<msg::FacingReference>::SharedPtr> reference_subs_;
   rclcpp::Subscription<msg::RobotNominalReference>::SharedPtr nominal_sub_;
   rclcpp_action::Server<PrepareAction>::SharedPtr preparer_;
   std::vector<PrepareAction::Goal> prepared_;
@@ -440,7 +464,9 @@ protected:
   bool local_seed_failed_ = false;
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
+  std::vector<std::vector<msg::FacingReference>> extra_references_;
   std::atomic_bool facing_ready_{false};
+  std::atomic_bool last_facing_task_ready_{true};
   std::atomic_bool follow_nominal_{true};
   std::atomic<double> left_position_{0.0};
   std::shared_ptr<PlanBimanualCartesianTrajectoryActionServer> server_;
@@ -485,7 +511,7 @@ protected:
   {
     use_left_offset_.store(true);
     use_right_offset_.store(true);
-    const auto topic = ns_ + "/controller/task_priority/tasks/EndEffectors_Facing/";
+    const auto topic = ns_ + "/controller/task_priority/tasks/" + facing_ids_.front() + "/";
     const auto left = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
       topic + "left_offset", rclcpp::QoS(1).reliable());
     const auto right = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
@@ -506,6 +532,12 @@ protected:
 
   std::atomic<double> left_offset_{0.01};
   std::atomic_int offset_samples_{0};
+};
+
+class LegacyFacingActionServerTest : public CartesianActionServerTest
+{
+protected:
+  bool legacyFacing() const override {return true;}
 };
 
 TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoalPending)
@@ -761,19 +793,28 @@ TEST_F(CartesianActionServerTest, InactiveLifecycleKeepsNewPlanPendingUntilActiv
 
 TEST_F(CartesianActionServerTest, FacingBackendStreamsFacingAndArmsOnlyNominalByProgress)
 {
+  facing_ready_.store(true);
+  last_facing_task_ready_.store(false);
+  max_distance_uses_right_offset_.store(true);
   auto request = goal(true);
   request.execution_backend = "facing";
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   // An unready hierarchy retains the plan without publishing anything.
-  ASSERT_TRUE(waitUntil([this]() {return waiting("Enable the facing tasks");}));
+  ASSERT_TRUE(waitUntil([this]() {return waiting("Facing_max_distance: Enable the facing tasks");}));
   {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     EXPECT_TRUE(references_.empty());
+    for (const auto & references : extra_references_) {EXPECT_TRUE(references.empty());}
     EXPECT_TRUE(nominals_.empty());
+    ASSERT_EQ(readiness_requests_.size(), facing_ids_.size());
+    for (std::size_t i = 0; i < facing_ids_.size(); ++i) {
+      EXPECT_EQ(readiness_requests_[i].facing_task, facing_ids_[i]);
+      EXPECT_EQ(readiness_requests_[i].use_right_offset, facing_ids_[i] == "Facing_max_distance");
+    }
   }
-  facing_ready_.store(true);
+  last_facing_task_ready_.store(true);
   const auto executed = trigger(execute_);
   ASSERT_TRUE(executed);
   ASSERT_TRUE(executed->success) << executed->message;
@@ -784,12 +825,17 @@ TEST_F(CartesianActionServerTest, FacingBackendStreamsFacingAndArmsOnlyNominalBy
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
     return !references_.empty() && std::abs(references_.back().distance - 2.01) < 1e-9 &&
-      references_.back().distance_rate == 0.0;
+      references_.back().distance_rate == 0.0 &&
+      std::all_of(extra_references_.begin(), extra_references_.end(), [this](const auto & references) {
+          return !references.empty() && references.back() == references_.back();
+        });
   }));
   EXPECT_EQ(backend_requests_.load(), 0);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   ASSERT_EQ(checked_.size(), 1U);
   EXPECT_FALSE(checked_.front().simulate_tasks_enabled);
+  EXPECT_EQ(checked_.front().task_id, facing_ids_.front());
+  EXPECT_EQ(checked_.front().facing_tasks, facing_ids_);
   EXPECT_NEAR(references_.front().distance, 2.0, 1e-6);
   bool fed_forward = false;
   for (std::size_t i = 1; i < references_.size(); ++i) {
@@ -797,6 +843,12 @@ TEST_F(CartesianActionServerTest, FacingBackendStreamsFacingAndArmsOnlyNominalBy
     fed_forward |= references_[i].distance_rate > 0.0;
   }
   EXPECT_TRUE(fed_forward);
+  for (const auto & references : extra_references_) {
+    EXPECT_TRUE(std::any_of(references.begin(), references.end(), [this](const auto & reference) {
+        return reference.distance_rate > 0.0 &&
+               std::find(references_.begin(), references_.end(), reference) != references_.end();
+      }));
+  }
   ASSERT_FALSE(nominals_.empty());
   for (const auto & nominal : nominals_) {
     EXPECT_EQ(nominal.activation,
@@ -847,7 +899,7 @@ TEST_F(CartesianActionServerTest, FacingReadinessAndTrackingUseThePlannedOffset)
   use_right_offset_.store(true);
   facing_ready_.store(true);
   const auto publisher = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
-    ns_ + "/controller/task_priority/tasks/EndEffectors_Facing/right_offset", rclcpp::QoS(1).reliable());
+    ns_ + "/controller/task_priority/tasks/" + facing_ids_.front() + "/right_offset", rclcpp::QoS(1).reliable());
   geometry_msgs::msg::PoseStamped offset;
   offset.header.frame_id = "right_tip";
   offset.pose.position.x = -0.03;
@@ -876,9 +928,11 @@ TEST_F(CartesianActionServerTest, FacingReadinessAndTrackingUseThePlannedOffset)
   ASSERT_FALSE(finished.result->facing_path.points.empty());
   EXPECT_NEAR(finished.result->facing_path.points.front().distance, 1.97, 1e-9);
   std::lock_guard<std::mutex> lock(observation_mutex_);
-  ASSERT_TRUE(readiness_request_);
-  EXPECT_FALSE(readiness_request_->use_left_offset);
-  EXPECT_TRUE(readiness_request_->use_right_offset);
+  ASSERT_EQ(readiness_requests_.size(), facing_ids_.size());
+  for (const auto & ready : readiness_requests_) {
+    EXPECT_FALSE(ready.use_left_offset);
+    EXPECT_EQ(ready.use_right_offset, ready.facing_task == facing_ids_.front());
+  }
 }
 
 TEST_F(CartesianActionServerTest, FacingExecutionStopsWhenTheMeasuredFacingLeavesTheTolerance)
@@ -974,6 +1028,7 @@ TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOff
     ASSERT_EQ(checked_.size(), 1U);
     const auto & check = checked_.front();
     EXPECT_TRUE(check.simulate_tasks_enabled);
+    EXPECT_EQ(check.facing_tasks, facing_ids_);
     EXPECT_EQ(check.nominal_activation,
       (std::vector<bool>{false, false, false, false, false, false, true, true}));
     EXPECT_EQ(published_.joint_names, check.nominal_joints.joint_names);
@@ -1024,9 +1079,9 @@ TEST_F(InitialPostureActionServerTest, StreamsTheValidatedPosturePlanWithBothOff
   EXPECT_EQ(finished.result->joint_trajectory.points, checked_.front().nominal_joints.points);
   EXPECT_EQ(finished.result->nominal_progress, checked_.front().nominal_progress);
   EXPECT_EQ(finished.result->facing_path, checked_.front().facing_path);
-  ASSERT_TRUE(readiness_request_);
-  EXPECT_TRUE(readiness_request_->use_left_offset);
-  EXPECT_TRUE(readiness_request_->use_right_offset);
+  ASSERT_EQ(readiness_requests_.size(), facing_ids_.size());
+  EXPECT_TRUE(readiness_requests_.front().use_left_offset);
+  EXPECT_TRUE(readiness_requests_.front().use_right_offset);
   EXPECT_NEAR(references_.front().distance, 1.97, 1e-9);
   ASSERT_FALSE(nominals_.empty());
   EXPECT_NEAR(nominals_.front().positions.front(), 0.35, 1e-6);
@@ -1202,7 +1257,7 @@ TEST_F(InitialPostureActionServerTest, CancelingInitialPostureLeavesBothStreamsA
   }));
 }
 
-TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStreamsItsNominal)
+TEST_F(LegacyFacingActionServerTest, OptimizedFacingPlansWithTheControllerAndStreamsItsNominal)
 {
   auto invalid = goal();
   invalid.optimize_trajectory_nominal = true;
@@ -1239,7 +1294,11 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   std::lock_guard<std::mutex> lock(observation_mutex_);
   ASSERT_EQ(prepared_.size(), 1u);
   const auto & sent = prepared_.front();
-  EXPECT_EQ(sent.task_id, "EndEffectors_Facing");
+  EXPECT_EQ(sent.task_id, "legacy_facing");
+  ASSERT_EQ(readiness_requests_.size(), 1u);
+  EXPECT_EQ(readiness_requests_.front().facing_task, "legacy_facing");
+  ASSERT_EQ(checked_.size(), 1u);
+  EXPECT_EQ(checked_.front().facing_tasks, (std::vector<std::string>{"legacy_facing"}));
   EXPECT_TRUE(sent.full_trajectory);
   EXPECT_GT(sent.facing_path.points.size(), 2u);
   ASSERT_FALSE(sent.warm_nominal_joints.points.empty());
@@ -1262,7 +1321,7 @@ TEST_F(CartesianActionServerTest, OptimizedFacingPlansWithTheControllerAndStream
   for (const auto & nominal : nominals_) {EXPECT_FALSE(nominal.activation.empty());}
 }
 
-TEST_F(CartesianActionServerTest, OptimizedFacingFallsBackWhenTheLocalSeedFails)
+TEST_F(LegacyFacingActionServerTest, OptimizedFacingFallsBackWhenTheLocalSeedFails)
 {
   facing_ready_.store(true);
   auto request = goal(true);

@@ -58,20 +58,13 @@ def _setup(context):
     actions = []
     marker_parameters = {"robot_namespace": namespace, "use_sim_time": enabled("use_sim_time")}
     marker_tools = {}
+    facing_task_prefix = f"{settings.manager_topic}/task_priority/tasks"
     if tip_offset:
         pose_task = "right_pose" if bimanual else "left_pose"
         actions.append(Node(package="topic_tools", executable="relay",
             name="zip_tie_tip_offset", output="screen",
             arguments=[settings.topic("brida/tip_pose"), f"{settings.task(pose_task)}/offset"],
             parameters=[{"use_sim_time": enabled("use_sim_time")}]))
-    if bimanual and enabled("zip_tie_facing_offsets"):
-        facing_topic = settings.task("EndEffectors_Facing")
-        for side, source in (("right", "tip_pose"), ("left", "head_insertion_pose")):
-            actions.append(Node(
-                package="topic_tools", executable="relay",
-                name=f"zip_tie_facing_{side}_offset", output="screen",
-                arguments=[settings.topic(f"brida/{source}"), f"{facing_topic}/{side}_offset"],
-                parameters=[{"use_sim_time": enabled("use_sim_time")}]))
     if enabled("launch_marker_visualization"):
         actions.append(Node(package="sura_manipulation_actions",
             executable="manipulation_marker_visualization.py",
@@ -124,8 +117,15 @@ def _setup(context):
             manager_suffix = "/controller_manager/list_controllers"
             controller_ns = (manager[:-len(manager_suffix)] if manager.endswith(manager_suffix)
                              else settings.manager_topic)
-            task = config.get(f"{pair_prefix}.facing_task", "EndEffectors_Facing")
-            facing_topic = f"{controller_ns}/task_priority/tasks/{task}"
+            facing_task_prefix = f"{controller_ns}/task_priority/tasks"
+            facing_tasks_key = f"{pair_prefix}.facing_tasks"
+            tasks = config.get(facing_tasks_key,
+                               ["Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"])
+            if not tasks:
+                # Humble launch cannot pass an empty list in an inline parameter dictionary.
+                tasks = [config.get(f"{pair_prefix}.facing_task", "EndEffectors_Facing")]
+            config[facing_tasks_key] = tasks
+            facing_topic = f"{facing_task_prefix}/{tasks[0]}"
             marker_parameters["facing.offset_max_age"] = config.get("facing.offset_max_age", 0.5)
             for arm, side in zip(selected, ("left", "right")):
                 offset = f"arms.{arm}.facing_offset_topic"
@@ -150,6 +150,15 @@ def _setup(context):
                     f"arms.{arm}.pose_offset_topic", task_topic + "/offset")
                 marker_parameters[f"arms.{arm}.pose_use_offset_topic"] = task_topic + "/use_offset"
         server(executable, [robot, limits, kinematics, config])
+    if bimanual and enabled("zip_tie_facing_offsets"):
+        actions.append(Node(package="sura_manipulation_actions", executable="facing_offset_relay.py",
+            name="zip_tie_facing_offsets", output="screen", parameters=[{
+                "task_topic_prefix": facing_task_prefix,
+                "tip_pose_topic": settings.topic("brida/tip_pose"),
+                "head_insertion_pose_topic": settings.topic("brida/head_insertion_pose"),
+                "insertion_shift": float(arg("facing_insertion_shift")),
+                "use_sim_time": enabled("use_sim_time"),
+            }]))
     if enabled("launch_planning_markers") and marker_tools:
         marker_parameters["arm_names"] = list(marker_tools)
         for arm, tool in marker_tools.items():
@@ -188,6 +197,7 @@ def generate_launch_description():
         "predictive_local_planner": "false",
         "zip_tie_tip_offset": "false",
         "zip_tie_facing_offsets": "false",
+        "facing_insertion_shift": "0.11",
         "cartesian_planner_config_file": "",
         "left_task_action": "", "right_task_action": "", "bimanual_group_name": "",
         "default_planning_time": "5.0", "default_goal_tolerance": "0.02", "controller_wait_timeout": "5.0",

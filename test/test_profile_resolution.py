@@ -72,6 +72,43 @@ def test_cirtesub_defaults(launch_actions, monkeypatch):
     assert parameters(actions, "bimanual_cartesian")["pairs.dual_alpha.task_manager_service"] == (
         f"{manager}/controller_manager/list_controllers")
     assert f"{manager}/task_priority/tasks/right_pose/offset" in relay_destinations(actions)
+    relay = actions["zip_tie_facing_offsets"]
+    assert relay["executable"] == "facing_offset_relay.py"
+    assert relay["parameters"][0] == {
+        "task_topic_prefix": f"{manager}/task_priority/tasks",
+        "tip_pose_topic": "/cirtesub/brida/tip_pose",
+        "head_insertion_pose_topic": "/cirtesub/brida/head_insertion_pose",
+        "insertion_shift": 0.11,
+        "use_sim_time": False,
+    }
+    marker = actions["planning_marker_server"]["parameters"][0]
+    assert marker["arms.alpha_left.facing_offset_topic"] == (
+        f"{manager}/task_priority/tasks/Facing_pointing/left_offset")
+    assert marker["arms.alpha_right.facing_use_offset_topic"] == (
+        f"{manager}/task_priority/tasks/Facing_pointing/right_use_offset")
+
+
+def test_facing_legacy_fallback_keeps_the_planner_and_markers_on_the_same_task(
+        launch_actions, monkeypatch):
+    monkeypatch.setattr(profiles, "_load_profile", lambda namespace, profile: ({}, {}))
+    read_config = profiles.RobotSettings.planner_config
+
+    def planner_config(settings, filename):
+        params = read_config(settings, filename)
+        if "pair_names" in params:
+            pair = params.get("active_pair", params["pair_names"][0])
+            params[f"pairs.{pair}.facing_tasks"] = []
+            params[f"pairs.{pair}.facing_task"] = "legacy_facing"
+        return params
+
+    monkeypatch.setattr(profiles.RobotSettings, "planner_config", planner_config)
+    actions = launch_actions("cirtesub", facing_insertion_shift="0.13")
+    assert actions["zip_tie_facing_offsets"]["parameters"][0]["insertion_shift"] == 0.13
+    bimanual = parameters(actions, "bimanual_cartesian")
+    assert bimanual["pairs.dual_alpha.facing_tasks"] == ["legacy_facing"]
+    marker = actions["planning_marker_server"]["parameters"][0]
+    assert marker["arms.alpha_right.facing_offset_topic"] == (
+        "/cirtesub/alpha/controller/task_priority/tasks/legacy_facing/right_offset")
 
 
 @pytest.mark.parametrize("layout", ["dual", "single"])
@@ -129,13 +166,12 @@ def test_girona_profile(layout, launch_actions, monkeypatch, tmp_path):
         assert joint["right_arm_name"] == ""
         assert relay_destinations(actions) == {f"{manager}/task_priority/tasks/left_pose/offset"}
         assert not any("bimanual" in name for name in actions)
+        assert "zip_tie_facing_offsets" not in actions
     else:
         assert parameters(actions, "bimanual_joint")["group_name"] == "dual_bravo"
         bimanual = parameters(actions, "bimanual_cartesian")
         assert bimanual["pairs.dual_bravo.task_action"] == (
             f"{manager}/task_priority/tasks/bimanual_joint_trajectory/follow_joint_trajectory")
-        assert relay_destinations(actions) == {
-            f"{manager}/task_priority/tasks/right_pose/offset",
-            f"{manager}/task_priority/tasks/EndEffectors_Facing/left_offset",
-            f"{manager}/task_priority/tasks/EndEffectors_Facing/right_offset",
-        }
+        assert relay_destinations(actions) == {f"{manager}/task_priority/tasks/right_pose/offset"}
+        relay = actions["zip_tie_facing_offsets"]["parameters"][0]
+        assert relay["task_topic_prefix"] == f"{manager}/task_priority/tasks"

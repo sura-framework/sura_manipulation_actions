@@ -24,6 +24,7 @@
 #include "sura_manipulation_actions/cartesian_moveit_context.hpp"
 #include "sura_manipulation_actions/cartesian_trajectory_visualization.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
+#include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include "sura_manipulation_actions/trajectory_execution.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
@@ -43,7 +44,7 @@ public:
 
 private:
   enum class Stage {Idle, Planning, Pending, Executing};
-  // Facing backend: the task-priority facing task and robot_nominal as secondary task.
+  // Facing backend: the task-priority facing tasks and robot_nominal as secondary task.
   struct FacingOffset
   {
     std::string topic;
@@ -54,13 +55,14 @@ private:
   };
   struct FacingEndpoint
   {
-    std::string facing_task, nominal_task, reference_topic, nominal_topic, check_action, ready_service;
+    std::vector<std::string> tasks, reference_topics;
+    std::string nominal_task, nominal_topic, check_action, ready_service;
     std::string prepare_action, controller_node;
     rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr parameters;
     std::array<std::shared_ptr<FacingOffset>, 2> offsets;
     rclcpp_action::Client<sura_manipulation_actions::action::PrepareCartesianPosture>::SharedPtr preparer;
     std::vector<std::string> disabled_tasks;
-    rclcpp::Publisher<sura_manipulation_actions::msg::FacingReference>::SharedPtr reference;
+    std::vector<rclcpp::Publisher<sura_manipulation_actions::msg::FacingReference>::SharedPtr> references;
     rclcpp::Publisher<sura_manipulation_actions::msg::RobotNominalReference>::SharedPtr nominal;
     rclcpp::Client<sura_manipulation_actions::srv::CheckFacingExecution>::SharedPtr ready;
     rclcpp_action::Client<sura_manipulation_actions::action::CheckCartesianTrajectory>::SharedPtr checker;
@@ -78,6 +80,7 @@ private:
     bool optimized{false};
     bool optimize_initial_posture{false};
     bool stpik_validated{false};
+    std::vector<std::array<bool, 2>> facing_offset_flags;
     std::string initial_posture_summary;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
     bimanual_cartesian::PlannedTrajectory plan;
@@ -108,10 +111,12 @@ private:
     std::string & error);
   bool readFacingParameters(
     const PendingPlan & pending, const std::vector<std::string> & names,
-    std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error);
+    std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error,
+    bool allow_unset = false);
   bool readControllerSafety(PendingPlan & pending, std::string & error);
   bool readFacingOffsetFlags(
-    const PendingPlan & pending, std::array<bool, 2> & use, std::string & error);
+    const PendingPlan & pending, std::vector<std::array<bool, 2>> & use, std::string & error);
+  bool readFacingRollTracking(const PendingPlan & pending, facing::RollTracking & roll, std::string & error);
   bool readFacingOffset(
     std::size_t side, std::optional<Eigen::Isometry3d> & offset, std::string & error) const;
   bool facingOffsetsReady(const PendingPlan & pending, std::string & error);

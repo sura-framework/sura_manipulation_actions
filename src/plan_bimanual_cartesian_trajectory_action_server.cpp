@@ -350,12 +350,16 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     const auto arm_manager = parameter<std::string>(*this, "arm_manager_namespace", "controller");
     const auto controller_namespace = manager_suffix != std::string::npos ?
       pair.task_manager_service.substr(0, manager_suffix) : topic(arm_manager);
-    facing_.facing_task = parameter<std::string>(*this, prefix + "facing_task", "EndEffectors_Facing");
+    const auto legacy_task = parameter<std::string>(*this, prefix + "facing_task", "EndEffectors_Facing");
+    facing_.tasks = parameter<std::vector<std::string>>(*this, prefix + "facing_tasks",
+      {"Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance"});
+    if (facing_.tasks.empty()) {facing_.tasks.push_back(legacy_task);}
     facing_.nominal_task = parameter<std::string>(*this, prefix + "nominal_task", "robot_nominal");
     facing_.controller_node = parameter<std::string>(*this, prefix + "facing_controller_node",
       controller_namespace + "/" +
       (pair.task_controller_name.empty() ? "task_priority_controller" : pair.task_controller_name));
-    const auto task_topic = controller_namespace + "/task_priority/tasks/" + facing_.facing_task;
+    const auto task_prefix = controller_namespace + "/task_priority/tasks/";
+    const auto task_topic = task_prefix + facing_.tasks.front();
     for (std::size_t i = 0; i < facing_sides.size(); ++i) {
       auto & offset = facing_.offsets[i];
       offset = std::make_shared<FacingOffset>();
@@ -363,8 +367,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
         task_topic + "/" + facing_sides[i] + "_offset");
       if (offset->topic.empty()) {error = "Facing offset topic cannot be empty"; return false;}
     }
-    facing_.reference_topic = parameter<std::string>(*this, prefix + "facing_reference_topic",
-      task_topic + "/facing_reference");
+    facing_.reference_topics = {parameter<std::string>(*this, prefix + "facing_reference_topic",
+      task_topic + "/facing_reference")};
+    for (std::size_t i = 1; i < facing_.tasks.size(); ++i) {
+      facing_.reference_topics.push_back(task_prefix + facing_.tasks[i] + "/facing_reference");
+    }
     facing_.nominal_topic = parameter<std::string>(*this, prefix + "nominal_reference_topic",
       controller_namespace + "/task_priority/tasks/" + facing_.nominal_task + "/reference");
     facing_.check_action = parameter<std::string>(*this, prefix + "facing_stpik_action",
@@ -375,7 +382,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
       controller_namespace + "/task_priority/check_facing_execution");
     facing_.disabled_tasks = parameter<std::vector<std::string>>(*this, prefix + "disabled_tasks",
       std::vector<std::string>{"left_pose", "right_pose", "bimanual_joint_trajectory"});
-    if (facing_.facing_task.empty() || facing_.nominal_task.empty() || facing_.reference_topic.empty() ||
+    if (std::any_of(facing_.tasks.begin(), facing_.tasks.end(),
+        [](const std::string & id) {return id.empty();}) ||
+      facing_.nominal_task.empty() || facing_.reference_topics.front().empty() ||
       facing_.nominal_topic.empty() ||
       facing_.check_action.empty() || facing_.ready_service.empty())
     {error = "Facing endpoint names cannot be empty for pair: " + active_pair_; return false;}
@@ -470,8 +479,10 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
       moveit_node_, topic("bimanual_planner"), topic("manipulation"), fixed_frame_,
       parameter<bool>(*this, "visualization.publish_paths", true),
       parameter<bool>(*this, "visualization.publish_markers", true));
-    facing_.reference = moveit_node_->create_publisher<msg::FacingReference>(
-      facing_.reference_topic, rclcpp::QoS(1).reliable());
+    for (const auto & topic : facing_.reference_topics) {
+      facing_.references.push_back(moveit_node_->create_publisher<msg::FacingReference>(
+        topic, rclcpp::QoS(1).reliable()));
+    }
     facing_.nominal = moveit_node_->create_publisher<msg::RobotNominalReference>(
       facing_.nominal_topic, rclcpp::QoS(1).reliable());
     facing_.checker = rclcpp_action::create_client<CheckAction>(moveit_node_, facing_.check_action);
@@ -706,9 +717,11 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
       finish(pending, false, "Cannot read Task Priority safety configuration: " + error); return;
     }
     if (pending->backend == "facing") {
-      std::array<bool, 2> use{};
-      if (!readFacingOffsetFlags(*pending, use, error) ||
-        (use[0] && !readFacingOffset(0, pending->arm_a.tip_offset, error)) ||
+      if (!readFacingOffsetFlags(*pending, pending->facing_offset_flags, error)) {
+        finish(pending, false, error); return;
+      }
+      const auto & use = pending->facing_offset_flags.front();
+      if ((use[0] && !readFacingOffset(0, pending->arm_a.tip_offset, error)) ||
         (use[1] && !readFacingOffset(1, pending->arm_b.tip_offset, error)))
       {finish(pending, false, error); return;}
     }
@@ -923,7 +936,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   PrepareAction::Goal goal;
   goal.operation = PrepareAction::Goal::PLAN;
   goal.full_trajectory = true;
-  goal.task_id = facing_.facing_task;
+  goal.task_id = facing_.tasks.front();
   goal.trajectory.header.frame_id = model->getModelFrame();
   goal.tolerance_orientation.w = 1.0;
   std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
@@ -1088,7 +1101,7 @@ void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_
 
 bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
   const PendingPlan & pending, const std::vector<std::string> & names,
-  std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error)
+  std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error, bool allow_unset)
 {
   const auto & client = facing_.parameters;
   const auto canceled = [this, &pending]() {
@@ -1115,6 +1128,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
     }
   }
   values = future.get()->values;
+  // Humble can return an empty response for an undeclared parameter.
+  if (allow_unset && names.size() == 1 && values.empty()) {values.resize(1);}
   if (values.size() != names.size()) {
     error = "Facing controller parameter request returned an unexpected number of values"; return false;
   }
@@ -1295,21 +1310,63 @@ bool PlanBimanualCartesianTrajectoryActionServer::readControllerSafety(
 }
 
 bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
-  const PendingPlan & pending, std::array<bool, 2> & use, std::string & error)
+  const PendingPlan & pending, std::vector<std::array<bool, 2>> & use, std::string & error)
 {
   std::vector<std::string> names;
-  for (const auto * side : facing_sides) {
-    names.push_back("tasks." + facing_.facing_task + ".use_" + side + "_offset");
+  for (const auto & task : facing_.tasks) {
+    for (const auto * side : facing_sides) {
+      names.push_back("tasks." + task + ".use_" + side + "_offset");
+    }
   }
   std::vector<rcl_interfaces::msg::ParameterValue> values;
   if (!readFacingParameters(pending, names, values, error)) {return false;}
   using Type = rcl_interfaces::msg::ParameterType;
-  for (std::size_t i = 0; i < use.size(); ++i) {
+  use.resize(facing_.tasks.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
     const auto & value = values[i];
     if (value.type != Type::PARAMETER_BOOL && value.type != Type::PARAMETER_NOT_SET) {
       error = names[i] + " must be a boolean parameter"; return false;
     }
-    use[i] = value.type == Type::PARAMETER_BOOL && value.bool_value;
+    use[i / facing_sides.size()][i % facing_sides.size()] =
+      value.type == Type::PARAMETER_BOOL && value.bool_value;
+  }
+  return true;
+}
+
+bool PlanBimanualCartesianTrajectoryActionServer::readFacingRollTracking(
+  const PendingPlan & pending, facing::RollTracking & roll, std::string & error)
+{
+  std::vector<std::string> names;
+  for (const auto & task : facing_.tasks) {names.push_back("tasks." + task + ".plugin");}
+  std::vector<rcl_interfaces::msg::ParameterValue> values;
+  if (!readFacingParameters(pending, names, values, error)) {return false;}
+  const auto plugin = std::find_if(values.begin(), values.end(), [](const auto & value) {
+      return value.string_value == "task_priority_kinematic_control/FacingRollTask";
+    });
+  if (plugin == values.end()) {return true;}
+
+  const auto prefix = "tasks." + facing_.tasks[static_cast<std::size_t>(plugin - values.begin())] + ".";
+  const auto read = [&](const char * name) {
+      return readFacingParameters(pending, {prefix + name}, values, error, true);
+    };
+  using Type = rcl_interfaces::msg::ParameterType;
+  if (!read("align_activate")) {return false;}
+  roll.align_activate = values.front().type == Type::PARAMETER_NOT_SET ?
+    0.349065850398866 : values.front().double_value;
+  if (!std::isfinite(*roll.align_activate) || *roll.align_activate <= 0.0) {
+    error = prefix + "align_activate must be finite and positive"; return false;
+  }
+  if (!read("mode")) {return false;}
+  if (values.front().string_value == "set_based") {
+    if (!read("activate_at")) {return false;}
+    const auto & value = values.front();
+    const double activate = value.type == Type::PARAMETER_INTEGER ?
+      static_cast<double>(value.integer_value) : value.double_value;
+    // The controller defaults to 25 degrees for an unset threshold or a zero band.
+    roll.activate_at = activate == 0.0 ? 0.436332312998582 : activate;
+    if (!std::isfinite(*roll.activate_at) || *roll.activate_at <= 0.0) {
+      error = prefix + "activate_at must be finite and positive"; return false;
+    }
   }
   return true;
 }
@@ -1331,8 +1388,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffset(
 bool PlanBimanualCartesianTrajectoryActionServer::facingOffsetsReady(
   const PendingPlan & pending, std::string & error)
 {
-  std::array<bool, 2> use{};
-  if (!readFacingOffsetFlags(pending, use, error)) {return false;}
+  std::vector<std::array<bool, 2>> flags;
+  if (!readFacingOffsetFlags(pending, flags, error)) {return false;}
+  const auto & use = flags.front();
   const std::array<const std::optional<Eigen::Isometry3d> *, 2> planned{
     &pending.arm_a.tip_offset, &pending.arm_b.tip_offset};
   const std::string obsolete = "Plan obsolete: facing offset changed; send a new goal";
@@ -1352,6 +1410,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingOffsetsReady(
       facing_offset_replan_tolerance_[1]))
     {error = obsolete; return false;}
   }
+  for (std::size_t i = 1; i < flags.size(); ++i) {
+    if (flags[i] != pending.facing_offset_flags[i]) {
+      error = "Facing task '" + facing_.tasks[i] + "' offset flags changed since planning; send a new goal";
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1361,26 +1425,28 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   if (!facing_.ready->wait_for_service(
       std::chrono::duration<double>(execution_options_.controller_wait_timeout)))
   {error = "Facing readiness service unavailable: " + facing_.ready_service; return false;}
-  auto request = std::make_shared<srv::CheckFacingExecution::Request>();
-  request->facing_task = facing_.facing_task;
-  request->nominal_task = facing_.nominal_task;
-  request->left_frame = pending.arm_a.tip_frame;
-  request->right_frame = pending.arm_b.tip_frame;
-  request->use_left_offset = pending.arm_a.tip_offset.has_value();
-  request->use_right_offset = pending.arm_b.tip_offset.has_value();
-  request->min_distance = pending.options.facing_min_distance;
-  request->disabled_tasks = facing_.disabled_tasks;
-  auto future = facing_.ready->async_send_request(request);
-  if (future.wait_for(std::chrono::duration<double>(execution_options_.acceptance_timeout)) !=
-    std::future_status::ready)
-  {
-    facing_.ready->remove_pending_request(future);
-    error = "Timed out checking the facing task hierarchy"; return false;
-  }
-  const auto response = future.get();
-  if (!response->success) {error = response->message; return false;}
-  if (facing_.reference->get_subscription_count() == 0) {
-    error = "Facing reference subscriber is unavailable on " + facing_.reference_topic; return false;
+  for (std::size_t i = 0; i < facing_.tasks.size(); ++i) {
+    auto request = std::make_shared<srv::CheckFacingExecution::Request>();
+    request->facing_task = facing_.tasks[i];
+    request->nominal_task = facing_.nominal_task;
+    request->left_frame = pending.arm_a.tip_frame;
+    request->right_frame = pending.arm_b.tip_frame;
+    request->use_left_offset = pending.facing_offset_flags[i][0];
+    request->use_right_offset = pending.facing_offset_flags[i][1];
+    request->min_distance = pending.options.facing_min_distance;
+    request->disabled_tasks = facing_.disabled_tasks;
+    auto future = facing_.ready->async_send_request(request);
+    if (future.wait_for(std::chrono::duration<double>(execution_options_.acceptance_timeout)) !=
+      std::future_status::ready)
+    {
+      facing_.ready->remove_pending_request(future);
+      error = "Timed out checking facing task '" + request->facing_task + "'"; return false;
+    }
+    const auto response = future.get();
+    if (!response->success) {error = request->facing_task + ": " + response->message; return false;}
+    if (facing_.references[i]->get_subscription_count() == 0) {
+      error = "Facing reference subscriber is unavailable on " + facing_.reference_topics[i]; return false;
+    }
   }
   if (facing_.nominal->get_subscription_count() == 0) {
     error = "robot_nominal reference subscriber is unavailable on " + facing_.nominal_topic; return false;
@@ -1444,7 +1510,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   }
   CheckAction::Goal goal;
   goal.trajectory.header.frame_id = context_->model()->getModelFrame();
-  goal.task_id = facing_.facing_task;
+  goal.task_id = facing_.tasks.front();
+  goal.facing_tasks = facing_.tasks;
   goal.simulate_tasks_enabled = simulate_tasks_enabled;
   auto ramp = pending->options.facing_ramp;
   ramp.start_progress = plan.repositioning_end_progress;
@@ -1537,6 +1604,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
   if (!facingOffsetsReady(*pending, error)) {return false;}
+  facing::RollTracking roll;
+  if (!readFacingRollTracking(*pending, roll, error)) {return false;}
   facing::Path path;
   if (!path.init(plan.facing_path, error)) {return false;}
   std::vector<double> times;
@@ -1561,7 +1630,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
   // Facing errors of the measured arms against the reference at one progress value.
   auto left = pending->arm_a;
   auto right = pending->arm_b;
-  const auto measure = [&](double s, facing::Vector6 & tracking) {
+  const auto measure = [&](double s, facing::Rows & rows) {
       if ((left.tip_offset && !readFacingOffset(0, left.tip_offset, error)) ||
         (right.tip_offset && !readFacingOffset(1, right.tip_offset, error))) {return false;}
       moveit::core::RobotState state(model);
@@ -1579,40 +1648,41 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
         state.setVariablePositions(names, positions);
         state.update();
       }
-      const auto rows = facing::evaluate(left.controlledPose(state), right.controlledPose(state), {}, {},
+      rows = facing::evaluate(left.controlledPose(state), right.controlledPose(state), {}, {},
         plan.facing_left_goal, plan.facing_right_goal, path.sample(s),
         pending->options.facing_min_distance);
-      if (!rows.valid || !rows.roll_valid) {
+      if (!rows.valid || (roll.applies(rows) && !rows.roll_valid)) {
         error = "Measured tools are too close or the facing roll is undefined"; return false;
       }
-      tracking = rows.error;
       return true;
     };
-  const auto limits = [&](const std::vector<double> & base, double s) {
-      return facing::Vector6(ramp.apply(
-        facing::Vector6(Eigen::Map<const facing::Vector6>(base.data())), path.sample(s).distance, s, 5));
+  const auto limits = [&](const facing::Rows & rows, const std::vector<double> & base, double s) {
+      auto band = ramp.apply(
+        facing::Vector6(Eigen::Map<const facing::Vector6>(base.data())), path.sample(s).distance, s, 5);
+      roll.apply(rows, band);
+      return band;
     };
-  const auto within = [&](const facing::Vector6 & value, const std::vector<double> & base, double s) {
-      return (value.cwiseAbs().array() <= limits(base, s).array()).all();
+  const auto within = [&](const facing::Rows & rows, const std::vector<double> & base, double s) {
+      return (rows.error.cwiseAbs().array() <= limits(rows, base, s).array()).all();
     };
   // Names the rows over their limit so that a failed execution can be diagnosed from the result.
-  const auto violations = [&](const facing::Vector6 & value, const std::vector<double> & base,
+  const auto violations = [&](const facing::Rows & tracking, const std::vector<double> & base,
       double s, double elapsed) {
       static constexpr const char * rows[] = {
         "left pointing 1", "left pointing 2", "right pointing 1", "right pointing 2", "roll", "distance"};
-      const auto limit = limits(base, s);
+      const auto limit = limits(tracking, base, s);
       std::ostringstream out;
       out << std::fixed << std::setprecision(4);
       for (int i = 0; i < 6; ++i) {
-        if (!(std::abs(value[i]) <= limit[i])) {
-          out << (out.tellp() > 0 ? ", " : ": ") << rows[i] << " error " << value[i] <<
+        if (!(std::abs(tracking.error[i]) <= limit[i])) {
+          out << (out.tellp() > 0 ? ", " : ": ") << rows[i] << " error " << tracking.error[i] <<
             " (limit " << limit[i] << ")";
         }
       }
       out << std::setprecision(2) << " at t=" << elapsed << " of " << duration << " s";
       return out.str();
     };
-  // Both references of one tick share the progress, the stamp and the stop condition.
+  // All references of one tick share the progress, the stamp and the stop condition.
   const auto publish = [&](double elapsed, const rclcpp::Time & stamp, bool moving) {
       double rate = 0.0;
       const double s = facing::progressAtTime(times, plan.progress_values, elapsed, &rate);
@@ -1623,7 +1693,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       msg::RobotNominalReference reference;
       if (!nominal.reference(elapsed, stamp, reference, error, !moving)) {return false;}
       reference.activation = mask;
-      facing_.reference->publish(target);
+      for (const auto & publisher : facing_.references) {publisher->publish(target);}
       facing_.nominal->publish(reference);
       return true;
     };
@@ -1642,7 +1712,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       previous = time;
       const double elapsed = (time - start).seconds();
       const double s = facing::progressAtTime(times, plan.progress_values, elapsed);
-      facing::Vector6 tracking;
+      facing::Rows tracking;
       if (!measure(s, tracking)) {break;}
       published = true;
       last_elapsed = elapsed;
@@ -1664,7 +1734,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
         auto output = std::make_shared<Action::Feedback>();
         output->progress = static_cast<float>(0.8 + 0.2 * std::clamp(elapsed / duration, 0.0, 1.0));
         output->current_stage = elapsed >= duration ? "converging_facing" : "tracking_facing";
-        output->message = "Streaming references to " + facing_.facing_task + " and " + facing_.nominal_task;
+        output->message = "Streaming facing references and " + facing_.nominal_task;
         pending->handle->publish_feedback(output);
         next_feedback += std::chrono::milliseconds(100);
       }
@@ -1674,7 +1744,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
     }
   } catch (const std::exception & exception) {success = false; error = exception.what();}
   if (canceled()) {success = false; error = "Facing execution canceled or controller deactivated";}
-  // Stop both streams at rest: success holds the goal, otherwise where they stopped.
+  // Stop all streams at rest: success holds the goal, otherwise where they stopped.
   if (published) {
     try {
       const std::string outcome = error;
