@@ -228,6 +228,7 @@ install(PROGRAMS
   scripts/plan_bimanual_cartesian_example.py
   scripts/manipulation_marker_visualization.py
   scripts/facing_offset_relay.py
+  scripts/enable_task_offsets.py
   DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY docs/ DESTINATION share/${PROJECT_NAME}/docs)
 

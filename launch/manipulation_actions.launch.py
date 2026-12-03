@@ -59,12 +59,15 @@ def _setup(context):
     marker_parameters = {"robot_namespace": namespace, "use_sim_time": enabled("use_sim_time")}
     marker_tools = {}
     facing_task_prefix = f"{settings.manager_topic}/task_priority/tasks"
+    # Zip tie scenes: the relays below publish the offsets and these switches turn them on.
+    offset_parameters = []
     if tip_offset:
         pose_task = "right_pose" if bimanual else "left_pose"
         actions.append(Node(package="topic_tools", executable="relay",
             name="zip_tie_tip_offset", output="screen",
             arguments=[settings.topic("brida/tip_pose"), f"{settings.task(pose_task)}/offset"],
             parameters=[{"use_sim_time": enabled("use_sim_time")}]))
+        offset_parameters.append(f"tasks.{pose_task}.use_offset")
     if enabled("launch_marker_visualization"):
         actions.append(Node(package="sura_manipulation_actions",
             executable="manipulation_marker_visualization.py",
@@ -138,6 +141,16 @@ def _setup(context):
                 "head_insertion_pose_topic": settings.topic("brida/head_insertion_pose"),
                 "unshifted_tasks": ["Facing_max_distance"],
                 "insertion_shift": float(arg("facing_insertion_shift")),
+                "use_sim_time": enabled("use_sim_time"),
+            }]))
+        offset_parameters += [f"tasks.{task}.use_{side}_offset"
+            for task in ("Facing_pointing", "Facing_roll", "Facing_distance", "Facing_max_distance")
+            for side in ("left", "right")]
+    if offset_parameters:
+        actions.append(Node(package="sura_manipulation_actions", executable="enable_task_offsets.py",
+            name="enable_task_offsets", output="screen", parameters=[{
+                "controller_node": f"{settings.manager_topic}/task_priority_controller",
+                "parameters": offset_parameters,
                 "use_sim_time": enabled("use_sim_time"),
             }]))
     if enabled("launch_planning_markers") and marker_tools:
