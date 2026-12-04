@@ -65,7 +65,7 @@ private:
     std::string nominal_task, nominal_topic, check_action, ready_service;
     std::string prepare_action, controller_node;
     rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr parameters;
-    std::array<std::shared_ptr<FacingOffset>, 2> offsets;
+    std::vector<std::array<std::shared_ptr<FacingOffset>, 2>> offsets;
     rclcpp_action::Client<sura_manipulation_actions::action::PrepareCartesianPosture>::SharedPtr preparer;
     std::vector<std::string> disabled_tasks;
     std::vector<rclcpp::Publisher<sura_manipulation_actions::msg::FacingReference>::SharedPtr> references;
@@ -125,9 +125,24 @@ private:
   bool readControllerSafety(PendingPlan & pending, std::string & error);
   bool readFacingOffsetFlags(
     const PendingPlan & pending, std::vector<std::array<bool, 2>> & use, std::string & error);
-  bool readFacingRollTracking(const PendingPlan & pending, facing::RollTracking & roll, std::string & error);
+  struct FacingRollMonitor
+  {
+    facing::RollGate gate;
+    std::size_t task_index;
+    std::optional<double> band;
+  };
+  struct FacingDistanceGuard
+  {
+    std::string id;
+    std::size_t task_index;
+    double limit;
+  };
+  bool readFacingTrackingTasks(
+    const PendingPlan & pending, std::optional<FacingRollMonitor> & roll,
+    std::vector<FacingDistanceGuard> & guards, std::string & error);
   bool readFacingOffset(
-    std::size_t side, std::optional<Eigen::Isometry3d> & offset, std::string & error) const;
+    std::size_t side, std::optional<Eigen::Isometry3d> & offset, std::string & error,
+    std::size_t task_index = 0) const;
   bool facingOffsetsReady(const PendingPlan & pending, std::string & error);
   bool facingTasksReady(const PendingPlan & pending, std::string & error);
   // Planned joints plus the constant measured base, as streamed to robot_nominal.
@@ -168,6 +183,7 @@ private:
   std::vector<double> facing_path_tolerance_{0.1, 0.1, 0.1, 0.1, 0.15, 0.02};
   std::vector<double> facing_goal_tolerance_{0.05, 0.05, 0.05, 0.05, 0.1, 0.01};
   double goal_time_tolerance_{0.5};
+  facing::TrackingParameters facing_tracking_;
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
   double facing_max_linear_velocity_{0.3}, facing_max_angular_velocity_{1.0};
   double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};

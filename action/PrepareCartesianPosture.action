@@ -9,6 +9,12 @@ geometry_msgs/Quaternion tolerance_orientation
 float64[6] path_tolerance
 float64[6] goal_tolerance
 float64 goal_time_tolerance
+# Facing tracking recovery times (s), roll window margin (rad), and distance drift (m).
+float64 facing_recovery_time 1.0
+float64 roll_window_margin 0.17453292519943295
+float64 roll_window_time 5.0
+float64 distance_settle_time 2.5
+float64 distance_drift_limit 0.10
 # Frozen MoveIt scene, in the planning frame. APPLY provides a fresh scene.
 moveit_msgs/PlanningScene scene
 string robot_description

@@ -80,6 +80,7 @@ protected:
   static void TearDownTestSuite() {rclcpp::shutdown();}
 
   virtual bool legacyFacing() const {return false;}
+  virtual double distanceSettleTime() const {return 2.5;}
 
   void SetUp() override
   {
@@ -115,6 +116,11 @@ protected:
       // The fake robot follows the planned joints, which may sit on the planning tolerance.
       rclcpp::Parameter("execution.facing_goal_tolerance",
         std::vector<double>{0.05, 0.05, 0.05, 0.05, 0.1, 0.0015}),
+      rclcpp::Parameter("execution.facing_recovery_time", 0.8),
+      rclcpp::Parameter("execution.roll_window_margin", 0.18),
+      rclcpp::Parameter("execution.roll_window_time", 4.0),
+      rclcpp::Parameter("execution.distance_settle_time", distanceSettleTime()),
+      rclcpp::Parameter("execution.distance_drift_limit", 0.12),
       rclcpp::Parameter("visualization.fixed_frame", "base"),
       rclcpp::Parameter("relative_reference_frame", "base"),
       rclcpp::Parameter("planning.default_planning_time", 3.0),
@@ -221,7 +227,9 @@ protected:
       {"tasks.Facing_roll.plugin", "task_priority_kinematic_control/FacingRollTask"},
       {"tasks.Facing_roll.mode", "set_based"},
       {"tasks.Facing_roll.align_activate", 0.35},
-      {"tasks.Facing_roll.activate_at", 0.45}};
+      {"tasks.Facing_roll.activate_at", 0.45},
+      {"tasks.Facing_max_distance.plugin", "task_priority_kinematic_control/FacingDistanceTask"},
+      {"tasks.Facing_max_distance.mode", "set_based"}};
     parameters_service_ = fake_->create_service<rcl_interfaces::srv::GetParameters>(
       ns_ + "/controller/task_priority_controller/get_parameters",
       [this, parameter_prefix, safety](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
@@ -233,8 +241,10 @@ protected:
           else if (name == parameter_prefix + "use_right_offset") {value.bool_value = use_right_offset_.load();}
           else if (name == "tasks.Facing_max_distance.use_right_offset") {
             value.bool_value = max_distance_uses_right_offset_.load();
-          }
-          else {
+          } else if (name == "tasks.Facing_max_distance.limit") {
+            value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE;
+            value.double_value = max_distance_limit_.load();
+          } else {
             const auto param = std::find_if(safety.begin(), safety.end(),
               [&](const rclcpp::Parameter & entry) {return entry.get_name() == name;});
             value.type = rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET;
@@ -478,6 +488,7 @@ protected:
   rclcpp::Service<rcl_interfaces::srv::GetParameters>::SharedPtr parameters_service_;
   std::atomic_bool use_left_offset_{false}, use_right_offset_{false};
   std::atomic_bool max_distance_uses_right_offset_{false};
+  std::atomic<double> max_distance_limit_{0.0};
   std::vector<std::string> facing_ids_{"Facing_pointing", "Facing_roll", "Facing_distance"};
   std::vector<std::string> guard_ids_{"Facing_max_distance"};
   std::vector<srv::CheckFacingExecution::Request> readiness_requests_;
@@ -880,6 +891,11 @@ TEST_F(CartesianActionServerTest, GeometricFacingChecksGuardsAndStreamsOnlyToFol
   EXPECT_EQ(checked_.front().task_id, facing_ids_.front());
   EXPECT_EQ(checked_.front().facing_tasks, checkedFacingIds());
   EXPECT_EQ(checked_.front().facing_guard_tasks, guard_ids_);
+  EXPECT_DOUBLE_EQ(checked_.front().facing_recovery_time, 0.8);
+  EXPECT_DOUBLE_EQ(checked_.front().roll_window_margin, 0.18);
+  EXPECT_DOUBLE_EQ(checked_.front().roll_window_time, 4.0);
+  EXPECT_DOUBLE_EQ(checked_.front().distance_settle_time, 2.5);
+  EXPECT_DOUBLE_EQ(checked_.front().distance_drift_limit, 0.12);
   EXPECT_EQ(guard_references_.load(), 0);
   EXPECT_TRUE(checked_.front().nominal_joints.points.empty());
   EXPECT_TRUE(checked_.front().nominal_base.points.empty());
@@ -1031,21 +1047,28 @@ TEST_F(CartesianActionServerTest, FacingReadinessAndTrackingUseThePlannedOffset)
   offset.header.frame_id = "right_tip";
   offset.pose.position.x = -0.03;
   offset.pose.orientation.w = 1.0;
-  const auto published = std::make_shared<std::atomic_bool>(false);
+  const auto samples = std::make_shared<std::atomic_int>(0);
   const auto timer = fake_->create_wall_timer(std::chrono::milliseconds(20),
-    [publisher, offset, published]() {
-      if (publisher->get_subscription_count() > 0) {publisher->publish(offset); published->store(true);}
+    [publisher, offset, samples]() {
+      if (publisher->get_subscription_count() > 0) {
+        publisher->publish(offset);
+        ++*samples;
+      }
     });
   auto request = goal();
   request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 1.0;
   request.distance = 1.98;
-  ASSERT_TRUE(waitUntil([published]() {return published->load();}));
+  ASSERT_TRUE(waitUntil([samples]() {return samples->load() >= 3;}));
   const auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
+  ASSERT_TRUE(waitUntil([&]() {
+    return waiting() || result.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  }));
+  ASSERT_TRUE(waiting()) << (result.wait_for(std::chrono::seconds(0)) == std::future_status::ready ?
+    result.get().result->message : "Plan did not reach the pending stage");
   const auto executed = trigger(execute_);
   ASSERT_TRUE(executed);
   EXPECT_TRUE(executed->success) << executed->message;
@@ -1064,7 +1087,13 @@ TEST_F(CartesianActionServerTest, FacingReadinessAndTrackingUseThePlannedOffset)
   }
 }
 
-TEST_F(CartesianActionServerTest, FacingExecutionStopsWhenTheMeasuredFacingLeavesTheTolerance)
+class ShortFacingSettleActionServerTest : public CartesianActionServerTest
+{
+protected:
+  double distanceSettleTime() const override {return 0.03;}
+};
+
+TEST_F(ShortFacingSettleActionServerTest, FacingExecutionStopsWhenDistanceDoesNotSettle)
 {
   facing_ready_.store(true);
   follow_nominal_.store(false);
@@ -1079,7 +1108,7 @@ TEST_F(CartesianActionServerTest, FacingExecutionStopsWhenTheMeasuredFacingLeave
   const auto finished = result.get();
   ASSERT_TRUE(finished.result);
   EXPECT_FALSE(finished.result->success);
-  EXPECT_NE(finished.result->message.find("path tracking"), std::string::npos) << finished.result->message;
+  EXPECT_NE(finished.result->message.find("PATH_TRACKING distance settle"), std::string::npos) << finished.result->message;
   EXPECT_NE(finished.result->message.find("distance error"), std::string::npos) << finished.result->message;
   EXPECT_NE(finished.result->message.find("(limit "), std::string::npos) << finished.result->message;
   ASSERT_TRUE(waitUntil([this]() {
@@ -1087,6 +1116,63 @@ TEST_F(CartesianActionServerTest, FacingExecutionStopsWhenTheMeasuredFacingLeave
     return !references_.empty() && references_.back().distance_rate == 0.0 &&
       references_.back().distance < 2.01;
   }));
+}
+
+TEST_F(CartesianActionServerTest, FacingExecutionAllowsDistanceToRecover)
+{
+  facing_ready_.store(true);
+  auto request = goal(true);
+  request.execution_backend = "facing";
+  request.use_stpik = false;
+  request.velocity_scaling = request.acceleration_scaling = 1.0;
+  const auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    return !references_.empty() && references_.back().distance > 2.006;
+  }));
+  follow_facing_.store(true);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_TRUE(finished.result->success) << finished.result->message;
+}
+
+TEST_F(CartesianActionServerTest, FacingExecutionEnforcesThePhysicalMaximumWithoutStpik)
+{
+  facing_ready_.store(true);
+  max_distance_limit_.store(2.02);
+  max_distance_uses_right_offset_.store(true);
+  auto publisher = fake_->create_publisher<geometry_msgs::msg::PoseStamped>(
+    ns_ + "/controller/task_priority/tasks/Facing_max_distance/right_offset",
+    rclcpp::QoS(1).reliable());
+  const auto samples = std::make_shared<std::atomic_int>(0);
+  auto offsets = fake_->create_wall_timer(std::chrono::milliseconds(20), [this, publisher, samples]() {
+      if (publisher->get_subscription_count() == 0) {return;}
+      geometry_msgs::msg::PoseStamped offset;
+      offset.header.frame_id = "right_tip";
+      offset.header.stamp = fake_->now();
+      offset.pose.orientation.w = 1.0;
+      offset.pose.position.x = 0.03;
+      publisher->publish(offset);
+      ++*samples;
+    });
+  ASSERT_TRUE(waitUntil([samples]() {return samples->load() >= 3;}));
+  auto request = goal(true);
+  request.execution_backend = "facing";
+  request.use_stpik = false;
+  const auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_FALSE(finished.result->success);
+  EXPECT_NE(finished.result->message.find("FACING_DISTANCE_LIMIT Facing_max_distance"),
+    std::string::npos) << finished.result->message;
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_TRUE(references_.empty());
 }
 
 TEST_F(CartesianActionServerTest, CancelingGeometricFacingLeavesReferencesAtRest)
@@ -1156,6 +1242,11 @@ TEST_F(InitialPostureActionServerTest, PreparesFromTheMeasuredPathAndStreamsFrom
     EXPECT_EQ(preparation.task_id, facing_ids_.front());
     EXPECT_EQ(preparation.facing_tasks, checkedFacingIds());
     EXPECT_EQ(preparation.facing_guard_tasks, guard_ids_);
+    EXPECT_DOUBLE_EQ(preparation.facing_recovery_time, 0.8);
+    EXPECT_DOUBLE_EQ(preparation.roll_window_margin, 0.18);
+    EXPECT_DOUBLE_EQ(preparation.roll_window_time, 4.0);
+    EXPECT_DOUBLE_EQ(preparation.distance_settle_time, 2.5);
+    EXPECT_DOUBLE_EQ(preparation.distance_drift_limit, 0.12);
     EXPECT_GT(preparation.facing_motion_limits[0], 0.0);
     ASSERT_FALSE(preparation.facing_path.points.empty());
     EXPECT_NEAR(preparation.facing_path.points.front().distance, 1.97, 1e-9);
