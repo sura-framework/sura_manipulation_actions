@@ -15,11 +15,14 @@ struct TrackingParameters
   double roll_window_time = 5.0;  // s
   double distance_settle_time = 2.5;  // s
   double distance_drift_limit = 0.10;  // m
+  // Extra room above the roll band (activate_at) before a set-based roll is rejected: the task
+  // only acts once the roll reaches activate_at, so it always touches the band edge.
+  double roll_band_margin = 60.0 * kPi / 180.0;  // rad
 
   bool valid() const
   {
     for (double value : {facing_recovery_time, roll_window_margin, roll_window_time,
-        distance_settle_time, distance_drift_limit})
+        distance_settle_time, distance_drift_limit, roll_band_margin})
     {
       if (!std::isfinite(value) || value < 0.0) {return false;}
     }
@@ -34,13 +37,14 @@ struct TrackingParameters
     goal.roll_window_time = roll_window_time;
     goal.distance_settle_time = distance_settle_time;
     goal.distance_drift_limit = distance_drift_limit;
+    goal.roll_band_margin = roll_band_margin;
   }
 
   template<typename Goal>
   static TrackingParameters fromGoal(const Goal & goal)
   {
     return {goal.facing_recovery_time, goal.roll_window_margin, goal.roll_window_time,
-      goal.distance_settle_time, goal.distance_drift_limit};
+      goal.distance_settle_time, goal.distance_drift_limit, goal.roll_band_margin};
   }
 };
 
@@ -122,7 +126,9 @@ public:
 
     const double target_distance = rows.distance + rows.error(5);
     auto path = ramp_.apply(path_tolerance_, target_distance, progress, 5);
-    path(4) = roll_band_.value_or(path(4));
+    // Roll acceptance: band + margin for a set-based roll, else its tolerance.
+    const double roll_band = roll_band_.value_or(path(4));
+    path(4) = roll_band_ ? *roll_band_ + parameters_.roll_band_margin : path(4);
     const auto exceeds = [&](int row, double limit) {
         return std::abs(rows.error(row)) > limit + epsilon_;
       };
@@ -133,7 +139,7 @@ public:
     bool reached_goal = false;
     if (path_ended) {
       auto goal = goal_tolerance_;
-      goal(4) = roll_band_.value_or(goal(4));
+      if (roll_band_) {goal(4) = *roll_band_ + parameters_.roll_band_margin;}
       int row = 0;
       while (row < 6 && (row != 4 || rows.roll_valid) && !exceeds(row, goal(row))) {++row;}
       reached_goal = row == 6;
@@ -170,7 +176,7 @@ public:
       const double blend = fraction * fraction * (3.0 - 2.0 * fraction);
       const double window = path(4) + (1.0 - blend) * std::max(0.0, roll_initial_limit_ - path(4));
       if (exceeds(4, window)) {return failure("PATH_TRACKING", "roll window", 4, window);}
-      roll_within = !exceeds(4, path(4));
+      roll_within = !exceeds(4, roll_band);
     } else {
       roll_opened_at_ = kNotStarted;
     }

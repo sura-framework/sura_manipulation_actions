@@ -12,6 +12,8 @@ float64 facing_recovery_time 1.0
 float64 roll_window_margin 0.17453292519943295
 float64 roll_window_time 5.0
 float64 distance_settle_time 2.5
+# Room above a set-based roll band (activate_at) before rejecting [rad].
+float64 roll_band_margin 1.0471975511965976
 float64 distance_drift_limit 0.10
 # Zero runs a simulation; nonzero revalidates a previous successful snapshot.
 uint64 validation_id

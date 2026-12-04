@@ -263,6 +263,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
       *this, "execution.facing_recovery_time", facing_tracking_.facing_recovery_time);
     facing_tracking_.roll_window_margin = parameter<double>(
       *this, "execution.roll_window_margin", facing_tracking_.roll_window_margin);
+    facing_tracking_.roll_band_margin = parameter<double>(
+      *this, "execution.roll_band_margin", facing_tracking_.roll_band_margin);
     facing_tracking_.roll_window_time = parameter<double>(
       *this, "execution.roll_window_time", facing_tracking_.roll_window_time);
     facing_tracking_.distance_settle_time = parameter<double>(

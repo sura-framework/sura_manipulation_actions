@@ -8,10 +8,18 @@ namespace
 {
 constexpr double degrees(double angle) {return angle * facing::kPi / 180.0;}
 
+// The roll cases below check the band itself; the margin above it has its own test.
+facing::TrackingParameters withoutRollMargin()
+{
+  facing::TrackingParameters out;
+  out.roll_band_margin = 0.0;
+  return out;
+}
+
 class FacingTrackingTest : public ::testing::Test
 {
 protected:
-  facing::TrackingParameters parameters;
+  facing::TrackingParameters parameters = withoutRollMargin();
   facing::Vector6 path = (facing::Vector6() << 0.2, 0.2, 0.2, 0.2, 0.2, 0.05).finished();
   facing::Vector6 goal = (facing::Vector6() << 0.05, 0.05, 0.05, 0.05, 0.1, 0.01).finished();
   facing::FacingTracking checker{parameters, {}, path, goal, 8.0, degrees(25.0)};
@@ -175,3 +183,25 @@ TEST_F(FacingTrackingTest, EqualityRollUsesTheGoalTolerance)
   EXPECT_DOUBLE_EQ(result.failure->limit, 0.1);
 }
 }  // namespace
+
+TEST(FacingTrackingRollMargin, SetBasedRollMayGoPastItsBandByTheMargin)
+{
+  facing::TrackingParameters parameters;  // default margin: 60 deg above the band
+  const facing::Vector6 path = (facing::Vector6() << 0.2, 0.2, 0.2, 0.2, 0.2, 0.05).finished();
+  const facing::Vector6 goal = (facing::Vector6() << 0.05, 0.05, 0.05, 0.05, 0.1, 0.01).finished();
+  facing::FacingTracking checker{parameters, {}, path, goal, 8.0, degrees(25.0)};
+  facing::Rows rows;
+  rows.valid = rows.roll_valid = true;
+  // The set-based roll touches its activation edge (25 deg) before acting: not a failure.
+  rows.error(4) = degrees(25.03);
+  for (double time = 0.0; time <= 7.0; time += 1.0) {
+    EXPECT_FALSE(checker.check(rows, 0.5, true, time, false).failure) << time;
+  }
+  EXPECT_TRUE(checker.check(rows, 1.0, true, 7.5, true).reached_goal);
+  // Beyond band + margin (85 deg) once the window closed: rejected.
+  rows.error(4) = degrees(86.0);
+  const auto result = checker.check(rows, 0.5, true, 7.6, false);
+  ASSERT_TRUE(result.failure);
+  EXPECT_STREQ(result.failure->phase, "roll window");
+  EXPECT_NEAR(result.failure->limit, degrees(85.0), 1e-12);
+}
