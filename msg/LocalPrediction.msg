@@ -19,5 +19,19 @@ float64 position_scale 0.1
 float64 angle_scale 0.5
 float64 recovery_threshold 0.15
 float64 improvement 0.02
-# Configuration, Cartesian, terminal, inverse clearance, smoothness, exploration.
-float64[6] weights [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
+string[] strategies ['nominal', 'physical_progress', 'axis']
+bool adaptive false
+float64[] posture_offsets [0.05, 0.1, 0.2]
+uint32 random_count 8
+uint32 random_seed 0
+uint32 combination_count 8
+uint32 svd_count 4
+uint32 rejoin_periods 0
+# State carried between prediction calls within one execution.
+string[] strategy_names
+uint32[] strategy_successes
+string incumbent_strategy
+uint32 rejoin_streak
+# Configuration, Cartesian, terminal, inverse clearance, smoothness, exploration,
+# manipulability and continuability. A six-element array omits the last two terms.
+float64[] weights [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]

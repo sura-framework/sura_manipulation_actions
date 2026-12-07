@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -135,30 +136,10 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
   pose_linear_acceleration_ = parameter<double>(*this, "pose.max_linear_acceleration", 0.4);
   pose_angular_acceleration_ = parameter<double>(*this, "pose.max_angular_acceleration", 0.2);
   require_tip_offset_ = parameter<bool>(*this, "local_planner.require_tip_offset", false);
-  predictive_enabled_ = parameter<bool>(*this, "local_planner.enabled", false);
-  prediction_period_ = parameter<double>(*this, "local_planner.period", 0.25);
-  auto & settings = prediction_settings_;
-  settings.explore = parameter<bool>(*this, "local_planner.explore", true);
-  settings.progress_rate_scale = parameter<double>(*this, "local_planner.progress_rate_scale", 1.0);
-  settings.horizon = parameter<double>(*this, "local_planner.horizon", settings.horizon);
-  settings.budget = parameter<double>(*this, "local_planner.budget", settings.budget);
-  settings.retreat_window = parameter<double>(*this, "local_planner.retreat_window", settings.retreat_window);
-  settings.gain = parameter<double>(*this, "local_planner.gain", settings.gain);
-  settings.amplitude = parameter<double>(*this, "local_planner.amplitude", settings.amplitude);
-  settings.position_scale = parameter<double>(*this, "local_planner.position_scale", settings.position_scale);
-  settings.angle_scale = parameter<double>(*this, "local_planner.angle_scale", settings.angle_scale);
-  settings.recovery_threshold = parameter<double>(*this, "local_planner.recovery_threshold", settings.recovery_threshold);
-  settings.improvement = parameter<double>(*this, "local_planner.improvement", settings.improvement);
-  const auto weights = parameter<std::vector<double>>(*this, "local_planner.weights",
-    std::vector<double>(settings.weights.begin(), settings.weights.end()));
-  if (weights.size() != settings.weights.size() ||
-    std::any_of(weights.begin(),weights.end(),[](double w){return !std::isfinite(w) || w < 0;})) {
-    error = "local_planner.weights requires six finite nonnegative weights"; return false;
-  }
-  std::copy(weights.begin(),weights.end(),settings.weights.begin());
+  if (!local_planner_.load(*this, error)) {return false;}
   stpik_timeout_ = parameter<double>(*this, "pose.stpik_timeout", 35.0);
   pose_offset_max_age_ = parameter<double>(*this, "pose.offset_max_age", 0.5);
-  const std::vector<double> positive{prediction_period_, pose_offset_max_age_, planning_time_, cartesian_step_, state_timeout_, state_max_age_,
+  const std::vector<double> positive{local_planner_.period, pose_offset_max_age_, planning_time_, cartesian_step_, state_timeout_, state_max_age_,
     start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_,
     pose_linear_velocity_, pose_angular_velocity_, pose_linear_acceleration_, pose_angular_acceleration_, stpik_timeout_};
   if (std::any_of(positive.begin(), positive.end(), [](double value) {return !std::isfinite(value) || value <= 0.0;})) {
@@ -420,13 +401,7 @@ PlanCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State 
       {throw std::runtime_error("reference_frame must be independent of the selected arm");}
     }
     if (fixed_frame_.empty()) {fixed_frame_ = model->getModelFrame();}
-    const auto path_qos = rclcpp::QoS(1).reliable().transient_local();
-    local_path_pub_ = moveit_node_->create_publisher<visualization_msgs::msg::MarkerArray>(
-      topic("manipulation/local_path"), path_qos);
-    local_base_path_pub_ = moveit_node_->create_publisher<nav_msgs::msg::Path>(
-      topic("manipulation/local_base_path"), path_qos);
-    predicted_path_pub_ = moveit_node_->create_publisher<nav_msgs::msg::Path>(
-      topic("manipulation/local_predicted_path"), path_qos);
+    predictive_paths_.configure(moveit_node_, topic("manipulation"), false);
     visualization_ = std::make_unique<CartesianTrajectoryVisualization>(
       moveit_node_, topic("cartesian_planner"), topic("manipulation"), fixed_frame_,
       parameter<bool>(*this, "visualization.publish_paths", true),
@@ -502,7 +477,7 @@ bool PlanCartesianTrajectoryActionServer::validateGoal(
   }
   pending.wants_nominal = goal.optimize_trajectory_nominal;
   pending.use_predictive_local_planner =
-    goal.use_predictive_local_planner || (predictive_enabled_ && pending.wants_nominal);
+    goal.use_predictive_local_planner || (local_planner_.enabled && pending.wants_nominal);
   for (const auto scaling : {goal.velocity_scaling, goal.acceleration_scaling}) {
     if (!std::isfinite(scaling) || scaling < 0.0 || scaling > 1.0) {
       error = "velocity_scaling and acceleration_scaling must be finite in [0, 1]; zero uses server defaults";
@@ -1101,7 +1076,7 @@ void PlanCartesianTrajectoryActionServer::cleanupResources()
   if (context_) {context_->stop();}
   managers_.clear(); coordinated_client_.reset(); follow_dispatch_.reset(); clients_group_.reset();
   pose_endpoints_.clear(); pose_tf_listener_.reset(); pose_tf_buffer_.reset();
-  local_path_pub_.reset(); local_base_path_pub_.reset(); predicted_path_pub_.reset();
+  predictive_paths_ = {};
   executor_.reset(); visualization_.reset(); context_.reset(); moveit_node_.reset();
   arms_.clear(); tasks_.clear();
   planner_options_.tightened_limits.clear(); planner_options_.nominal_positions.clear();

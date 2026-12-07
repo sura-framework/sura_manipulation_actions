@@ -87,6 +87,7 @@ ament_target_dependencies(trajectory_execution control_msgs rclcpp rclcpp_action
 
 add_library(bimanual_cartesian_planning STATIC
   src/bimanual_cartesian_planner.cpp
+  src/predictive_execution.cpp
   src/geometric_facing_plan.cpp
   src/controller_collision_model.cpp
   src/cartesian_trajectory_timing.cpp
@@ -95,8 +96,8 @@ add_library(bimanual_cartesian_planning STATIC
 )
 target_include_directories(bimanual_cartesian_planning PUBLIC include)
 ament_target_dependencies(bimanual_cartesian_planning
-  geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp sensor_msgs
-  tf2 tf2_ros trajectory_msgs visualization_msgs)
+  geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp rclcpp_action
+  rclcpp_lifecycle sensor_msgs tf2 tf2_ros trajectory_msgs visualization_msgs)
 target_link_libraries(bimanual_cartesian_planning Eigen3::Eigen osqp::osqp "${cpp_typesupport_target}")
 
 add_executable(plan_bimanual_cartesian_trajectory_action_server

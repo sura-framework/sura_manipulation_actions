@@ -28,6 +28,7 @@
 #include "sura_manipulation_actions/cartesian_trajectory_visualization.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/facing_tracking.hpp"
+#include "sura_manipulation_actions/predictive_execution.hpp"
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include "sura_manipulation_actions/trajectory_execution.hpp"
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
@@ -88,6 +89,7 @@ private:
     bool use_stpik{true};
     // Whole trajectory optimized by the controller (robot_nominal knots, no quintic timing).
     bool optimized{false};
+    bool use_predictive_local_planner{false};
     bool optimize_initial_posture{false};
     bool stpik_validated{false};
     uint64_t validation_id{0};
@@ -219,6 +221,8 @@ private:
   std::map<std::string, bimanual_cartesian::Pair> pairs_;
   FacingEndpoint facing_;
   std::unique_ptr<CartesianMoveItContext> context_;
+  LocalPlannerSettings local_planner_;
+  PredictivePaths predictive_paths_;
   std::unique_ptr<CartesianTrajectoryVisualization> visualization_;
   std::unique_ptr<TrajectoryExecutor> executor_;
   rclcpp::Node::SharedPtr moveit_node_;

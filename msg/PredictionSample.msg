@@ -8,3 +8,5 @@ float64[6] cartesian_error
 uint32 hierarchy_rank
 string[] active_constraints
 float64 clearance
+# Populated for facing; tip_pose is then the left tool.
+geometry_msgs/Pose right_tool_pose

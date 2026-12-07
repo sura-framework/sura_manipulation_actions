@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sura_manipulation_actions/predictive_execution.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -159,9 +161,7 @@ private:
   double base_position_tolerance_{0.005}, base_orientation_tolerance_{0.01};
   double pose_linear_velocity_{1.0}, pose_angular_velocity_{0.5};
   double pose_linear_acceleration_{0.4}, pose_angular_acceleration_{0.2};
-  bool predictive_enabled_{false}, require_tip_offset_{false};
-  msg::LocalPrediction prediction_settings_;
-  double prediction_period_{0.25};
+  bool require_tip_offset_{false};
   double stpik_timeout_{35.0};
   double pose_offset_max_age_{0.5};
   bimanual_cartesian::Options planner_options_;
@@ -173,8 +173,8 @@ private:
   std::unique_ptr<tf2_ros::Buffer> pose_tf_buffer_;
   std::unique_ptr<tf2_ros::TransformListener> pose_tf_listener_;
   std::unique_ptr<CartesianMoveItContext> context_;
-  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr local_path_pub_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr local_base_path_pub_, predicted_path_pub_;
+  LocalPlannerSettings local_planner_;
+  PredictivePaths predictive_paths_;
   std::unique_ptr<CartesianTrajectoryVisualization> visualization_;
   std::unique_ptr<TrajectoryExecutor> executor_;
   struct FollowDispatch

@@ -1,6 +1,7 @@
 #include "sura_manipulation_actions/plan_cartesian_trajectory_action_server.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
-#include "sura_manipulation_actions/progress_nominal.hpp"
+#include "controller_action_request.hpp"
+#include "predictive_pose_messages.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,75 +22,6 @@ namespace
 using GetParameters = rcl_interfaces::srv::GetParameters;
 using SetParameters = rcl_interfaces::srv::SetParametersAtomically;
 using PoseError = Eigen::Matrix<double, 6, 1>;
-
-visualization_msgs::msg::MarkerArray exploredMarkers(const std_msgs::msg::Header & header,
-  const std::vector<msg::LocalCandidatePath> & paths = {})
-{
-  using Marker = visualization_msgs::msg::Marker;
-  visualization_msgs::msg::MarkerArray markers;
-  auto & clear = markers.markers.emplace_back();
-  clear.header = header;
-  clear.action = Marker::DELETEALL;
-  for (const auto & path : paths) {
-    if (path.poses.empty()) {continue;}
-    auto & marker = markers.markers.emplace_back();
-    marker.header = header;
-    marker.ns = "explored_paths";
-    marker.id = static_cast<int32_t>(markers.markers.size() - 1);
-    marker.type = path.poses.size() == 1 ? Marker::SPHERE_LIST : Marker::LINE_STRIP;
-    marker.action = Marker::ADD;
-    marker.pose.orientation.w = 1.0;
-    marker.scale.x = marker.scale.y = marker.scale.z = 0.003;
-    marker.color.r = path.rejoined ? 0.15F : 1.0F;
-    marker.color.g = path.rejoined ? 0.8F : 0.55F;
-    marker.color.b = path.rejoined ? 1.0F : 0.1F;
-    marker.color.a = 0.85F;
-    marker.points.reserve(path.poses.size());
-    for (const auto & pose : path.poses) {marker.points.push_back(pose.position);}
-  }
-  return markers;
-}
-
-template<class ActionT, class Deadline>
-bool controllerRequest(const typename rclcpp_action::Client<ActionT>::SharedPtr & client,
-  const typename ActionT::Goal & goal, const Deadline & deadline, const std::function<bool()> & canceled,
-  typename rclcpp_action::ClientGoalHandle<ActionT>::WrappedResult & wrapped, std::string & error)
-{
-  // Handle late acceptance too, including cancellation while send_goal is in flight.
-  struct Dispatch {std::mutex mutex; bool canceled = false; typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr handle;};
-  auto dispatch = std::make_shared<Dispatch>();
-  typename rclcpp_action::Client<ActionT>::SendGoalOptions options;
-  options.goal_response_callback = [dispatch, client](typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr handle) {
-      bool cancel = false;
-      {std::scoped_lock lock(dispatch->mutex); dispatch->handle = handle; cancel = dispatch->canceled;}
-      if (cancel && handle) {try {client->async_cancel_goal(handle);} catch (const std::exception &) {}}
-    };
-  const auto cancel_check = [&]() {
-      typename rclcpp_action::ClientGoalHandle<ActionT>::SharedPtr handle;
-      {std::scoped_lock lock(dispatch->mutex); dispatch->canceled = true; handle = dispatch->handle;}
-      if (handle) {try {client->async_cancel_goal(handle);} catch (const std::exception &) {}}
-    };
-  try {
-    auto accepted = client->async_send_goal(goal, options);
-    while (accepted.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
-      if (canceled() || std::chrono::steady_clock::now() >= deadline) {
-        cancel_check(); error = "Controller action request canceled or timed out; feasibility unknown"; return false;
-      }
-    }
-    const auto handle = accepted.get();
-    if (!handle) {error = "Controller action request rejected: controller may be busy"; return false;}
-    auto result = client->async_get_result(handle);
-    while (result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
-      if (canceled() || std::chrono::steady_clock::now() >= deadline) {
-        cancel_check(); error = "Controller action canceled or timed out; feasibility unknown"; return false;
-      }
-    }
-    wrapped = result.get();
-    return true;
-  } catch (const std::exception & e) {
-    cancel_check(); error = e.what(); return false;
-  }
-}
 
 template<class Goal, class Plan>
 void setTrackingGoal(Goal & goal, const Plan & pending, const std::string & frame, const std::string & task_id)
@@ -150,32 +82,6 @@ bool setAutoUpdate(
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   } while (std::chrono::steady_clock::now() < deadline);
   return false;
-}
-
-Eigen::Isometry3d transformPose(const geometry_msgs::msg::Transform & value)
-{
-  Eigen::Isometry3d result = Eigen::Isometry3d::Identity();
-  result.translation() << value.translation.x, value.translation.y, value.translation.z;
-  Eigen::Quaterniond rotation(value.rotation.w, value.rotation.x, value.rotation.y, value.rotation.z);
-  if (!result.translation().allFinite() || !rotation.coeffs().allFinite() || rotation.norm() < 1e-12) {
-    throw std::runtime_error("Non-finite pose or invalid quaternion in TF");
-  }
-  result.linear() = rotation.normalized().toRotationMatrix();
-  return result;
-}
-
-geometry_msgs::msg::PoseStamped poseMessage(
-  const Eigen::Isometry3d & value, const std::string & frame, const rclcpp::Time & time)
-{
-  geometry_msgs::msg::PoseStamped result;
-  result.header.frame_id = frame; result.header.stamp = time;
-  result.pose.position.x = value.translation().x();
-  result.pose.position.y = value.translation().y();
-  result.pose.position.z = value.translation().z();
-  const Eigen::Quaterniond q(value.rotation());
-  result.pose.orientation.x = q.x(); result.pose.orientation.y = q.y();
-  result.pose.orientation.z = q.z(); result.pose.orientation.w = q.w();
-  return result;
 }
 
 PoseError poseError(
@@ -537,239 +443,66 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
 {
   const auto & endpoint = pose_endpoints_.at(pending.arm.name);
   const auto & path = pending.pose_path;
-  ProgressNominal global;
-  if (!global.init(pending.nominal_joints,pending.nominal_base,pending.nominal_progress,error)) {return false;}
-  CheckAction::Goal request_template;
-  setTrackingGoal(request_template,pending,reference_frame_,endpoint.task_id);
-  request_template.nominal_joints = pending.nominal_joints;
-  request_template.nominal_base = pending.nominal_base;
-  request_template.prediction = prediction_settings_;
-  request_template.prediction.global_progress = pending.nominal_progress;
-  if (!moveit_node_->get_parameter("robot_description",request_template.prediction.robot_description) ||
-    !moveit_node_->get_parameter("robot_description_semantic",request_template.prediction.robot_description_semantic))
-  {error = "Local prediction needs the planning URDF and SRDF"; return false;}
-
-  std::atomic_bool stop{false};
-  const auto canceled = [&] {
-      return stop.load() || !rclcpp::ok() || stopped_.load() || !execution_active_.load() ||
-        pending.handle->is_canceling() || !pending.handle->is_active();
-    };
-  struct Reply {
-    CheckAction::Result report;
-    double requested = 0;
-    bool at_boundary = false;
-    bool ok = false;
-    std::string reason;
-  };
-  std::future<Reply> worker;
-  struct CancelOnExit {
-    std::atomic_bool & flag;
-    ~CancelOnExit() {flag.store(true);}
-  } cancel_on_exit{stop};  // Cancel the remote goal before waiting for the future.
-  const auto clock = std::chrono::steady_clock::now;
-  auto next_request = clock();
-  auto previous = now();
-  double s = path.duration() == 0 ? 1.0 : 0.0;
-  double confirmed = s, maximum = s, local = 0.0;
-  double no_progress = 0.0;
-  msg::LocalSegment active;
-  WholeBodyNominal sampler;
   const Eigen::Matrix3d axes = pending.goal.world_from_tolerance.rotation();
   const auto tolerance = Eigen::Map<const BaseCoordinates>(pending.tracking_tolerances.tip_path.data());
-  auto fail = [&](const std::string & reason) {
-      error = reason;
-      // Hold the measured whole body when available. Retaining a future
-      // configuration here could keep driving the synchronized arm holds.
-      planning_scene::PlanningScenePtr scene;
-      std::string unavailable;
-      if (context_->snapshot(pending.nominal_joints.joint_names,0.02,state_max_age_,scene,unavailable,canceled)) {
-        const auto & state = scene->getCurrentState();
-        last.header.frame_id = reference_frame_;
-        last.base_pose = poseMessage(state.getGlobalLinkTransform(base_frame_),reference_frame_,now()).pose;
-        last.joint_names = pending.nominal_joints.joint_names;
-        last.positions.clear();
-        for (const auto & joint : last.joint_names) {last.positions.push_back(state.getVariablePosition(joint));}
-        last.velocities.assign(last.positions.size(),0.0);
-        last.base_twist = geometry_msgs::msg::Twist();
-      }
-      feedback(pending.handle,static_cast<float>(s),"local_replan_required",error);
-      return false;
+  CheckAction::Goal request_template;
+  setTrackingGoal(request_template, pending, reference_frame_, endpoint.task_id);
+  request_template.nominal_joints = pending.nominal_joints;
+  request_template.nominal_base = pending.nominal_base;
+  request_template.prediction.global_progress = pending.nominal_progress;
+
+  PredictiveReference reference;
+  reference.initial_progress = path.duration() == 0 ? 1.0 : 0.0;
+  reference.now = [this] {return now();};
+  reference.canceled = [&] {
+      return stopped_.load() || !execution_active_.load() ||
+        pending.handle->is_canceling() || !pending.handle->is_active();
     };
-  while (!canceled()) {
-    const auto stamp = now();
-    const double dt = (stamp-previous).seconds();
-    if (dt < 0) {return fail("Local prediction invalidated by backward ROS time jump");}
-    previous = stamp;
-    Eigen::Isometry3d measured;
-    if (!readTipPose(pending,measured,error)) {return fail(error);}
-    confirmed = measuredProgress(path,confirmed,measured,axes,pending.pose_activation,tolerance,1.0);
-    const auto tracking = poseError(path.atProgress(s),measured,axes,pending.pose_activation);
-    if (!within(tracking,pending.tracking_tolerances.tip_path)) {return fail("Measured tip left the Cartesian tracking tube");}
-    const bool boundary = sampler.empty() || local >= sampler.duration()-1e-9;
-    if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      auto reply = worker.get();
-      if (!reply.report.explored_paths.empty()) {
-        std_msgs::msg::Header header;
-        header.frame_id = reference_frame_;
-        header.stamp = stamp;
-        local_path_pub_->publish(exploredMarkers(header, reply.report.explored_paths));
-      }
-      if (reply.ok) {
-        const auto & report = reply.report;
-        WholeBodyNominal candidate;
-        if (report.segment.progress.size() < 2 || report.segment.progress.size() != report.segment.joints.points.size() ||
-          !candidate.init(report.segment.joints,report.segment.base,error)) {return fail("Invalid local segment: "+error);}
-        const bool improvement = !std::isfinite(report.continuation_cost) ||
-          report.segment_cost < report.continuation_cost-prediction_settings_.improvement;
-        bool continuous = std::abs(s-report.segment.progress.front()) <= 1e-6;
-        WholeBodyNominalSample first;
-        if (!candidate.sample(0.0,first,error)) {return fail(error);}
-        if (!last.positions.empty()) {
-          const auto prev_joints = Eigen::Map<const Eigen::VectorXd>(last.positions.data(),last.positions.size());
-          const auto & p = last.base_pose.position;
-          const auto & q = last.base_pose.orientation;
-          continuous = continuous && first.joints.size() == prev_joints.size() &&
-            (first.joints-prev_joints).lpNorm<Eigen::Infinity>() <= start_joint_tolerance_ &&
-            (first.pose.translation()-Eigen::Vector3d(p.x,p.y,p.z)).norm() <= base_position_tolerance_ &&
-            Eigen::Quaterniond(first.pose.rotation()).angularDistance(Eigen::Quaterniond(q.w,q.x,q.y,q.z)) <= base_orientation_tolerance_;
-        }
-        std::ostringstream log;
-        log << "requested=" << reply.requested << " confirmed=" << confirmed << " cost=" << report.segment_cost
-            << " incumbent=" << report.continuation_cost << " rank=" << report.hierarchy_rank
-            << " configuration_error=" << report.configuration_error << " clearance=" << report.minimum_clearance
-            << " candidates=" << report.candidates << " compute_s=" << report.compute_seconds << " constraints=";
-        for (const auto & id : report.active_constraints) {log << id << ',';}
-        bool accepted = continuous && (boundary || improvement);
-        if (accepted) {
-          active = report.segment; sampler = std::move(candidate); local = 0;
-          nav_msgs::msg::Path base_path;
-          base_path.header.frame_id = reference_frame_;
-          base_path.header.stamp = stamp;
-          for (size_t i = 0; i < active.progress.size(); ++i) {
-            base_path.poses.push_back(poseMessage(
-              transformPose(active.base.points[i].transforms.front()), reference_frame_, stamp));
-          }
-          local_base_path_pub_->publish(base_path);
-          nav_msgs::msg::Path predicted_path;
-          predicted_path.header = base_path.header;
-          for (const auto & sample : report.trace) {
-            geometry_msgs::msg::PoseStamped pose;
-            pose.header = predicted_path.header;
-            pose.pose = sample.tip_pose;
-            predicted_path.poses.push_back(pose);
-          }
-          predicted_path_pub_->publish(predicted_path);
-        }
-        feedback(pending.handle,static_cast<float>(s),accepted ? "local_segment_accepted" : "local_segment_retained",log.str());
-        if (boundary && reply.at_boundary && !continuous) {return fail("Local segment cannot reconnect continuously");}
-      } else {
-        if ((reply.at_boundary && boundary) || reply.reason.find("STALE_SCENE") == 0 ||
-          reply.reason.find("NO_LOCAL_CONTINUATION") == 0) {return fail(reply.reason);}
-        // A validated prefix may finish while a prediction based on an older
-        // moving state is in flight. Retry once from its actual endpoint.
-        feedback(pending.handle,static_cast<float>(s),"local_prediction_rejected",reply.reason);
-      }
-      next_request = clock() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(prediction_period_));
-    }
-    const bool exhausted = sampler.empty() || local >= sampler.duration()-1e-9;
-    if (!worker.valid() && (exhausted || clock() >= next_request)) {
-      auto goal = request_template;
-      goal.prediction.incumbent = active;
-      goal.prediction.incumbent_elapsed = local;
-      goal.prediction.start_progress = s;
-      goal.prediction.maximum_progress = maximum;
-      worker = std::async(std::launch::async,[&,clock,goal=std::move(goal),exhausted]() mutable {
-        Reply reply; reply.requested = goal.prediction.start_progress; reply.at_boundary = exhausted;
-        planning_scene::PlanningScenePtr before, after;
-        auto snapshot = [&](auto & scene) {
-            return context_->snapshot(pending.nominal_joints.joint_names,state_timeout_,state_max_age_,scene,reply.reason,canceled);
-          };
-        if (!snapshot(before)) {return reply;}
-        before->getPlanningSceneMsg(goal.prediction.scene);
-        const auto deadline = clock()+std::chrono::duration<double>(stpik_timeout_);
-        CheckHandle::WrappedResult result;
-        if (!controllerRequest<CheckAction>(endpoint.checker,goal,deadline,canceled,result,reply.reason)) {return reply;}
-        if (result.result) {reply.report = std::move(*result.result);}
-        if (!result.result || result.code != rclcpp_action::ResultCode::SUCCEEDED ||
-          reply.report.outcome != CheckAction::Result::SUCCESS || !reply.report.validation_id) {
-          reply.reason = result.result ? reply.report.code+": "+reply.report.message : "Missing local prediction";
-          return reply;
-        }
-        if (!snapshot(after)) {return reply;}
-        moveit_msgs::msg::PlanningScene fresh;
-        after->getPlanningSceneMsg(fresh);
-        const auto & original = goal.prediction.scene;
-        if (original.world != fresh.world || original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
-          original.fixed_frame_transforms != fresh.fixed_frame_transforms || original.link_padding != fresh.link_padding ||
-          original.link_scale != fresh.link_scale ||
-          original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects) {
-          reply.reason = "STALE_SCENE: collision geometry changed"; return reply;
-        }
-        const auto & joint_names = pending.nominal_joints.joint_names;
-        for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
-          if (joint->getVariableCount() != 1) {continue;}
-          const auto & name = joint->getVariableNames().front();
-          if (std::find(joint_names.begin(),joint_names.end(),name) == joint_names.end() &&
-            std::abs(after->getCurrentState().getVariablePosition(name) -
-            before->getCurrentState().getVariablePosition(name)) > start_joint_tolerance_) {
-            reply.reason = "STALE_SCENE: passive joint changed"; return reply;
-          }
-        }
-        goal.validation_id = reply.report.validation_id;
-        if (!controllerRequest<CheckAction>(endpoint.checker,goal,deadline,canceled,result,reply.reason)) {return reply;}
-        reply.ok = result.result && result.code == rclcpp_action::ResultCode::SUCCEEDED &&
-          result.result->outcome == CheckAction::Result::SUCCESS && result.result->validation_id == goal.validation_id;
-        if (!reply.ok) {reply.reason = "STALE_SNAPSHOT: local prediction no longer valid";}
-        return reply;
-      });
-    }
-    if (!sampler.empty()) {
-      const double next = std::min(sampler.duration(),local+dt);
-      const auto phase = segmentPhase(active,next);
-      const auto desired = path.atProgress(phase.s);
-      const bool allowed = within(poseError(desired,measured,axes,pending.pose_activation),pending.tracking_tolerances.tip_path) &&
-        within(poseError(desired,path.atProgress(confirmed),axes,pending.pose_activation),pending.tracking_tolerances.tip_path);
-      if (!allowed) {return fail("Validated progress no longer agrees with the measured tip");}
-      const bool moving = dt > 0 && next > local;
-      local = next; s = phase.s;
-      double gained = s-maximum;
-      maximum = std::max(maximum,s);
-      no_progress = gained > 1e-8 ? 0.0 : no_progress+dt;
-      const auto ref = poseMessage(desired,reference_frame_,stamp);
-      geometry_msgs::msg::TwistStamped ff; ff.header = ref.header;
-      const BaseCoordinates velocity = path.progressTangent()*(moving ? phase.rate : 0.0);
-      ff.twist = baseTwist(velocity.head<3>(),velocity.tail<3>());
-      if (!sampler.reference(local,stamp,last,error,!moving)) {return fail(error);}
-      endpoint.target->publish(ref); endpoint.feedforward->publish(ff); endpoint.nominal->publish(last);
+  reference.measure = [&](double, ToolPoses & measured, std::string & reason) {
+      return readTipPose(pending, measured.left, reason);
+    };
+  reference.confirm = [&](double confirmed, const ToolPoses & measured) {
+      return measuredProgress(path, confirmed, measured.left, axes, pending.pose_activation, tolerance, 1.0);
+    };
+  reference.track = [&](double s, double, const ToolPoses & measured, BaseCoordinates & tracking,
+      std::string & reason) {
+      tracking = poseError(path.atProgress(s), measured.left, axes, pending.pose_activation);
+      if (within(tracking, pending.tracking_tolerances.tip_path)) {return true;}
+      reason = "Measured tip left the Cartesian tracking tube"; return false;
+    };
+  reference.allows = [&](double s, double confirmed, const ToolPoses & measured) {
+      const auto desired = path.atProgress(s);
+      return within(poseError(desired, measured.left, axes, pending.pose_activation), pending.tracking_tolerances.tip_path) &&
+        within(poseError(desired, path.atProgress(confirmed), axes, pending.pose_activation),
+          pending.tracking_tolerances.tip_path);
+    };
+  reference.reached_goal = [&](const ToolPoses & measured) {
+      return within(poseError(path.atProgress(1), measured.left, axes, pending.pose_activation),
+        pending.tracking_tolerances.tip_goal);
+    };
+  reference.publish = [&](PathPhase phase, const rclcpp::Time & stamp, msg::RobotNominalReference & nominal) {
+      auto ref = poseMessage(path.atProgress(phase.s), reference_frame_, stamp);
+      geometry_msgs::msg::TwistStamped ff;
+      ff.header = ref.header;
+      const BaseCoordinates velocity = path.progressTangent() * phase.rate;
+      ff.twist = baseTwist(velocity.head<3>(), velocity.tail<3>());
+      endpoint.target->publish(ref); endpoint.feedforward->publish(ff); endpoint.nominal->publish(nominal);
+    };
+  reference.tracking_feedback = [&](double s, const BaseCoordinates & tracking) {
       auto update = std::make_shared<Action::Feedback>();
       update->current_stage = "local_tracking";
       update->progress = static_cast<float>(s);
-      std::copy_n(tracking.data(),6,update->tip_error.begin());
+      std::copy_n(tracking.data(), 6, update->tip_error.begin());
       pending.handle->publish_feedback(update);
-      if (s >= 1.0-1e-9 && within(poseError(path.atProgress(1),measured,axes,pending.pose_activation),
-        pending.tracking_tolerances.tip_goal)) {
-        const auto nominal = global.sample(1,0);
-        planning_scene::PlanningScenePtr current;
-        if (!context_->snapshot(pending.nominal_joints.joint_names,state_timeout_,state_max_age_,current,error,canceled))
-        {return fail(error);}
-        const auto & state = current->getCurrentState();
-        const auto base_error = cartesianTrackingError(nominal.pose,state.getGlobalLinkTransform(base_frame_),Eigen::Matrix3d::Identity());
-        double squared = base_error.head<3>().squaredNorm()/std::pow(prediction_settings_.position_scale,2) +
-          base_error.tail<3>().squaredNorm()/std::pow(prediction_settings_.angle_scale,2);
-        for (size_t i = 0; i < pending.nominal_joints.joint_names.size(); ++i) {
-          squared += std::pow((state.getVariablePosition(pending.nominal_joints.joint_names[i])-nominal.joints(i))/
-            prediction_settings_.angle_scale,2);
-        }
-        if (std::sqrt(squared) <= prediction_settings_.recovery_threshold) {
-          error = "Measured tip and whole body reached global endpoint"; return true;
-        }
-      }
-      if (no_progress > stpik_timeout_) {return fail("No sustained local recovery; global replanning required");}
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  error = "Predictive execution canceled"; return false;
+    };
+  reference.feedback = [&](float s, const std::string & stage, const std::string & message) {
+      feedback(pending.handle, s, stage, message);
+    };
+  return sura_manipulation_actions::executePredictive(
+    {*context_, *moveit_node_, endpoint.checker, predictive_paths_, local_planner_, base_frame_,
+      state_timeout_, state_max_age_, stpik_timeout_, start_joint_tolerance_,
+      base_position_tolerance_, base_orientation_tolerance_},
+    reference, std::move(request_template), last, error);
 }
 
 void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<PendingPlan> & pending)
@@ -846,12 +579,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
     }
     if (canceled()) {throw std::runtime_error("Pose execution canceled");}
     if (!validatePosePending(*pending, error)) {throw std::runtime_error(error);}
-    nav_msgs::msg::Path empty_path;
-    empty_path.header.frame_id = reference_frame_;
-    empty_path.header.stamp = now();
-    local_path_pub_->publish(exploredMarkers(empty_path.header));
-    local_base_path_pub_->publish(empty_path);
-    predicted_path_pub_->publish(empty_path);
+    predictive_paths_.clear(reference_frame_, now());
     if (predictive) {
       success = executePredictive(*pending,last_predictive_reference,error);
     } else {

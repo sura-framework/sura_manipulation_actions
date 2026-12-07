@@ -1,0 +1,61 @@
+#pragma once
+
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+#include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
+#include "sura_manipulation_actions/cartesian_moveit_context.hpp"
+#include "sura_manipulation_actions/facing_progress_reference.hpp"
+#include "sura_manipulation_actions/progress_nominal.hpp"
+
+namespace sura_manipulation_actions
+{
+struct LocalPlannerSettings
+{
+  bool enabled = false;
+  double period = 0.25;
+  msg::LocalPrediction prediction;
+  bool load(rclcpp_lifecycle::LifecycleNode & node, std::string & error);
+};
+
+struct PredictivePaths
+{
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr explored;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr base, predicted, right;
+  void configure(const rclcpp::Node::SharedPtr & node, const std::string & prefix, bool bimanual);
+  void clear(const std::string & frame, const rclcpp::Time & stamp) const;
+};
+
+struct PredictiveExecutionContext
+{
+  const CartesianMoveItContext & moveit;
+  const rclcpp::Node & parameter_node;
+  rclcpp_action::Client<action::CheckCartesianTrajectory>::SharedPtr checker;
+  const PredictivePaths & paths;
+  const LocalPlannerSettings & settings;
+  std::string base_frame;
+  double state_timeout, state_max_age, check_timeout;
+  double joint_tolerance, base_position_tolerance, base_orientation_tolerance;
+};
+
+// Operations on the measured reference. Scheduling and segment acceptance are
+// shared regardless of the controller tasks used to track the reference.
+struct PredictiveReference
+{
+  double initial_progress = 0.0;
+  std::function<rclcpp::Time()> now;
+  std::function<bool()> canceled;
+  std::function<bool(double, ToolPoses &, std::string &)> measure;
+  std::function<double(double, const ToolPoses &)> confirm;
+  std::function<bool(double, double, const ToolPoses &, BaseCoordinates &, std::string &)> track;
+  std::function<bool(double, double, const ToolPoses &)> allows;
+  std::function<bool(const ToolPoses &)> reached_goal;
+  std::function<void(PathPhase, const rclcpp::Time &, msg::RobotNominalReference &)> publish;
+  std::function<void(double, const BaseCoordinates &)> tracking_feedback;
+  std::function<void(float, const std::string &, const std::string &)> feedback;
+};
+
+bool executePredictive(const PredictiveExecutionContext &, const PredictiveReference &,
+  action::CheckCartesianTrajectory::Goal, msg::RobotNominalReference & last, std::string & error);
+}  // namespace sura_manipulation_actions
