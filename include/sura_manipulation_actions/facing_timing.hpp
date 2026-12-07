@@ -8,6 +8,12 @@
 namespace sura_manipulation_actions::facing
 {
 
+// A geometric facing plan only streams a joint transition for a changed posture.
+inline bool requiresJointTransition(double maximum_joint_move)
+{
+  return maximum_joint_move > 1e-8;
+}
+
 // Shared progress watchdog for a streamed nominal target. Time is elapsed seconds.
 class TransitionProgress
 {

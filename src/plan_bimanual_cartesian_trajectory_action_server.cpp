@@ -867,25 +867,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const auto & options = pending->options;
   PrepareAction::Goal goal;
   goal.operation = PrepareAction::Goal::PLAN;
-  goal.task_id = facing_.tasks.front();
-  goal.trajectory.header.frame_id = context_->model()->getModelFrame();
-  goal.facing_path = facing::toMessage(initial.facing_left_goal, initial.facing_right_goal,
-    initial.facing_path, options.facing_ramp);
-  goal.facing_tasks = facing_.checkedTasks();
-  goal.facing_guard_tasks = facing_.guard_tasks;
-  goal.facing_disabled_tasks = facing_.disabled_tasks;
-  goal.facing_motion_limits = {
-    facing_motion_limits_.linear_velocity * options.velocity_scaling,
-    facing_motion_limits_.angular_velocity * options.velocity_scaling,
-    facing_motion_limits_.linear_acceleration * options.acceleration_scaling,
-    facing_motion_limits_.angular_acceleration * options.acceleration_scaling};
-  goal.facing_orientation_fraction = options.facing_orientation_fraction;
-  goal.facing_orientation_phase_distance = pending->goal.facing.orientation_phase_distance;
-  goal.facing_angular_step = options.angular_step;
-  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
-  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
-  goal.goal_time_tolerance = goal_time_tolerance_;
-  facing_tracking_.write(goal);
+  facing::copyCheckSettings(facingCheckGoal(*pending, initial, true), goal);
+  goal.facing_transition_base = facingNominalBasePoint(initial, {});
   scene->getPlanningSceneMsg(goal.scene);
   if (!moveit_node_->get_parameter("robot_description", goal.robot_description) ||
     !moveit_node_->get_parameter("robot_description_semantic", goal.robot_description_semantic))
@@ -949,18 +932,20 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
     to.positions.push_back(position);
     proposed.setVariablePosition(name, position);
   }
-  proposed.update();
   // Preserve a NaN roll request's original measured goal across the joint transition.
   pending->goal.facing.roll = initial.facing_target.roll;
   bimanual_cartesian::PlannedTrajectory plan;
-  if (!bimanual_cartesian::planGeometricFacing(proposed, pending->arm_a, pending->arm_b,
-      pending->goal, options, facing_motion_limits_, plan, error))
-  {return false;}
-  if (largest_move > 1e-8) {
+  if (facing::requiresJointTransition(largest_move)) {
+    proposed.update();
+    if (!bimanual_cartesian::planGeometricFacing(proposed, pending->arm_a, pending->arm_b,
+        pending->goal, options, facing_motion_limits_, plan, error))
+    {return false;}
     pending->transition_start = std::make_shared<moveit::core::RobotState>(measured);
     plan.joint_trajectory.joint_names = names;
     plan.joint_trajectory.header.frame_id = goal.trajectory.header.frame_id;
     plan.joint_trajectory.points.push_back(std::move(to));
+  } else {
+    plan = initial;
   }
   if (pending->use_stpik) {
     bool retryable = false;
@@ -1552,6 +1537,17 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   return true;
 }
 
+trajectory_msgs::msg::MultiDOFJointTrajectoryPoint
+PlanBimanualCartesianTrajectoryActionServer::facingNominalBasePoint(
+  const bimanual_cartesian::PlannedTrajectory & plan,
+  const builtin_interfaces::msg::Duration & time) const
+{
+  const auto pose = relative_reference_frame_ == context_->model()->getModelFrame() ?
+    Eigen::Isometry3d::Identity() : plan.model_from_reference;
+  return baseTrajectoryPoint(
+    baseCoordinates(pose), BaseCoordinates::Zero(), BaseCoordinates::Zero(), time);
+}
+
 bool PlanBimanualCartesianTrajectoryActionServer::wholeBodyNominal(
   const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
   trajectory_msgs::msg::JointTrajectory & joints,
@@ -1565,21 +1561,50 @@ bool PlanBimanualCartesianTrajectoryActionServer::wholeBodyNominal(
     WholeBodyNominal check;
     return check.init(joints, base, error);
   }
-  // The message needs a base pose; the mask makes the controller ignore it.
-  Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
-  if (relative_reference_frame_ != model->getModelFrame()) {
-    pose = plan.model_from_reference;
-  }
-  const auto coordinates = baseCoordinates(pose);
   base = trajectory_msgs::msg::MultiDOFJointTrajectory();
   base.header.frame_id = model->getModelFrame();
   base.joint_names = {"floating_base"};
   for (const auto & point : joints.points) {
-    base.points.push_back(baseTrajectoryPoint(
-      coordinates, BaseCoordinates::Zero(), BaseCoordinates::Zero(), point.time_from_start));
+    base.points.push_back(facingNominalBasePoint(plan, point.time_from_start));
   }
   WholeBodyNominal check;
   return check.init(joints, base, error);
+}
+
+CheckAction::Goal PlanBimanualCartesianTrajectoryActionServer::facingCheckGoal(
+  const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+  bool simulate_tasks_enabled) const
+{
+  CheckAction::Goal goal;
+  goal.trajectory.header.frame_id = context_->model()->getModelFrame();
+  goal.task_id = facing_.tasks.front();
+  goal.facing_tasks = facing_.checkedTasks();
+  goal.facing_guard_tasks = facing_.guard_tasks;
+  goal.simulate_tasks_enabled = simulate_tasks_enabled;
+  if (simulate_tasks_enabled) {goal.facing_disabled_tasks = facing_.disabled_tasks;}
+  auto ramp = pending.options.facing_ramp;
+  ramp.start_progress = plan.repositioning_end_progress;
+  goal.facing_path = facing::toMessage(plan.facing_left_goal,
+    plan.facing_right_goal, plan.facing_path, ramp);
+  if (plan.facing_timing) {
+    goal.facing_timing = plan.facing_timing->phases();
+  }
+  goal.tolerance_orientation.w = 1.0;
+  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
+  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
+  goal.goal_time_tolerance = goal_time_tolerance_;
+  facing_tracking_.write(goal);
+  goal.transition_joint_tolerance = transition_joint_tolerance_;
+  goal.transition_timeout = transition_timeout_;
+  goal.facing_motion_limits = {
+    facing_motion_limits_.linear_velocity * pending.options.velocity_scaling,
+    facing_motion_limits_.angular_velocity * pending.options.velocity_scaling,
+    facing_motion_limits_.linear_acceleration * pending.options.acceleration_scaling,
+    facing_motion_limits_.angular_acceleration * pending.options.acceleration_scaling};
+  goal.facing_orientation_fraction = pending.options.facing_orientation_fraction;
+  goal.facing_orientation_phase_distance = pending.goal.facing.orientation_phase_distance;
+  goal.facing_angular_step = pending.options.angular_step;
+  return goal;
 }
 
 bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
@@ -1607,40 +1632,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  CheckAction::Goal goal;
-  goal.trajectory.header.frame_id = context_->model()->getModelFrame();
-  goal.task_id = facing_.tasks.front();
-  goal.facing_tasks = facing_.checkedTasks();
-  goal.facing_guard_tasks = facing_.guard_tasks;
-  goal.simulate_tasks_enabled = simulate_tasks_enabled;
-  if (simulate_tasks_enabled) {goal.facing_disabled_tasks = facing_.disabled_tasks;}
-  auto ramp = pending->options.facing_ramp;
-  ramp.start_progress = plan.repositioning_end_progress;
-  goal.facing_path = facing::toMessage(plan.facing_left_goal,
-    plan.facing_right_goal, plan.facing_path, ramp);
-  if (plan.facing_timing) {
-    goal.facing_timing = plan.facing_timing->phases();
-  }
+  auto goal = facingCheckGoal(*pending, plan, simulate_tasks_enabled);
   if (!plan.joint_trajectory.points.empty()) {
     if (!wholeBodyNominal(*pending, plan, goal.nominal_joints, goal.nominal_base, error)) {return false;}
     if (!plan.facing_timing) {goal.nominal_progress = plan.progress_values;}
     goal.nominal_activation = armsOnlyMask(goal.nominal_joints.joint_names.size());
   }
-  goal.tolerance_orientation.w = 1.0;
-  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
-  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
-  goal.goal_time_tolerance = goal_time_tolerance_;
-  facing_tracking_.write(goal);
-  goal.transition_joint_tolerance = transition_joint_tolerance_;
-  goal.transition_timeout = transition_timeout_;
-  goal.facing_motion_limits = {
-    facing_motion_limits_.linear_velocity * pending->options.velocity_scaling,
-    facing_motion_limits_.angular_velocity * pending->options.velocity_scaling,
-    facing_motion_limits_.linear_acceleration * pending->options.acceleration_scaling,
-    facing_motion_limits_.angular_acceleration * pending->options.acceleration_scaling};
-  goal.facing_orientation_fraction = pending->options.facing_orientation_fraction;
-  goal.facing_orientation_phase_distance = pending->goal.facing.orientation_phase_distance;
-  goal.facing_angular_step = pending->options.angular_step;
   goal.validation_id = validation_id;
   try {
     auto accepted = facing_.checker->async_send_goal(goal);

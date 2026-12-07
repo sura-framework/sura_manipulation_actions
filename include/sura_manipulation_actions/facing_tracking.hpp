@@ -111,6 +111,11 @@ public:
     return std::nullopt;
   }
 
+  Vector6 pathBands(const Rows & rows, double progress) const
+  {
+    return ramp_.apply(path_tolerance_, rows.distance + rows.error(5), progress, 5);
+  }
+
   TrackingResult check(const Rows & rows, double progress, bool roll_gate_open, double elapsed,
     bool path_ended)
   {
@@ -124,8 +129,7 @@ public:
       }
     }
 
-    const double target_distance = rows.distance + rows.error(5);
-    auto path = ramp_.apply(path_tolerance_, target_distance, progress, 5);
+    auto path = pathBands(rows, progress);
     // Roll acceptance: band + margin for a set-based roll, else its tolerance.
     const double roll_band = roll_band_.value_or(path(4));
     path(4) = roll_band_ ? *roll_band_ + parameters_.roll_band_margin : path(4);

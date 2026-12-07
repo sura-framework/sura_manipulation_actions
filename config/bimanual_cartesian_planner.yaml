@@ -114,4 +114,5 @@
     # STPIK tolerances per row: left pointing (2), right pointing (2), roll, distance.
     execution.facing_path_tolerance: [0.2, 0.2, 0.2, 0.2, 0.2, 0.05]
     execution.facing_goal_tolerance: [0.05, 0.05, 0.05, 0.05, 0.1, 0.03]
+    facing.prepare_timeout: 180.0  # controller posture or nominal planning wait [s]
     facing.offset_replan_tolerance: [0.02, 0.2094]  # [m, rad] 2 cm, 12 deg

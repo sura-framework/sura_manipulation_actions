@@ -28,10 +28,14 @@ string robot_description_semantic
 bool full_trajectory false
 # End-effectors facing (non-empty points, PLAN only). task_id is the geometry
 # reference follower. Tolerances follow [left pointing(2), right pointing(2), roll, distance].
-# Full-trajectory mode uses the supplied geometric phase timing. Initial-posture
-# mode rebuilds the geometric path from each candidate using the settings below.
+# Geometric path and phase timing from the planner. Initial-posture mode uses the
+# transition settings below when checking a candidate that moves the arms.
 FacingPath facing_path
 FacingPhaseTiming[] facing_timing
+float64 transition_joint_tolerance 0.02
+float64 transition_timeout 20.0
+# Planner's time-zero base point for the arms-only robot_nominal transition.
+trajectory_msgs/MultiDOFJointTrajectoryPoint facing_transition_base
 # Scaled linear/angular velocity, then linear/angular acceleration.
 float64[4] facing_motion_limits
 float64 facing_orientation_fraction

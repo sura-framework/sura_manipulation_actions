@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sura_manipulation_actions/facing_geometry.hpp"
+#include "sura_manipulation_actions/facing_tracking.hpp"
 #include "sura_manipulation_actions/msg/facing_path.hpp"
 #include "sura_manipulation_actions/msg/facing_reference.hpp"
 
@@ -68,6 +69,30 @@ inline bool fromMessage(
     knots.push_back(knot);
   }
   return path.init(std::move(knots), error);
+}
+
+// Settings shared by the facing check and the initial-posture preparation action.
+template<typename Source, typename Destination>
+void copyCheckSettings(const Source & source, Destination & destination)
+{
+  destination.trajectory.header.frame_id = source.trajectory.header.frame_id;
+  destination.task_id = source.task_id;
+  destination.tolerance_orientation = source.tolerance_orientation;
+  destination.path_tolerance = source.path_tolerance;
+  destination.goal_tolerance = source.goal_tolerance;
+  destination.goal_time_tolerance = source.goal_time_tolerance;
+  TrackingParameters::fromGoal(source).write(destination);
+  destination.facing_path = source.facing_path;
+  destination.facing_timing = source.facing_timing;
+  destination.facing_tasks = source.facing_tasks;
+  destination.facing_guard_tasks = source.facing_guard_tasks;
+  destination.facing_disabled_tasks = source.facing_disabled_tasks;
+  destination.transition_joint_tolerance = source.transition_joint_tolerance;
+  destination.transition_timeout = source.transition_timeout;
+  destination.facing_motion_limits = source.facing_motion_limits;
+  destination.facing_orientation_fraction = source.facing_orientation_fraction;
+  destination.facing_orientation_phase_distance = source.facing_orientation_phase_distance;
+  destination.facing_angular_step = source.facing_angular_step;
 }
 
 // Reference at a progress value; progress_rate (ds/dt) turns path derivatives into feedforward.

@@ -1345,16 +1345,25 @@ TEST_F(InitialPostureActionServerTest, PreparesFromTheMeasuredPathAndStreamsFrom
     EXPECT_DOUBLE_EQ(preparation.distance_drift_limit, 0.12);
     EXPECT_GT(preparation.facing_motion_limits[0], 0.0);
     ASSERT_FALSE(preparation.facing_path.points.empty());
+    ASSERT_FALSE(preparation.facing_timing.empty());
     EXPECT_NEAR(preparation.facing_path.points.front().distance, 1.97, 1e-9);
     EXPECT_DOUBLE_EQ(preparation.facing_path.points.back().distance, request.distance);
     ASSERT_EQ(checked_.size(), 1U);
     const auto & check = checked_.front();
     EXPECT_TRUE(check.simulate_tasks_enabled);
+    EXPECT_EQ(preparation.path_tolerance, check.path_tolerance);
+    EXPECT_EQ(preparation.goal_tolerance, check.goal_tolerance);
+    EXPECT_EQ(preparation.facing_motion_limits, check.facing_motion_limits);
+    EXPECT_DOUBLE_EQ(preparation.transition_joint_tolerance, check.transition_joint_tolerance);
+    EXPECT_DOUBLE_EQ(preparation.transition_timeout, check.transition_timeout);
+    EXPECT_DOUBLE_EQ(preparation.facing_path.ramp_start_progress, check.facing_path.ramp_start_progress);
     EXPECT_EQ(check.facing_tasks, checkedFacingIds());
     EXPECT_EQ(check.facing_guard_tasks, guard_ids_);
     EXPECT_EQ(check.nominal_activation,
       (std::vector<bool>{false, false, false, false, false, false, true, true}));
     ASSERT_EQ(check.nominal_joints.points.size(), 1U);
+    ASSERT_EQ(check.nominal_base.points.size(), 1U);
+    EXPECT_EQ(preparation.facing_transition_base, check.nominal_base.points.front());
     EXPECT_EQ(published_.points, check.nominal_joints.points);
     EXPECT_NEAR(check.nominal_joints.points.back().positions.front(), 0.34, 1e-8);
     EXPECT_TRUE(check.nominal_progress.empty());

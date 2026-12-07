@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "builtin_interfaces/msg/duration.hpp"
 #include "controller_manager_msgs/srv/list_controllers.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "rcl_interfaces/srv/get_parameters.hpp"
@@ -18,6 +19,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "trajectory_msgs/msg/multi_dof_joint_trajectory_point.hpp"
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 #include "sura_manipulation_actions/action/prepare_cartesian_posture.hpp"
 #include "sura_manipulation_actions/action/plan_bimanual_cartesian_trajectory.hpp"
@@ -157,11 +159,18 @@ private:
     std::size_t task_index = 0) const;
   bool facingOffsetsReady(const PendingPlan & pending, std::string & error);
   bool facingTasksReady(const PendingPlan & pending, std::string & error);
+  // Base point carried by the arms-only nominal, in the model frame.
+  trajectory_msgs::msg::MultiDOFJointTrajectoryPoint facingNominalBasePoint(
+    const bimanual_cartesian::PlannedTrajectory & plan,
+    const builtin_interfaces::msg::Duration & time) const;
   // Planned joints plus the constant measured base, as streamed to robot_nominal.
   bool wholeBodyNominal(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     trajectory_msgs::msg::JointTrajectory & joints,
     trajectory_msgs::msg::MultiDOFJointTrajectory & base, std::string & error) const;
+  action::CheckCartesianTrajectory::Goal facingCheckGoal(
+    const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    bool simulate_tasks_enabled) const;
   bool checkFacingStpik(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     bool & retryable, std::string & error,
@@ -197,7 +206,7 @@ private:
   double goal_time_tolerance_{0.5};
   facing::TrackingParameters facing_tracking_;
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
-  double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};
+  double facing_prepare_timeout_{180.0}, facing_offset_max_age_{0.5};
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
   double posture_stpik_budget_{60.0};
