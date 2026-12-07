@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <type_traits>
@@ -149,13 +150,33 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
   settings.angle_scale = parameter<double>(*this, "local_planner.angle_scale", settings.angle_scale);
   settings.recovery_threshold = parameter<double>(*this, "local_planner.recovery_threshold", settings.recovery_threshold);
   settings.improvement = parameter<double>(*this, "local_planner.improvement", settings.improvement);
-  const auto weights = parameter<std::vector<double>>(*this, "local_planner.weights",
-    std::vector<double>(settings.weights.begin(), settings.weights.end()));
-  if (weights.size() != settings.weights.size() ||
-    std::any_of(weights.begin(),weights.end(),[](double w){return !std::isfinite(w) || w < 0;})) {
-    error = "local_planner.weights requires six finite nonnegative weights"; return false;
+  settings.strategies = parameter<std::vector<std::string>>(*this, "local_planner.strategies",
+    settings.strategies);
+  settings.adaptive = parameter<bool>(*this, "local_planner.adaptive", settings.adaptive);
+  settings.posture_offsets = parameter<std::vector<double>>(*this, "local_planner.posture_offsets",
+    settings.posture_offsets);
+  for (const auto & entry : {
+      std::make_pair("random_count", &settings.random_count),
+      std::make_pair("random_seed", &settings.random_seed),
+      std::make_pair("combination_count", &settings.combination_count),
+      std::make_pair("svd_count", &settings.svd_count),
+      std::make_pair("rejoin_periods", &settings.rejoin_periods)})
+  {
+    const auto value = parameter<int64_t>(*this, std::string("local_planner.") + entry.first,
+      *entry.second);
+    if (value < 0 || value > std::numeric_limits<uint32_t>::max()) {
+      error = std::string("local_planner.") + entry.first + " requires an unsigned 32-bit integer";
+      return false;
+    }
+    *entry.second = static_cast<uint32_t>(value);
   }
-  std::copy(weights.begin(),weights.end(),settings.weights.begin());
+  settings.weights = parameter<std::vector<double>>(*this, "local_planner.weights", settings.weights);
+  if ((settings.weights.size() != 6 && settings.weights.size() != 8) ||
+    std::any_of(settings.weights.begin(), settings.weights.end(),
+      [](double w) {return !std::isfinite(w) || w < 0;}))
+  {
+    error = "local_planner.weights requires six or eight finite nonnegative weights"; return false;
+  }
   stpik_timeout_ = parameter<double>(*this, "pose.stpik_timeout", 35.0);
   pose_offset_max_age_ = parameter<double>(*this, "pose.offset_max_age", 0.5);
   const std::vector<double> positive{prediction_period_, pose_offset_max_age_, planning_time_, cartesian_step_, state_timeout_, state_max_age_,

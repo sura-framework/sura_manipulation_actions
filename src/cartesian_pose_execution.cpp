@@ -634,13 +634,33 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
             Eigen::Quaterniond(first.pose.rotation()).angularDistance(Eigen::Quaterniond(q.w,q.x,q.y,q.z)) <= base_orientation_tolerance_;
         }
         std::ostringstream log;
-        log << "requested=" << reply.requested << " confirmed=" << confirmed << " cost=" << report.segment_cost
+        log << "selected_strategy=" << report.selected_strategy << " rho=[";
+        for (size_t i = 0; i < report.rho.size(); ++i) {
+          if (i) {log << ',';}
+          log << report.rho[i];
+        }
+        log << "] sigma_min=";
+        if (report.projected_singular_values.empty()) {log << "unavailable";}
+        else {log << report.projected_singular_values.back();}
+        log << " requested=" << reply.requested << " confirmed=" << confirmed << " cost=" << report.segment_cost
             << " incumbent=" << report.continuation_cost << " rank=" << report.hierarchy_rank
             << " configuration_error=" << report.configuration_error << " clearance=" << report.minimum_clearance
             << " candidates=" << report.candidates << " compute_s=" << report.compute_seconds << " constraints=";
         for (const auto & id : report.active_constraints) {log << id << ',';}
-        bool accepted = continuous && (boundary || improvement);
+        auto & history = request_template.prediction;
+        const bool switching = history.rejoin_periods > 0 && !history.incumbent_strategy.empty() &&
+          history.incumbent_strategy != "nominal";
+        const bool rejoining = switching && report.rejoin_streak >= history.rejoin_periods;
+        const bool hysteresis_preference = switching &&
+          (rejoining ? report.selected_strategy == "nominal" : report.selected_strategy != "nominal");
+        history.rejoin_streak = report.rejoin_streak;
+        const bool accepted = continuous && (boundary || improvement || hysteresis_preference);
         if (accepted) {
+          history.strategy_names = report.strategy_names;
+          history.strategy_successes = report.strategy_successes;
+          if (!switching || rejoining || report.selected_strategy != "nominal") {
+            history.incumbent_strategy = report.selected_strategy;
+          }
           active = report.segment; sampler = std::move(candidate); local = 0;
           nav_msgs::msg::Path base_path;
           base_path.header.frame_id = reference_frame_;
@@ -663,6 +683,7 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
         feedback(pending.handle,static_cast<float>(s),accepted ? "local_segment_accepted" : "local_segment_retained",log.str());
         if (boundary && reply.at_boundary && !continuous) {return fail("Local segment cannot reconnect continuously");}
       } else {
+        request_template.prediction.rejoin_streak = 0;
         if ((reply.at_boundary && boundary) || reply.reason.find("STALE_SCENE") == 0 ||
           reply.reason.find("NO_LOCAL_CONTINUATION") == 0) {return fail(reply.reason);}
         // A validated prefix may finish while a prediction based on an older

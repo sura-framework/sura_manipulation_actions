@@ -87,6 +87,19 @@ uint32 candidates
 PredictionSample[] trace
 LocalCandidatePath[] explored_paths
 float64 compute_seconds
+string selected_strategy
+# Captured-state projection ratios and corresponding clamped progress values.
+float64[] rho
+float64[] rho_progress
+# Descending singular values of the scaled blocking Jacobian in the prefix null space.
+float64[] projected_singular_values
+uint32 null_space_dimension
+uint32 prefix_rank
+string blocking_task
+string blocking_reason
+string[] strategy_names
+uint32[] strategy_successes
+uint32 rejoin_streak
 ---
 
 float32 progress
