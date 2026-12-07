@@ -106,12 +106,12 @@
     # Goal tolerance_ramp: pointing and roll tolerances are multiplied by up to 1 + 99 * ramp
     # at the near distance [m], falling linearly to 1 at the far distance.
     planning.facing_ramp_near_distance: 0.03
-    planning.facing_ramp_far_distance: 0.3
+    planning.facing_ramp_far_distance: 0.5
     # Absolute ceiling [rad] of the relaxed tolerances.
     planning.facing_ramp_max_tolerance: 0.5
     # Last progress share where the relaxation fades out; 0 keeps it up to the end.
     planning.facing_ramp_final_window: 0.1
     # STPIK tolerances per row: left pointing (2), right pointing (2), roll, distance.
-    execution.facing_path_tolerance: [0.1, 0.1, 0.1, 0.1, 0.15, 0.02]
+    execution.facing_path_tolerance: [0.2, 0.2, 0.2, 0.2, 0.2, 0.05]
     execution.facing_goal_tolerance: [0.05, 0.05, 0.05, 0.05, 0.1, 0.03]
     facing.offset_replan_tolerance: [0.02, 0.2094]  # [m, rad] 2 cm, 12 deg
