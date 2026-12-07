@@ -1533,6 +1533,30 @@ TEST_F(InitialPostureActionServerTest, NominalTransitionTimeoutLeavesFollowersDi
   EXPECT_EQ(transition_events_, (std::vector<std::string>{"disable", "nominal", "disable"}));
 }
 
+TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresFacingStpikAndTheOptimizedNominal)
+{
+  auto request = goal();
+  EXPECT_FALSE(request.use_predictive_local_planner);
+  request.use_predictive_local_planner = true;
+  request.execution_backend = "facing";
+  EXPECT_FALSE(sendGoal(request));
+
+  request.optimize_trajectory_nominal = true;
+  request.use_stpik = false;
+  EXPECT_FALSE(sendGoal(request));
+
+  request.use_stpik = true;
+  for (const auto * backend : {"controller", "task"}) {
+    request.execution_backend = backend;
+    EXPECT_FALSE(sendGoal(request));
+  }
+
+  request.execution_backend = "facing";
+  const auto valid = sendGoal(request);
+  ASSERT_TRUE(valid);
+  client_->async_cancel_goal(valid);
+}
+
 TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointSchedule)
 {
   auto invalid = goal();

@@ -92,11 +92,10 @@ def _setup(context):
             continue
         config = settings.planner_config(arg(config_arg) or settings.config_path(config_name))
         config.update(common)
-        if flag == "launch_cartesian":
-            if enabled("predictive_local_planner"):
-                config["local_planner.enabled"] = True
-            if tip_offset:
-                config["local_planner.require_tip_offset"] = True
+        if enabled("predictive_local_planner"):
+            config["local_planner.enabled"] = True
+        if flag == "launch_cartesian" and tip_offset:
+            config["local_planner.require_tip_offset"] = True
         config["planning.default_planning_time"] = float(arg("default_planning_time"))
         config["execution.controller_wait_timeout"] = float(arg("controller_wait_timeout"))
         config["execution.feedback_rate"] = float(arg("execution_feedback_rate"))

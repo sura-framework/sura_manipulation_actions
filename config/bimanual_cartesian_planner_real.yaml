@@ -1,6 +1,28 @@
 # Real CIRTESUB: B-E limits match task_priority_controller on Alpha.
 /**:
   ros__parameters:
+    local_planner.enabled: false
+    local_planner.explore: true
+    local_planner.progress_rate_scale: 1.0
+    local_planner.period: 0.25
+    local_planner.horizon: 0.5
+    local_planner.budget: 1.0
+    local_planner.retreat_window: 0.05
+    local_planner.gain: 0.5
+    local_planner.amplitude: 0.2
+    local_planner.position_scale: 0.1
+    local_planner.angle_scale: 0.5
+    local_planner.recovery_threshold: 0.15
+    local_planner.improvement: 0.02
+    local_planner.strategies: [nominal, physical_progress, axis]
+    local_planner.adaptive: false
+    local_planner.posture_offsets: [0.05, 0.1, 0.2]
+    local_planner.random_count: 8
+    local_planner.random_seed: 0
+    local_planner.combination_count: 8
+    local_planner.svd_count: 4
+    local_planner.rejoin_periods: 0
+    local_planner.weights: [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
     robot_namespace: cirtesub
     relative_reference_frame: ${robot_namespace}/base_link
     execution_backend: controller

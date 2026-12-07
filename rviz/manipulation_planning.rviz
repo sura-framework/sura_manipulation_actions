@@ -67,6 +67,14 @@ Visualization Manager:
       Value: /cirtesub/manipulation/local_predicted_path
       Durability Policy: Transient Local
     Value: true
+  - Class: rviz_default_plugins/Path
+    Color: 105; 218; 237
+    Enabled: true
+    Name: Accepted right tool path
+    Topic:
+      Value: /cirtesub/manipulation/local_predicted_right_path
+      Durability Policy: Transient Local
+    Value: true
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48

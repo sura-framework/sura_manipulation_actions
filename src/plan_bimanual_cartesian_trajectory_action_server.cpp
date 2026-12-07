@@ -112,6 +112,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   start_prismatic_tolerance_ = parameter<double>(*this, "execution.start_prismatic_tolerance", 0.0001);
   base_position_tolerance_ = parameter<double>(*this, "execution.base_position_tolerance", 0.005);
   base_orientation_tolerance_ = parameter<double>(*this, "execution.base_orientation_tolerance", 0.01);
+  if (!local_planner_.load(*this, error)) {return false;}
+  if (!std::isfinite(local_planner_.period) || local_planner_.period <= 0.0) {
+    error = "local_planner.period must be finite and positive"; return false;
+  }
   const std::vector<double> positive{planning_time_, cartesian_step_, state_timeout_, state_max_age_,
     start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_};
   if (std::any_of(positive.begin(), positive.end(), [](double value) {return !std::isfinite(value) || value <= 0.0;})) {
@@ -462,6 +466,7 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
       }
     }
     if (fixed_frame_.empty()) {fixed_frame_ = model->getModelFrame();}
+    predictive_paths_.configure(moveit_node_, topic("manipulation"), true);
     visualization_ = std::make_unique<CartesianTrajectoryVisualization>(
       moveit_node_, topic("bimanual_planner"), topic("manipulation"), fixed_frame_,
       parameter<bool>(*this, "visualization.publish_paths", true),
@@ -569,6 +574,14 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
     error = "execution_backend must be empty, controller, task or facing"; return false;
   }
   pending.optimized = goal.optimize_trajectory_nominal;
+  pending.use_predictive_local_planner =
+    goal.use_predictive_local_planner || (local_planner_.enabled && pending.optimized);
+  if (pending.use_predictive_local_planner &&
+    (pending.backend != "facing" || !goal.use_stpik || !pending.optimized))
+  {
+    error = "Predictive local planning requires the facing backend, use_stpik and optimize_trajectory_nominal";
+    return false;
+  }
   pending.optimize_initial_posture = goal.optimize_initial_posture;
   if (pending.optimize_initial_posture && (pending.backend != "facing" || !goal.use_stpik)) {
     error = "Initial posture optimization requires the facing backend and STPIK"; return false;
@@ -1079,6 +1092,13 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   if (check.frame() != model->getModelFrame() ||
     result->nominal_progress.size() != result->nominal_joints.points.size())
   {error = "Nominal trajectory frame or progress does not match the plan"; return false;}
+  if (pending->use_predictive_local_planner) {
+    ProgressNominal progress;
+    if (!progress.init(result->nominal_joints, result->nominal_base, result->nominal_progress, error, true)) {
+      error = "Invalid geometric progress from the controller: " + error;
+      return false;
+    }
+  }
   auto arm_joints = pending->arm_a.joint_names;
   arm_joints.insert(arm_joints.end(), pending->arm_b.joint_names.begin(), pending->arm_b.joint_names.end());
   const auto & nominal_joints = result->nominal_joints.joint_names;
@@ -1582,6 +1602,44 @@ bool PlanBimanualCartesianTrajectoryActionServer::wholeBodyNominal(
   return check.init(joints, base, error);
 }
 
+bool PlanBimanualCartesianTrajectoryActionServer::facingCheckGoal(
+  const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+  CheckAction::Goal & goal, std::string & error) const
+{
+  goal.trajectory.header.frame_id = context_->model()->getModelFrame();
+  goal.task_id = facing_.tasks.front();
+  goal.facing_tasks = facing_.checkedTasks();
+  goal.facing_guard_tasks = facing_.guard_tasks;
+  auto ramp = pending.options.facing_ramp;
+  ramp.start_progress = plan.repositioning_end_progress;
+  goal.facing_path = facing::toMessage(plan.facing_left_goal,
+    plan.facing_right_goal, plan.facing_path, ramp);
+  if (plan.facing_timing) {
+    goal.facing_timing = plan.facing_timing->phases();
+  }
+  if (!plan.joint_trajectory.points.empty()) {
+    if (!wholeBodyNominal(pending, plan, goal.nominal_joints, goal.nominal_base, error)) {return false;}
+    if (!plan.facing_timing) {goal.nominal_progress = plan.progress_values;}
+    goal.nominal_activation = armsOnlyMask(goal.nominal_joints.joint_names.size());
+  }
+  goal.tolerance_orientation.w = 1.0;
+  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
+  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
+  goal.goal_time_tolerance = goal_time_tolerance_;
+  facing_tracking_.write(goal);
+  goal.transition_joint_tolerance = transition_joint_tolerance_;
+  goal.transition_timeout = transition_timeout_;
+  goal.facing_motion_limits = {
+    facing_motion_limits_.linear_velocity * pending.options.velocity_scaling,
+    facing_motion_limits_.angular_velocity * pending.options.velocity_scaling,
+    facing_motion_limits_.linear_acceleration * pending.options.acceleration_scaling,
+    facing_motion_limits_.angular_acceleration * pending.options.acceleration_scaling};
+  goal.facing_orientation_fraction = pending.options.facing_orientation_fraction;
+  goal.facing_orientation_phase_distance = pending.goal.facing.orientation_phase_distance;
+  goal.facing_angular_step = pending.options.angular_step;
+  return true;
+}
+
 bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
   bool & retryable, std::string & error,
@@ -1608,39 +1666,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   CheckAction::Goal goal;
-  goal.trajectory.header.frame_id = context_->model()->getModelFrame();
-  goal.task_id = facing_.tasks.front();
-  goal.facing_tasks = facing_.checkedTasks();
-  goal.facing_guard_tasks = facing_.guard_tasks;
+  if (!facingCheckGoal(*pending, plan, goal, error)) {return false;}
   goal.simulate_tasks_enabled = simulate_tasks_enabled;
   if (simulate_tasks_enabled) {goal.facing_disabled_tasks = facing_.disabled_tasks;}
-  auto ramp = pending->options.facing_ramp;
-  ramp.start_progress = plan.repositioning_end_progress;
-  goal.facing_path = facing::toMessage(plan.facing_left_goal,
-    plan.facing_right_goal, plan.facing_path, ramp);
-  if (plan.facing_timing) {
-    goal.facing_timing = plan.facing_timing->phases();
-  }
-  if (!plan.joint_trajectory.points.empty()) {
-    if (!wholeBodyNominal(*pending, plan, goal.nominal_joints, goal.nominal_base, error)) {return false;}
-    if (!plan.facing_timing) {goal.nominal_progress = plan.progress_values;}
-    goal.nominal_activation = armsOnlyMask(goal.nominal_joints.joint_names.size());
-  }
-  goal.tolerance_orientation.w = 1.0;
-  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
-  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
-  goal.goal_time_tolerance = goal_time_tolerance_;
-  facing_tracking_.write(goal);
-  goal.transition_joint_tolerance = transition_joint_tolerance_;
-  goal.transition_timeout = transition_timeout_;
-  goal.facing_motion_limits = {
-    facing_motion_limits_.linear_velocity * pending->options.velocity_scaling,
-    facing_motion_limits_.angular_velocity * pending->options.velocity_scaling,
-    facing_motion_limits_.linear_acceleration * pending->options.acceleration_scaling,
-    facing_motion_limits_.angular_acceleration * pending->options.acceleration_scaling};
-  goal.facing_orientation_fraction = pending->options.facing_orientation_fraction;
-  goal.facing_orientation_phase_distance = pending->goal.facing.orientation_phase_distance;
-  goal.facing_angular_step = pending->options.angular_step;
   goal.validation_id = validation_id;
   try {
     auto accepted = facing_.checker->async_send_goal(goal);
@@ -1907,7 +1935,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
   auto left = pending->arm_a;
   auto right = pending->arm_b;
   // Facing errors of the measured arms against the reference at one progress value.
-  const auto measure = [&](double s, facing::Rows & rows) {
+  const auto measure = [&](double s, facing::Rows & rows, ToolPoses * measured = nullptr) {
       if ((left.tip_offset && !readFacingOffset(0, left.tip_offset, error)) ||
         (right.tip_offset && !readFacingOffset(1, right.tip_offset, error))) {return false;}
       moveit::core::RobotState state(model);
@@ -1952,6 +1980,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       a = left.controlledPose(state);
       b = right.controlledPose(state);
       rows = evaluate();
+      if (measured) {*measured = {a, b};}
       if (roll) {
         if (roll->task_index == 0) {
           roll->gate.update(rows);
@@ -1962,6 +1991,85 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       }
       return true;
     };
+  if (pending->use_predictive_local_planner) {
+    CheckAction::Goal goal;
+    if (!facingCheckGoal(*pending, plan, goal, error)) {return false;}
+    goal.prediction.global_progress = goal.nominal_progress;
+    facing::ProgressGeometry geometry;
+    if (!geometry.init(goal, pending->options.facing_min_distance,
+        roll ? roll->band : std::nullopt, 0.0, error)) {return false;}
+    const auto frame = goal.trajectory.header.frame_id;
+    predictive_paths_.clear(frame, now());
+    double last_progress = plan.progress_values.front();
+    auto local_tracking = geometry.tracking(duration + goal_time_tolerance_);
+    PredictiveReference reference;
+    reference.initial_progress = last_progress;
+    reference.now = [this] {return now();};
+    reference.canceled = canceled;
+    facing::Rows measured_rows;
+    reference.measure = [&](double s, ToolPoses & measured, std::string &) {
+        return measure(s, measured_rows, &measured);
+      };
+    reference.confirm = [&](double s, const ToolPoses & measured) {
+        return geometry.measuredProgress(s, measured);
+      };
+    reference.track = [&](double s, double elapsed, const ToolPoses &,
+        BaseCoordinates & tracking, std::string & reason) {
+        tracking = measured_rows.error;
+        const auto result = local_tracking.check(measured_rows, s, !roll || roll->gate.open, elapsed, false);
+        if (!result.failure) {return true;}
+        reason = std::string(result.failure->code) + " " + result.failure->message();
+        return false;
+      };
+    reference.allows = [&](double s, double confirmed, const ToolPoses &) {
+        return geometry.withinLead(s, confirmed);
+      };
+    reference.reached_goal = [&](const ToolPoses & measured) {return geometry.reachedGoal(measured);};
+    reference.publish = [&](PathPhase phase, const rclcpp::Time & stamp, msg::RobotNominalReference & joints) {
+        last_progress = phase.s;
+        auto target = geometry.command(phase.s, phase.rate);
+        target.header.frame_id = frame;
+        target.header.stamp = stamp;
+        for (const auto & publisher : facing_.references) {publisher->publish(target);}
+        if (!joints.positions.empty()) {
+          joints.header.stamp = stamp;
+          joints.activation = mask;
+          facing_.nominal->publish(joints);
+        }
+      };
+    reference.tracking_feedback = [&](double s, const BaseCoordinates & tracking) {
+        auto output = std::make_shared<Action::Feedback>();
+        output->progress = static_cast<float>(s);
+        output->current_stage = "local_tracking";
+        std::copy_n(tracking.data(), 6, output->facing_error.begin());
+        pending->handle->publish_feedback(output);
+      };
+    reference.feedback = [&](float s, const std::string & stage, const std::string & message) {
+        feedback(pending->handle, s, stage, message);
+      };
+
+    if (canceled()) {error = "Facing execution canceled"; return false;}
+    msg::RobotNominalReference last;
+    bool success = false;
+    try {
+      // Install the initial facing target at rest while the first segment is checked.
+      reference.publish({last_progress, 0.0}, now(), last);
+      success = executePredictive(
+        {*context_, *moveit_node_, facing_.checker, predictive_paths_, local_planner_,
+          model->getRootLinkName(), state_timeout_, state_max_age_, stpik_timeout_, start_joint_tolerance_,
+          base_position_tolerance_, base_orientation_tolerance_},
+        reference, std::move(goal), last, error);
+    } catch (const std::exception & exception) {error = exception.what();}
+    try {
+      last.velocities.assign(last.positions.size(), 0.0);
+      last.base_twist = geometry_msgs::msg::Twist();
+      reference.publish({last_progress, 0.0}, now(), last);
+    } catch (const std::exception & exception) {
+      success = false;
+      error += "; stopping the references: " + std::string(exception.what());
+    }
+    return success;
+  }
   // All references of one tick share the progress, the stamp and the stop condition.
   const auto publish = [&](double elapsed, const rclcpp::Time & stamp, bool moving) {
       double rate = 0.0;
@@ -2168,6 +2276,7 @@ void PlanBimanualCartesianTrajectoryActionServer::cleanupResources()
   if (context_) {context_->stop();}
   managers_.clear(); clients_group_.reset(); executor_.reset(); visualization_.reset(); context_.reset(); moveit_node_.reset();
   arms_.clear(); pairs_.clear(); facing_ = FacingEndpoint();
+  predictive_paths_ = {};
   planner_options_.tightened_limits.clear(); planner_options_.nominal_positions.clear();
 }
 

@@ -14,12 +14,12 @@ public:
   bool init(
     const trajectory_msgs::msg::JointTrajectory & joints,
     const trajectory_msgs::msg::MultiDOFJointTrajectory & base,
-    const std::vector<double> & progress, std::string & error)
+    const std::vector<double> & progress, std::string & error, bool facing = false)
   {
     WholeBodyNominal source;
     if (!source.init(joints, base, error)) {return false;}
     if (progress.empty() || progress.size() != joints.points.size() || progress.back() != 1.0 ||
-      (progress.front() != 0.0 && progress.front() != 1.0))
+      (!facing && progress.front() != 0.0 && progress.front() != 1.0))
     {error = "Incomplete geometric nominal knots"; return false;}
     std::vector<double> coordinates;
     std::vector<WholeBodyNominalSample> samples;
@@ -34,6 +34,12 @@ public:
         return false;
       }
       if (i && progress[i] == progress[i - 1]) {
+        // A stationary facing phase can settle the arms at constant progress.
+        // Its last configuration defines the geometric nominal of that phase.
+        if (facing) {
+          samples.back() = std::move(knot);
+          continue;
+        }
         if (!knot.pose.isApprox(samples.back().pose, 1e-8) ||
           !knot.joints.isApprox(samples.back().joints, 1e-8))
         {error = "Distinct nominal configurations at identical geometric progress"; return false;}
@@ -41,6 +47,13 @@ public:
       }
       coordinates.push_back(progress[i]);
       samples.push_back(std::move(knot));
+    }
+    if (facing && coordinates.front() > 0.0 && coordinates.front() < 1.0) {
+      // Timing can skip a stationary initial phase. Retreated progress in that
+      // phase holds the first configuration and has zero nominal velocity.
+      auto first = samples.front();
+      coordinates.insert(coordinates.begin(), 0.0);
+      samples.insert(samples.begin(), std::move(first));
     }
     progress_ = std::move(coordinates); knots_ = std::move(samples);
     return true;
