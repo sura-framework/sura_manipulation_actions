@@ -1,6 +1,7 @@
 uint8 PLAN=0
 uint8 APPLY=1
 uint8 operation
+# For a full facing PLAN, optionally start at a previous facing posture proposal.
 uint64 preparation_id
 CartesianPoseTrajectory trajectory
 string task_id
@@ -27,10 +28,10 @@ string robot_description_semantic
 bool full_trajectory false
 # End-effectors facing (non-empty points, PLAN only). task_id is the geometry
 # reference follower. Tolerances follow [left pointing(2), right pointing(2), roll, distance].
-# Full-trajectory mode uses quintic progress over facing_duration. Initial-posture
+# Full-trajectory mode uses the supplied geometric phase timing. Initial-posture
 # mode rebuilds the geometric path from each candidate using the settings below.
 FacingPath facing_path
-float64 facing_duration
+FacingPhaseTiming[] facing_timing
 # Scaled linear/angular velocity, then linear/angular acceleration.
 float64[4] facing_motion_limits
 float64 facing_orientation_fraction
@@ -38,16 +39,10 @@ float64 facing_orientation_phase_distance -1.0
 float64 facing_angular_step 0.05
 string[] facing_tasks
 string[] facing_guard_tasks
-# Optional facing seed: arm joint positions at strictly increasing geometric progress.
-# An empty joint trajectory requests the projection seed.
-trajectory_msgs/JointTrajectory warm_nominal_joints
-float64[] warm_nominal_progress
-# Optional orientation-phase boundary and limits.
-FacingPhases facing_phases
 bool[] nominal_activation
 # Facing planning only simulates the facing hierarchy, whatever the controller has enabled:
-# task_id and robot_nominal are assumed enabled, robot_nominal below task_id, and these
-# tasks disabled. The running controller is not modified.
+# Facing followers, guards and robot_nominal are enabled in the simulation. These
+# other tasks are disabled. The running controller is not modified.
 string[] facing_disabled_tasks
 ---
 bool success

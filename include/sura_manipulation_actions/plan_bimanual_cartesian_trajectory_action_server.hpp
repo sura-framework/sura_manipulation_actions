@@ -89,14 +89,17 @@ private:
     bool optimize_initial_posture{false};
     bool stpik_validated{false};
     uint64_t validation_id{0};
+    uint64_t preparation_id{0};
     CartesianViews simulated_views;
     std::shared_ptr<moveit::core::RobotState> transition_start;
+    std::optional<bimanual_cartesian::PlannedTrajectory> transition_plan;
     std::vector<std::array<bool, 2>> facing_offset_flags;
     std::string initial_posture_summary;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
     bimanual_cartesian::PlannedTrajectory plan;
     CartesianViews views;
     Eigen::Isometry3d fixed_from_model = Eigen::Isometry3d::Identity();
+    std::atomic_bool facing_execution_started{false};
     std::atomic_bool finished{false};
   };
 
@@ -194,7 +197,6 @@ private:
   double goal_time_tolerance_{0.5};
   facing::TrackingParameters facing_tracking_;
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
-  double facing_max_linear_velocity_{0.3}, facing_max_angular_velocity_{1.0};
   double facing_prepare_timeout_{120.0}, facing_offset_max_age_{0.5};
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
