@@ -35,7 +35,8 @@ public:
     const std::string & model_frame, Eigen::Isometry3d & transform, std::string & error) const;
   CartesianViews publish(
     const bimanual_cartesian::PlannedTrajectory & plan,
-    const bimanual_cartesian::Arm & arm_a, const bimanual_cartesian::Arm & arm_b);
+    const bimanual_cartesian::Arm & arm_a, const bimanual_cartesian::Arm & arm_b,
+    const CartesianViews & simulated);
   CartesianViews publishSingleArm(
     const bimanual_cartesian::PlannedTrajectory & plan,
     const bimanual_cartesian::Arm & arm);

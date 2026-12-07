@@ -27,13 +27,20 @@ trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
 # Non-empty points select the facing check: task_id is the geometry reference facing task,
 # facing_timing supplies geometric timing. If a nominal is also supplied, it
-# drives an initial joint transition during the first timing phase. Otherwise
+# holds its final joint target with the facing followers disabled before tracking. Otherwise
 # nominal_joints/nominal_base are streamed to robot_nominal with nominal_activation and
 # nominal_progress gives the progress of each joint trajectory point.
 # path/goal tolerances then follow the facing rows [left pointing(2), right pointing(2),
 # roll, distance]; trajectory, samples, tip_frame and tolerance_orientation are ignored.
 FacingPath facing_path
 FacingPhaseTiming[] facing_timing
+float64 transition_joint_tolerance 0.02
+float64 transition_timeout 20.0
+# Scaled linear/angular velocity and linear/angular acceleration for rebuilding after the transition.
+float64[4] facing_motion_limits [0.02, 0.2, 0.02, 0.2]
+float64 facing_orientation_fraction 0.5
+float64 facing_orientation_phase_distance 0.0
+float64 facing_angular_step 0.02
 float64[] nominal_progress
 bool[] nominal_activation
 # Enable the listed facing tasks and robot_nominal in the isolated simulation only.
@@ -67,6 +74,9 @@ float64 minimum_clearance
 float64 maximum_velocity_ratio
 float64 minimum_singular_value
 uint64 validation_id
+# Sampled controlled points in the Task Priority world frame, including any transition.
+nav_msgs/Path left_path
+nav_msgs/Path right_path
 LocalSegment segment
 float64 continuation_cost
 float64 segment_cost

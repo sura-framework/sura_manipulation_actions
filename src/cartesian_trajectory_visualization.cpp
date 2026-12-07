@@ -167,7 +167,8 @@ bool CartesianTrajectoryVisualization::modelTransform(
 
 CartesianViews CartesianTrajectoryVisualization::publish(
   const bimanual_cartesian::PlannedTrajectory & plan,
-  const bimanual_cartesian::Arm & arm_a, const bimanual_cartesian::Arm & arm_b)
+  const bimanual_cartesian::Arm & arm_a, const bimanual_cartesian::Arm & arm_b,
+  const CartesianViews & simulated)
 {
   CartesianViews views;
   views.arm_a_path.header.frame_id = plan.reference_frame;
@@ -176,11 +177,22 @@ CartesianViews CartesianTrajectoryVisualization::publish(
   views.arm_b_path.header = views.arm_a_path.header;
 
   const Eigen::Isometry3d reference_from_model = plan.model_from_reference.inverse();
-  const auto count = plan.facing_timing ? plan.facing_right_poses.size() :
-    plan.trajectory->getWayPointCount();
+  const bool has_simulation = !simulated.arm_a_path.poses.empty();
+  const auto count = has_simulation ? simulated.arm_a_path.poses.size() :
+    (plan.facing_timing ? plan.facing_right_poses.size() : plan.trajectory->getWayPointCount());
+  const auto in_reference = [&](const geometry_msgs::msg::Pose & pose) -> Eigen::Isometry3d {
+      Eigen::Isometry3d model_pose = Eigen::Isometry3d::Identity();
+      const auto & q = pose.orientation;
+      model_pose.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
+      model_pose.translation() = Eigen::Vector3d(pose.position.x, pose.position.y, pose.position.z);
+      return reference_from_model * model_pose;
+    };
   Eigen::Isometry3d left, right;
   for (std::size_t i = 0; i < count; ++i) {
-    if (plan.facing_timing) {
+    if (has_simulation) {
+      left = in_reference(simulated.arm_a_path.poses[i].pose);
+      right = in_reference(simulated.arm_b_path.poses[i].pose);
+    } else if (plan.facing_timing) {
       left = reference_from_model * plan.initial_arm_a_pose;
       right = reference_from_model * plan.facing_right_poses[i];
     } else {

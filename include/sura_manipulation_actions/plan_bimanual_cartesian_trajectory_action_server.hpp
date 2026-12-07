@@ -14,6 +14,7 @@
 #include "controller_manager_msgs/srv/list_controllers.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "rcl_interfaces/srv/get_parameters.hpp"
+#include "rcl_interfaces/srv/set_parameters.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -65,6 +66,7 @@ private:
     std::string nominal_task, nominal_topic, check_action, ready_service;
     std::string prepare_action, controller_node;
     rclcpp::Client<rcl_interfaces::srv::GetParameters>::SharedPtr parameters;
+    rclcpp::Client<rcl_interfaces::srv::SetParameters>::SharedPtr task_parameters;
     std::vector<std::array<std::shared_ptr<FacingOffset>, 2>> offsets;
     rclcpp_action::Client<sura_manipulation_actions::action::PrepareCartesianPosture>::SharedPtr preparer;
     std::vector<std::string> disabled_tasks;
@@ -86,6 +88,9 @@ private:
     bool optimized{false};
     bool optimize_initial_posture{false};
     bool stpik_validated{false};
+    uint64_t validation_id{0};
+    CartesianViews simulated_views;
+    std::shared_ptr<moveit::core::RobotState> transition_start;
     std::vector<std::array<bool, 2>> facing_offset_flags;
     std::string initial_posture_summary;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
@@ -117,6 +122,10 @@ private:
   void executeFacingPlan(const std::shared_ptr<PendingPlan> & pending);
   bool streamFacing(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
+    std::string & error);
+  bool setFacingFollowersEnabled(bool enabled, std::string & error);
+  bool transitionFacing(
+    const std::shared_ptr<PendingPlan> & pending, bimanual_cartesian::PlannedTrajectory & reached,
     std::string & error);
   bool readFacingParameters(
     const PendingPlan & pending, const std::vector<std::string> & names,
@@ -154,7 +163,7 @@ private:
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     bool & retryable, std::string & error,
     std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt,
-    bool simulate_tasks_enabled = false);
+    bool simulate_tasks_enabled = false, uint64_t validation_id = 0, bool * stale = nullptr);
   bool backendReady(const PendingPlan & pending, std::string & error);
   bool validatePending(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
@@ -190,7 +199,7 @@ private:
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
   double posture_stpik_budget_{60.0};
-  double posture_transition_duration_{6.0};
+  double transition_joint_tolerance_{0.02}, transition_timeout_{20.0};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;
   facing::MotionLimits facing_motion_limits_;

@@ -59,17 +59,16 @@ bool planGeometricFacing(
   // One segment per phase keeps the geometry linear in each phase's progress.
   // The timing supplies the easing at both ends.
   facing::Path path;
-  if (!path.init(facing::stagedKnots(plan.facing_start, plan.facing_target,
-      options.facing_orientation_fraction, nullptr, options.angular_step, 0.002, 1,
-      request.orientation_phase_distance), error))
-  {return false;}
-  plan.facing_path = path.knots();
   limits.angular_velocity *= options.velocity_scaling;
   limits.linear_velocity *= options.velocity_scaling;
   limits.angular_acceleration *= options.acceleration_scaling;
   limits.linear_acceleration *= options.acceleration_scaling;
-  if (!limits.valid()) {error = "Facing motion limits must be finite and positive"; return false;}
-  std::vector<msg::FacingPhaseTiming> phases;
+  plan.facing_timing.emplace();
+  if (!facing::geometricPath(plan.facing_start, plan.facing_target,
+      options.facing_orientation_fraction, options.angular_step, request.orientation_phase_distance,
+      limits, path, *plan.facing_timing, error))
+  {return false;}
+  plan.facing_path = path.knots();
   plan.initial_arm_a_pose = measured_left;
   plan.progress_values.push_back(0.0);
   plan.facing_right_poses.push_back(measured_right);
@@ -78,7 +77,6 @@ bool planGeometricFacing(
   for (std::size_t i = 1; i < plan.facing_path.size(); ++i) {
     const auto & from = plan.facing_path[i - 1];
     const auto & to = plan.facing_path[i];
-    phases.push_back(facing::phaseTiming(from, to, limits));
     double distance = 0.0, angle = 0.0;
     facing::changes(from.reference, to.reference, distance, angle);
     const int segments = static_cast<int>(std::clamp(
@@ -92,8 +90,6 @@ bool planGeometricFacing(
         plan.facing_left_goal, plan.facing_right_goal, path.sample(s)));
     }
   }
-  plan.facing_timing.emplace();
-  if (!plan.facing_timing->init(phases, error)) {return false;}
   const auto & model_frame = start.getRobotModel()->getModelFrame();
   plan.reference_frame = goal.reference_frame.empty() ? model_frame : goal.reference_frame;
   if (plan.reference_frame != model_frame) {

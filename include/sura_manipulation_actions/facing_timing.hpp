@@ -1,13 +1,31 @@
 #pragma once
 
+#include <limits>
+
 #include "sura_manipulation_actions/facing_geometry.hpp"
 #include "sura_manipulation_actions/msg/facing_phase_timing.hpp"
 
 namespace sura_manipulation_actions::facing
 {
 
-// The joint transition must settle inside the posture preparation tolerance.
-inline constexpr double kTransitionJointTolerance = 0.035;
+// Shared progress watchdog for a streamed nominal target. Time is elapsed seconds.
+class TransitionProgress
+{
+public:
+  bool stalled(double error, double elapsed)
+  {
+    const double progress = std::clamp(0.01 * best_error_, 1e-6, 0.001);
+    if (error < best_error_ - progress) {
+      best_error_ = error;
+      last_progress_ = elapsed;
+    }
+    return elapsed - last_progress_ >= 3.0;
+  }
+
+private:
+  double best_error_ = std::numeric_limits<double>::infinity();
+  double last_progress_ = 0.0;
+};
 
 struct MotionLimits
 {
@@ -108,5 +126,22 @@ private:
   std::vector<msg::FacingPhaseTiming> phases_;
   double duration_ = 0.0;
 };
+
+inline bool geometricPath(
+  const Reference & start, const Reference & target, double orientation_fraction,
+  double angular_step, double orientation_phase_distance, const MotionLimits & limits,
+  Path & path, Timing & timing, std::string & error)
+{
+  if (!limits.valid()) {error = "Facing motion limits must be finite and positive"; return false;}
+  if (!path.init(stagedKnots(start, target, orientation_fraction, nullptr, angular_step, 0.002, 1,
+      orientation_phase_distance), error))
+  {return false;}
+  std::vector<msg::FacingPhaseTiming> phases;
+  const auto & knots = path.knots();
+  for (std::size_t i = 1; i < knots.size(); ++i) {
+    phases.push_back(phaseTiming(knots[i - 1], knots[i], limits));
+  }
+  return timing.init(phases, error);
+}
 
 }  // namespace sura_manipulation_actions::facing
