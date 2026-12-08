@@ -84,6 +84,7 @@ protected:
   virtual double distanceSettleTime() const {return 2.5;}
   virtual double nominalDuration() const {return 1.0;}
   virtual double predictionPeriod() const {return 2.0;}
+  virtual double predictionBudget() const {return 1.0;}
 
   void SetUp() override
   {
@@ -102,7 +103,7 @@ protected:
       rclcpp::Parameter("execution_backend", "controller"),
       rclcpp::Parameter("local_planner.period", predictionPeriod()),
       rclcpp::Parameter("local_planner.horizon", 0.5),
-      rclcpp::Parameter("local_planner.budget", 1.0),
+      rclcpp::Parameter("local_planner.budget", predictionBudget()),
       rclcpp::Parameter("local_planner.stale_retry_timeout", 0.6),
       rclcpp::Parameter("local_planner.stale_retries", 10000),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
@@ -1870,9 +1871,23 @@ TEST_F(PredictiveFacingActionServerTest, InfeasibleNominalRecoversAndRejoinsCont
   runRecovery(true, 0);
 }
 
-TEST_F(PredictiveFacingActionServerTest, LateRecoveryPredictionContinuesOnValidGlobalTrajectory)
+class RecoveryBudgetActionServerTest : public PredictiveFacingActionServerTest
 {
+protected:
+  double predictionBudget() const override {return 0.25;}
+};
+
+TEST_F(RecoveryBudgetActionServerTest, RequestWindowAllowsALateRecoveryPrediction)
+{
+  // 750 ms exceeds the nominal budget plus period but fits the recovery window.
   runRecovery(false, 750);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  const auto revalidated = std::find_if(checked_.begin(), checked_.end(), [](const auto & check) {
+    return check.prediction.in_recovery && check.validation_id != 0;
+  });
+  ASSERT_NE(revalidated, checked_.end());
+  EXPECT_DOUBLE_EQ(revalidated->prediction.budget, 0.25);
+  EXPECT_DOUBLE_EQ(revalidated->prediction.recovery_budget, 1.0);
 }
 
 TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointSchedule)

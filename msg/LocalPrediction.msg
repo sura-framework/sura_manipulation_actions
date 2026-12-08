@@ -50,3 +50,5 @@ float64 blend_time 0.2
 float64 dt 0.05
 # Recovery mode can persist after the live tracking trigger clears.
 bool in_recovery
+# Wall seconds for the recovery search. The first rollout and fine replay can finish beyond it.
+float64 recovery_budget 1.0

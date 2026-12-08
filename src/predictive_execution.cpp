@@ -33,7 +33,7 @@ struct StaleRetries
 bool stalePrediction(const std::string & reason)
 {
   return reason.find("STALE_SNAPSHOT:") == 0 || reason.find("STALE_SCENE:") == 0 ||
-    reason.find("PREDICTION_TIMEOUT:") == 0 || reason.find("CANCELED:") == 0;
+    reason.find("PREDICTION_TIMEOUT:") == 0 || reason.find("CHECK_TIMEOUT:") == 0 || reason.find("CANCELED:") == 0;
 }
 
 template<typename T>
@@ -300,6 +300,7 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   settings.dt = parameter<double>(node, "local_planner.dt", settings.dt);
   settings.horizon = parameter<double>(node, "local_planner.horizon", 1.0);
   settings.budget = parameter<double>(node, "local_planner.budget", 0.25);
+  settings.recovery_budget = parameter<double>(node, "local_planner.recovery_budget", settings.recovery_budget);
   blend_time = parameter<double>(node, "local_planner.blend_time", 0.2);
   lookahead = parameter<double>(node, "local_planner.lookahead", 0.0);
   if (!std::isfinite(blend_time) || blend_time <= 0.0 ||
@@ -311,10 +312,15 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
     return false;
   }
   if (!std::isfinite(settings.dt) || settings.dt < 1e-6 ||
-    settings.horizon / settings.dt > 10000 ||
-    !std::isfinite(settings.budget) || settings.budget <= 0.0)
+    settings.horizon / settings.dt > 10000)
   {
-    error = "Local planner dt must be at least 1e-6 s, with at most 10000 horizon steps and a positive finite budget";
+    error = "Local planner dt must be at least 1e-6 s, with at most 10000 horizon steps";
+    return false;
+  }
+  if (!std::isfinite(settings.budget) || settings.budget <= 0.0 ||
+    !std::isfinite(settings.recovery_budget) || settings.recovery_budget <= 0.0)
+  {
+    error = "Local planner budget and recovery budget must be finite and positive";
     return false;
   }
   if (lookahead == 0.0) {lookahead = settings.horizon;}
@@ -869,8 +875,9 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           reply.snapshot_seconds = std::chrono::duration<double>(Clock::now() - snapshot_start).count();
           if (!captured) {reply.retryable = true; return reply;}
           // Leave one period for transport, snapshot revalidation and the fine replay.
-          const double check_window = std::min(context.check_timeout,
-            goal.prediction.budget + context.settings.period);
+          const double budget = goal.prediction.in_recovery ?
+            goal.prediction.recovery_budget : goal.prediction.budget;
+          const double check_window = std::min(context.check_timeout, budget + context.settings.period);
           const auto check_start = Clock::now();
           const auto deadline = std::min<Deadline>(stale_deadline,
             check_start + std::chrono::duration<double>(check_window));
