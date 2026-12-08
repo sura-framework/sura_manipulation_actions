@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include "sura_manipulation_actions/whole_body_nominal.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include "sura_manipulation_actions/cartesian_pose_path.hpp"
@@ -103,6 +104,15 @@ private:
 
 struct PathPhase {double s; double rate;};
 
+// Correction and time derivative for matching position/velocity at the
+// beginning of a splice and removing the correction at its end.
+inline std::array<double, 4> spliceWeights(double elapsed, double duration)
+{
+  const double u = elapsed / duration, v = 1.0 - u;
+  return {(1.0 + 2.0 * u) * v * v, elapsed * v * v, -6.0 * u * v / duration,
+    v * (1.0 - 3.0 * u)};
+}
+
 // Progress between local time knots. A hold has a zero tangent and a retreat a negative one.
 inline PathPhase segmentPhase(const msg::LocalSegment & segment, double elapsed)
 {
@@ -115,6 +125,15 @@ inline PathPhase segmentPhase(const msg::LocalSegment & segment, double elapsed)
   size_t b = std::clamp<size_t>(it - p.begin(), 1, p.size() - 1);
   double t = baseTrajectorySeconds(p[b - 1].time_from_start);
   double rate = (s[b] - s[b - 1]) / (baseTrajectorySeconds(p[b].time_from_start) - t);
+  if (segment.progress_rates.size() == s.size()) {
+    const double span = baseTrajectorySeconds(p[b].time_from_start) - t;
+    const auto polynomial = baseHermitePolynomial(s[b - 1], s[b],
+      segment.progress_rates[b - 1], segment.progress_rates[b], 0, 0, span, true, false);
+    const double u = (std::max(0.0, elapsed) - t) / span;
+    const double progress = evaluateBasePolynomial(polynomial, u);
+    if (progress < 0.0 || progress > 1.0) {return {std::clamp(progress, 0.0, 1.0), 0.0};}
+    return {progress, evaluateBasePolynomial(polynomial, u, 1) / span};
+  }
   return {s[b - 1] + rate * (std::max(0.0, elapsed) - t), rate};
 }
 

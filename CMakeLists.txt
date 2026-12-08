@@ -44,6 +44,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LocalSegment.msg"
   "msg/LocalCandidatePath.msg"
   "msg/LocalPrediction.msg"
+  "msg/LocalPredictionVisualization.msg"
   "action/CheckCartesianTrajectory.action"
   "msg/RobotConfiguration.msg"
   "msg/PosturePreparationSummary.msg"

@@ -4,6 +4,8 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "sura_manipulation_actions/msg/local_prediction_visualization.hpp"
+
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 #include "sura_manipulation_actions/cartesian_moveit_context.hpp"
 #include "sura_manipulation_actions/facing_progress_reference.hpp"
@@ -15,6 +17,8 @@ struct LocalPlannerSettings
 {
   bool enabled = false;
   double period = 0.25;
+  double blend_time = 0.2;
+  double lookahead = 0.0;
   double stale_retry_timeout = 5.0;
   uint32_t stale_retries = 10;
   msg::LocalPrediction prediction;
@@ -27,12 +31,22 @@ struct PredictivePaths
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr base, predicted, right;
   void configure(const rclcpp::Node::SharedPtr & node, const std::string & prefix, bool bimanual);
   void clear(const std::string & frame, const rclcpp::Time & stamp) const;
+  void watch(rclcpp::Node & node, const std::string & checker_action) const;
+  void acceptVisualization(uint64_t id, const std::string & frame, const rclcpp::Time & stamp) const;
+
+private:
+  using Visualization = msg::LocalPredictionVisualization;
+  struct VisualizationState;
+  mutable rclcpp::Subscription<Visualization>::SharedPtr subscription_;
+  std::shared_ptr<VisualizationState> visualization_;
+  rclcpp::TimerBase::SharedPtr visualization_timer_;
+  mutable std::string visualization_topic_;
 };
 
 struct PredictiveExecutionContext
 {
   const CartesianMoveItContext & moveit;
-  const rclcpp::Node & parameter_node;
+  rclcpp::Node & parameter_node;
   rclcpp_action::Client<action::CheckCartesianTrajectory>::SharedPtr checker;
   const PredictivePaths & paths;
   const LocalPlannerSettings & settings;
@@ -40,6 +54,7 @@ struct PredictiveExecutionContext
   double state_timeout, state_max_age, check_timeout;
   double joint_tolerance, base_position_tolerance, base_orientation_tolerance;
   double passive_joint_tolerance = joint_tolerance;
+  std::string checker_action;
 };
 
 // Operations on the measured reference. Scheduling and segment acceptance are
@@ -47,6 +62,9 @@ struct PredictiveExecutionContext
 struct PredictiveReference
 {
   double initial_progress = 0.0;
+  double duration = 0.0;
+  double goal_time_tolerance = 0.0;
+  std::function<PathPhase(double)> nominal_phase;
   std::function<rclcpp::Time()> now;
   std::function<bool()> canceled;
   std::function<bool(double, ToolPoses &, std::string &)> measure;
@@ -54,6 +72,7 @@ struct PredictiveReference
   std::function<bool(double, double, const ToolPoses &, BaseCoordinates &, std::string &)> track;
   std::function<bool(double, double, const ToolPoses &)> allows;
   std::function<bool(const ToolPoses &)> reached_goal;
+  std::function<bool(const ToolPoses &, PathPhase, const WholeBodyNominalSample &, double, double)> rejoined;
   std::function<void(PathPhase, const rclcpp::Time &, msg::RobotNominalReference &)> publish;
   std::function<void(double, const BaseCoordinates &)> tracking_feedback;
   std::function<void(float, const std::string &, const std::string &)> feedback;

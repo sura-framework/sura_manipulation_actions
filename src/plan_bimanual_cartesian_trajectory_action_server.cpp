@@ -1,5 +1,6 @@
 #include "sura_manipulation_actions/plan_bimanual_cartesian_trajectory_action_server.hpp"
 #include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
+#include "predictive_pose_messages.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1997,6 +1998,13 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
     auto local_tracking = geometry.tracking(duration + goal_time_tolerance_);
     PredictiveReference reference;
     reference.initial_progress = last_progress;
+    reference.duration = duration;
+    reference.goal_time_tolerance = goal_time_tolerance_;
+    reference.nominal_phase = [&](double elapsed) {
+        double rate = 0.0;
+        const double s = progress(elapsed, &rate);
+        return PathPhase{s, rate};
+      };
     reference.now = [this] {return now();};
     reference.canceled = canceled;
     facing::Rows measured_rows;
@@ -2018,6 +2026,18 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
         return geometry.withinLead(s, confirmed);
       };
     reference.reached_goal = [&](const ToolPoses & measured) {return geometry.reachedGoal(measured);};
+    reference.rejoined = [&](const ToolPoses & measured, PathPhase phase,
+        const WholeBodyNominalSample & sample, double position, double orientation) {
+        if (!geometry.rejoined(phase.s, measured)) {return false;}
+        moveit::core::RobotState state(model);
+        state.setToDefaultValues();
+        for (size_t i = 0; i < nominal.joint_names().size(); ++i) {
+          state.setVariablePosition(nominal.joint_names()[i], sample.joints(i));
+        }
+        state.update();
+        return posesWithin(left.controlledPose(state), measured.left, position, orientation) &&
+          posesWithin(right.controlledPose(state), measured.right, position, orientation);
+      };
     reference.publish = [&](PathPhase phase, const rclcpp::Time & stamp, msg::RobotNominalReference & joints) {
         last_progress = phase.s;
         auto target = geometry.command(phase.s, phase.rate);
@@ -2045,12 +2065,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
     msg::RobotNominalReference last;
     bool success = false;
     try {
-      // Install the initial facing target at rest while the first segment is checked.
-      reference.publish({last_progress, 0.0}, now(), last);
       success = executePredictive(
         {*context_, *moveit_node_, facing_.checker, predictive_paths_, local_planner_,
           model->getRootLinkName(), state_timeout_, state_max_age_, stpik_timeout_, facing_start_joint_tolerance_,
-          base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_},
+          base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_, facing_.check_action},
         reference, std::move(goal), last, error);
     } catch (const std::exception & exception) {error = exception.what();}
     try {

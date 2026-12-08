@@ -2,11 +2,14 @@
 #include "controller_action_request.hpp"
 #include "predictive_pose_messages.hpp"
 
+#include <rclcpp/expand_topic_or_service_name.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <future>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -85,6 +88,205 @@ visualization_msgs::msg::MarkerArray exploredMarkers(const std_msgs::msg::Header
   return markers;
 }
 
+void publishToolPaths(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr & left_publisher,
+  const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr & right_publisher,
+  const nav_msgs::msg::Path & left, const nav_msgs::msg::Path & right,
+  const std_msgs::msg::Header & header)
+{
+  const auto publish = [&](const auto & publisher, auto path) {
+      if (!publisher || path.poses.empty()) {return;}
+      path.header = header;
+      for (auto & pose : path.poses) {pose.header = path.header;}
+      publisher->publish(path);
+    };
+  publish(left_publisher, left);
+  publish(right_publisher, right);
+}
+
+struct StreamSample
+{
+  WholeBodyNominalSample body;
+  PathPhase phase{};
+};
+
+struct Splice
+{
+  // Hermite correction matches the incoming position and velocity at t=0,
+  // then removes both offsets at the end of the window.
+  WholeBodyNominalSample offset;
+  PathPhase phase{};
+  double duration = 0.0;
+
+  void start(const StreamSample & from, const StreamSample & to, double time)
+  {
+    duration = time;
+    phase = {from.phase.s - to.phase.s, from.phase.rate - to.phase.rate};
+    offset.joints = from.body.joints - to.body.joints;
+    offset.joint_velocities = from.body.joint_velocities - to.body.joint_velocities;
+    offset.base = baseCoordinates(from.body.pose, to.body.base) - to.body.base;
+    offset.base_rates = from.body.base_rates - to.body.base_rates;
+  }
+
+  void apply(double elapsed, StreamSample & sample) const
+  {
+    if (elapsed >= duration) {return;}
+    const auto [p, d, pd, dd] = spliceWeights(elapsed, duration);
+    sample.body.joints += p * offset.joints + d * offset.joint_velocities;
+    sample.body.joint_velocities += pd * offset.joints + dd * offset.joint_velocities;
+    sample.body.base += p * offset.base + d * offset.base_rates;
+    sample.body.base_rates += pd * offset.base + dd * offset.base_rates;
+    const auto base = baseTrajectoryPoint(
+      sample.body.base, sample.body.base_rates, BaseCoordinates::Zero(), nominalDuration(0));
+    sample.body.pose = transformPose(base.transforms.front());
+    sample.body.twist = base.velocities.front();
+    sample.phase.s += p * phase.s + d * phase.rate;
+    sample.phase.rate += pd * phase.s + dd * phase.rate;
+    if (sample.phase.s < 0.0 || sample.phase.s > 1.0) {
+      sample.phase.s = std::clamp(sample.phase.s, 0.0, 1.0);
+      sample.phase.rate = 0.0;
+    }
+  }
+};
+
+struct LocalStream
+{
+  msg::LocalSegment segment;
+  WholeBodyNominal sampler;
+  std::vector<msg::PredictionSample> recovery_trace;
+  bool terminal_rejoins = false;
+  double start = 0.0;
+};
+
+enum class StreamSource {Nominal, Local, Hold};
+
+struct Stream
+{
+  StreamSource source = StreamSource::Nominal;
+  double origin = 0.0;
+  double nominal_time = 0.0;
+  std::shared_ptr<const LocalStream> local;
+  StreamSample hold;
+  Splice splice;
+
+  bool sample(double time, const WholeBodyNominal & nominal, const PredictiveReference & reference,
+    StreamSample & value, std::string & error, bool keep_end_tangent = false) const
+  {
+    const double elapsed = std::max(0.0, time - origin);
+    if (source == StreamSource::Hold) {
+      value = hold;
+    } else if (source == StreamSource::Local) {
+      const double end = local->sampler.duration();
+      const double local_time = local->start + elapsed;
+      if (keep_end_tangent && local_time >= end) {
+        // The control tick can straddle the endpoint. Seed a handoff with the
+        // outgoing trajectory's left-hand tangent before considering a hold.
+        if (!local->sampler.sample(end, value.body, error)) {return false;}
+        value.phase = segmentPhase(local->segment, std::nextafter(end, 0.0));
+        value.phase.s = local->segment.progress.back();
+      } else {
+        if (!local->sampler.sample(local_time, value.body, error)) {return false;}
+        value.phase = segmentPhase(local->segment, local_time);
+      }
+    } else {
+      const double global_time = nominal_time + elapsed;
+      if (!nominal.sample(global_time, value.body, error)) {return false;}
+      value.phase = reference.nominal_phase(global_time);
+      if (global_time >= reference.duration) {value.phase.rate = 0.0;}
+    }
+    splice.apply(elapsed, value);
+    return true;
+  }
+};
+
+void stopSample(StreamSample & sample)
+{
+  sample.body.joint_velocities.setZero();
+  sample.body.base_rates.setZero();
+  sample.body.twist = geometry_msgs::msg::Twist();
+  sample.phase.rate = 0.0;
+}
+
+void referenceMessage(const StreamSample & sample, const WholeBodyNominal & nominal,
+  const rclcpp::Time & stamp, msg::RobotNominalReference & message)
+{
+  message.header.frame_id = nominal.frame();
+  message.header.stamp = stamp;
+  message.base_pose = poseMessage(sample.body.pose, nominal.frame(), stamp).pose;
+  message.base_twist = sample.body.twist;
+  message.joint_names = nominal.joint_names();
+  message.positions.assign(sample.body.joints.data(), sample.body.joints.data() + sample.body.joints.size());
+  message.velocities.assign(sample.body.joint_velocities.data(),
+    sample.body.joint_velocities.data() + sample.body.joint_velocities.size());
+}
+
+bool sampleWindow(const Stream & stream, const WholeBodyNominal & nominal,
+  const PredictiveReference & reference, double start, double duration,
+  msg::LocalSegment & segment, std::string & error)
+{
+  segment.joints.header.frame_id = segment.base.header.frame_id = nominal.frame();
+  segment.joints.joint_names = nominal.joint_names();
+  segment.base.joint_names = {"floating_base"};
+  const int count = static_cast<int>(std::clamp(std::ceil(duration / 0.02), 1.0, 1000.0));
+  for (int i = 0; i <= count; ++i) {
+    const double time = duration * i / count;
+    StreamSample sample;
+    if (!stream.sample(start + time, nominal, reference, sample, error)) {return false;}
+    auto & joint = segment.joints.points.emplace_back();
+    joint.time_from_start = nominalDuration(time);
+    joint.positions.assign(sample.body.joints.data(), sample.body.joints.data() + sample.body.joints.size());
+    joint.velocities.assign(sample.body.joint_velocities.data(),
+      sample.body.joint_velocities.data() + sample.body.joint_velocities.size());
+    auto base = baseTrajectoryPoint(sample.body.base, sample.body.base_rates,
+      BaseCoordinates::Zero(), joint.time_from_start);
+    base.accelerations.clear();
+    segment.base.points.push_back(std::move(base));
+    segment.progress.push_back(sample.phase.s);
+    segment.progress_rates.push_back(sample.phase.rate);
+  }
+  return true;
+}
+
+bool followsRecovery(const LocalStream & local, double elapsed, const ToolPoses & measured,
+  double position, double orientation, bool facing)
+{
+  const auto & trace = local.recovery_trace;
+  if (trace.empty()) {return false;}
+  const auto sample = std::lower_bound(trace.begin(), trace.end(), local.start + elapsed,
+    [](const auto & point, double time) {return point.elapsed < time;});
+  const auto & expected = sample == trace.end() ? trace.back() : *sample;
+  const auto close = [&](const auto & pose, const auto & actual) {
+      const auto & p = pose.position;
+      const auto & q = pose.orientation;
+      return (Eigen::Vector3d(p.x, p.y, p.z) - actual.translation()).norm() <= position &&
+        Eigen::Quaterniond(q.w, q.x, q.y, q.z).angularDistance(Eigen::Quaterniond(actual.rotation())) <= orientation;
+    };
+  return close(expected.tip_pose, measured.left) &&
+    (!facing || close(expected.right_tool_pose, measured.right));
+}
+
+double timeAtProgress(const PredictiveReference & reference, double progress)
+{
+  if (progress <= reference.initial_progress) {return 0.0;}
+  if (progress >= 1.0) {return reference.duration;}
+  double low = 0.0, high = reference.duration;
+  for (int i = 0; i < 44; ++i) {
+    const double mid = (low + high) / 2.0;
+    if (reference.nominal_phase(mid).s < progress) {low = mid;}
+    else {high = mid;}
+  }
+  return high;
+}
+
+bool continuous(const StreamSample & a, const StreamSample & b, const PredictiveExecutionContext & context,
+  bool facing)
+{
+  return a.body.joints.size() == b.body.joints.size() &&
+    (a.body.joints - b.body.joints).lpNorm<Eigen::Infinity>() <= context.joint_tolerance &&
+    (facing || ((a.body.pose.translation() - b.body.pose.translation()).norm() <= context.base_position_tolerance &&
+    Eigen::Quaterniond(a.body.pose.rotation()).angularDistance(Eigen::Quaterniond(b.body.pose.rotation())) <=
+    context.base_orientation_tolerance));
+}
+
 }  // namespace
 
 bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::string & error)
@@ -96,6 +298,17 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   settings.progress_rate_scale = parameter<double>(node, "local_planner.progress_rate_scale", 1.0);
   settings.horizon = parameter<double>(node, "local_planner.horizon", settings.horizon);
   settings.budget = parameter<double>(node, "local_planner.budget", settings.budget);
+  blend_time = parameter<double>(node, "local_planner.blend_time", 0.2);
+  lookahead = parameter<double>(node, "local_planner.lookahead", 0.0);
+  if (!std::isfinite(blend_time) || blend_time <= 0.0 ||
+    !std::isfinite(lookahead) || lookahead < 0.0 ||
+    !std::isfinite(settings.horizon) || settings.horizon <= 0.0 ||
+    !std::isfinite(period) || period <= 0.0)
+  {
+    error = "Local planner blend time, period and horizon must be finite and positive, and lookahead finite and nonnegative";
+    return false;
+  }
+  if (lookahead == 0.0) {lookahead = settings.horizon;}
   settings.visualization_budget = parameter<double>(node, "local_planner.visualization_budget", 0.0);
   stale_retry_timeout = parameter<double>(node, "local_planner.stale_retry_timeout", 5.0);
   if (!std::isfinite(stale_retry_timeout) || stale_retry_timeout <= 0.0 ||
@@ -142,6 +355,31 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   return true;
 }
 
+struct PredictivePaths::VisualizationState
+{
+  std::mutex mutex, publish_mutex;
+  uint64_t accepted = 0;
+  std_msgs::msg::Header header;
+  Visualization::ConstSharedPtr latest;
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr explored;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr left, right;
+
+  void publish()
+  {
+    std::scoped_lock publish_lock(publish_mutex);
+    Visualization::ConstSharedPtr paths;
+    std_msgs::msg::Header stamp;
+    {
+      std::scoped_lock lock(mutex);
+      if (!latest || latest->id != accepted) {return;}
+      paths = std::move(latest);
+      stamp = header;
+    }
+    explored->publish(exploredMarkers(stamp, paths->explored_paths));
+    publishToolPaths(left, right, paths->left_path, paths->right_path, stamp);
+  }
+};
+
 void PredictivePaths::configure(const rclcpp::Node::SharedPtr & node, const std::string & prefix, bool bimanual)
 {
   const auto qos = rclcpp::QoS(1).reliable().transient_local();
@@ -149,10 +387,23 @@ void PredictivePaths::configure(const rclcpp::Node::SharedPtr & node, const std:
   base = node->create_publisher<nav_msgs::msg::Path>(prefix + "/local_base_path", qos);
   predicted = node->create_publisher<nav_msgs::msg::Path>(prefix + "/local_predicted_path", qos);
   if (bimanual) {right = node->create_publisher<nav_msgs::msg::Path>(prefix + "/local_predicted_right_path", qos);}
+  subscription_.reset();
+  visualization_ = std::make_shared<VisualizationState>();
+  visualization_->explored = explored;
+  visualization_->left = predicted;
+  visualization_->right = right;
+  visualization_timer_ = node->create_wall_timer(std::chrono::milliseconds(20),
+    [state = visualization_] {state->publish();});
 }
 
 void PredictivePaths::clear(const std::string & frame, const rclcpp::Time & stamp) const
 {
+  std::scoped_lock publish_lock(visualization_->publish_mutex);
+  {
+    std::scoped_lock lock(visualization_->mutex);
+    visualization_->accepted = 0;
+    visualization_->latest.reset();
+  }
   nav_msgs::msg::Path path;
   path.header.frame_id = frame;
   path.header.stamp = stamp;
@@ -162,353 +413,481 @@ void PredictivePaths::clear(const std::string & frame, const rclcpp::Time & stam
   if (right) {right->publish(path);}
 }
 
+void PredictivePaths::watch(rclcpp::Node & node, const std::string & checker_action) const
+{
+  const auto action_name = rclcpp::expand_topic_or_service_name(
+    checker_action, node.get_name(), node.get_namespace());
+  const auto topic = action_name + "/local_prediction_visualization";
+  if (subscription_ && visualization_topic_ == topic) {return;}
+  visualization_topic_ = topic;
+  subscription_ = node.create_subscription<Visualization>(topic, rclcpp::QoS(4),
+    [state = visualization_](Visualization::ConstSharedPtr message) {
+      std::scoped_lock lock(state->mutex);
+      if (state->accepted && message->id < state->accepted) {return;}
+      state->latest = std::move(message);
+    });
+}
+
+void PredictivePaths::acceptVisualization(
+  uint64_t id, const std::string & frame, const rclcpp::Time & stamp) const
+{
+  std::scoped_lock lock(visualization_->mutex);
+  visualization_->accepted = id;
+  visualization_->header.frame_id = frame;
+  visualization_->header.stamp = stamp;
+}
+
 bool executePredictive(const PredictiveExecutionContext & context, const PredictiveReference & reference,
   CheckAction::Goal request_template, msg::RobotNominalReference & last, std::string & error)
 {
   const auto & frame = request_template.trajectory.header.frame_id;
   const bool facing = !request_template.facing_path.points.empty();
-  ProgressNominal global;
+  WholeBodyNominal nominal;
+  if (!nominal.init(request_template.nominal_joints, request_template.nominal_base, error)) {return false;}
   auto progress = std::move(request_template.prediction.global_progress);
-  if (!global.init(request_template.nominal_joints, request_template.nominal_base, progress, error, facing)) {return false;}
   request_template.prediction = context.settings.prediction;
-  request_template.prediction.global_progress = std::move(progress);
-  if (!context.parameter_node.get_parameter("robot_description", request_template.prediction.robot_description) ||
-    !context.parameter_node.get_parameter("robot_description_semantic", request_template.prediction.robot_description_semantic))
+  auto & history = request_template.prediction;
+  history.global_progress = std::move(progress);
+  history.blend_time = context.settings.blend_time;
+  if (!context.parameter_node.get_parameter("robot_description", history.robot_description) ||
+    !context.parameter_node.get_parameter("robot_description_semantic", history.robot_description_semantic))
   {error = "Local prediction needs the planning URDF and SRDF"; return false;}
 
-  std::atomic_bool stop{false};
-  const auto canceled = [&] {
-      return stop.load() || !rclcpp::ok() || reference.canceled();
-    };
-  struct Reply {
+  context.paths.watch(context.parameter_node, context.checker_action);
+
+  struct Reply
+  {
     CheckAction::Result report;
-    double requested = 0;
-    bool at_boundary = false;
-    bool ok = false;
+    double requested = 0.0;
+    double dispatched = 0.0;
+    double apply_at = 0.0;
+    uint64_t id = 0;
+    bool ok = false, tracking_recovery = false;
     std::string reason;
-    StaleRetries stale;
   };
-  const auto clock = Clock::now;
-  StaleRetries stale;
-  const auto retry = [&](StaleRetries & retries, double progress, const std::string & reason) {
-      retries.reason = reason;
-      if (retries.deadline == Deadline::max()) {
-        retries.deadline = clock() + std::chrono::duration<double>(context.settings.stale_retry_timeout);
-      }
-      retries.exhausted = retries.attempts >= context.settings.stale_retries || clock() >= retries.deadline;
-      if (retries.exhausted) {return false;}
-      reference.feedback(static_cast<float>(progress), "local_prediction_retry",
-        "attempt=" + std::to_string(++retries.attempts) + " " + reason);
-      return true;
-    };
+  std::atomic_bool stop{false};
+  const auto canceled = [&] {return stop.load() || !rclcpp::ok() || reference.canceled();};
   std::future<Reply> worker;
-  struct CancelOnExit {
+  struct CancelOnExit
+  {
     std::atomic_bool & flag;
     ~CancelOnExit() {flag.store(true);}
-  } cancel_on_exit{stop};  // Cancel the remote goal before waiting for the future.
-  auto next_request = clock();
-  auto previous = reference.now();
-  const auto start = previous;
-  double s = reference.initial_progress;
-  double confirmed = s, maximum = s, local = 0.0;
-  double no_progress = 0.0;
-  msg::LocalSegment active;
-  WholeBodyNominal sampler;
+  } cancel_on_exit{stop};
+  std::optional<Reply> pending;
+  StaleRetries stale;
+  auto next_tick = Clock::now();
+  auto next_request = next_tick;
+  const auto start = reference.now();
+  auto previous = start;
+  double s = reference.initial_progress, confirmed = s, maximum = s;
+  double stall_anchor = confirmed, stalled_for = 0.0, goal_wait = 0.0;
+  double latency = 0.0, since_progress = 0.0;
+  const double horizon = history.horizon;
+  const double blend_time = std::min(context.settings.blend_time, horizon);
+  bool recovering = false, global_valid = true, global_healthy = true, local_valid = false;
+  double rejoin_position = 0.005, rejoin_orientation = 0.01;
+  Stream stream;
+  StreamSample previous_command;
   auto fail = [&](const std::string & reason) {
       error = reason;
-      // Hold the measured whole body when available. Retaining a future
-      // configuration here could keep driving the synchronized arm holds.
+      // Retain a measured hold for the caller when a snapshot is immediately available.
       planning_scene::PlanningScenePtr scene;
       std::string unavailable;
-      if (context.moveit.snapshot(request_template.nominal_joints.joint_names,0.02,context.state_max_age,scene,unavailable,canceled)) {
+      if (context.moveit.snapshot(request_template.nominal_joints.joint_names, 0.0,
+          context.state_max_age, scene, unavailable, canceled))
+      {
         const auto & state = scene->getCurrentState();
         last.header.frame_id = frame;
-        last.base_pose = poseMessage(state.getGlobalLinkTransform(context.base_frame),frame,reference.now()).pose;
+        last.base_pose = poseMessage(state.getGlobalLinkTransform(context.base_frame), frame, reference.now()).pose;
         last.joint_names = request_template.nominal_joints.joint_names;
         last.positions.clear();
         for (const auto & joint : last.joint_names) {last.positions.push_back(state.getVariablePosition(joint));}
-        last.velocities.assign(last.positions.size(),0.0);
+        last.velocities.assign(last.positions.size(), 0.0);
         last.base_twist = geometry_msgs::msg::Twist();
       }
-      reference.feedback(static_cast<float>(s),"local_replan_required",error);
+      reference.feedback(static_cast<float>(s), "local_replan_required", error);
       return false;
     };
+  const auto enter_recovery = [&](const std::string & reason) {
+      if (recovering) {return;}
+      recovering = true;
+      reference.feedback(static_cast<float>(s), "local_mode_recovery", reason);
+    };
+  const auto rejoin = [&] {
+      recovering = false;
+      history.incumbent_strategy.clear();
+      history.rejoin_streak = 0;
+      reference.feedback(static_cast<float>(s), "local_rejoined", "Global trajectory rejoined");
+      reference.feedback(static_cast<float>(s), "local_mode_nominal", "Streaming the global trajectory");
+    };
+  const auto begin_splice = [&](Stream target, double time, const StreamSample & from) {
+      StreamSample to;
+      if (!target.sample(time, nominal, reference, to, error)) {return false;}
+      target.splice.start(from, to, blend_time);
+      stream = std::move(target);
+      return true;
+    };
+  const auto global_at = [&](double time, const StreamSample & command) {
+      Stream target;
+      target.origin = time;
+      target.nominal_time = stream.source == StreamSource::Nominal ?
+        stream.nominal_time + time - stream.origin : timeAtProgress(reference, command.phase.s);
+      return target;
+    };
+  const auto retry = [&](const std::string & reason) {
+      stale.reason = reason;
+      if (stale.deadline == Deadline::max()) {
+        stale.deadline = Clock::now() + std::chrono::duration<double>(context.settings.stale_retry_timeout);
+      }
+      stale.exhausted = stale.attempts >= context.settings.stale_retries || Clock::now() >= stale.deadline;
+      if (!stale.exhausted) {
+        reference.feedback(static_cast<float>(s), "local_prediction_retry",
+          "attempt=" + std::to_string(++stale.attempts) + " " + reason);
+        next_request = Clock::now();
+      }
+      history.rejoin_streak = 0;
+    };
+
+  reference.feedback(static_cast<float>(s), "local_mode_nominal", "Streaming the global trajectory");
   while (!canceled()) {
     const auto stamp = reference.now();
-    const double dt = (stamp-previous).seconds();
-    if (dt < 0) {return fail("Local prediction invalidated by backward ROS time jump");}
+    const double time = (stamp - start).seconds();
+    const double dt = (stamp - previous).seconds();
+    if (dt < 0.0) {return fail("Local prediction invalidated by backward ROS time jump");}
     previous = stamp;
+
+    StreamSample command;
+    if (!stream.sample(time, nominal, reference, command, error, true)) {return fail(error);}
     ToolPoses measured;
-    if (!reference.measure(s, measured, error)) {return fail(error);}
+    if (!reference.measure(command.phase.s, measured, error)) {return fail(error);}
     confirmed = reference.confirm(confirmed, measured);
     BaseCoordinates tracking;
-    if (!reference.track(s, (stamp - start).seconds(), measured, tracking, error)) {return fail(error);}
-    const bool boundary = sampler.empty() || local >= sampler.duration()-1e-9;
+    std::string tracking_reason;
+    const bool tracking_ok = reference.track(command.phase.s, time, measured, tracking, tracking_reason);
+    const bool tracking_progress = std::abs(confirmed - stall_anchor) > 1e-3;
+    if (tracking_progress || std::abs(command.phase.s - confirmed) <= 1e-4) {
+      stalled_for = 0.0;
+      stall_anchor = confirmed;
+    } else if (command.phase.s < 1.0 && std::abs(command.phase.rate) > 1e-6) {
+      stalled_for += dt;
+    }
+    const bool stalled = stalled_for >= std::max(1.0, horizon);
+    if (!tracking_ok || stalled) {
+      enter_recovery(stalled ? "Measured progress stalled" : tracking_reason);
+    }
+
     if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-      auto reply = worker.get();
-      stale = std::move(reply.stale);
-      bool retry_now = stalePrediction(reply.reason);
-      if (!retry_now && !reply.report.explored_paths.empty()) {
-        std_msgs::msg::Header header;
-        header.frame_id = frame;
-        header.stamp = stamp;
-        context.paths.explored->publish(exploredMarkers(header, reply.report.explored_paths));
-      }
-      if (reply.ok) {
-        const auto & report = reply.report;
-        WholeBodyNominal candidate;
-        if (report.segment.progress.size() < 2 || report.segment.progress.size() != report.segment.joints.points.size() ||
-          !candidate.init(report.segment.joints,report.segment.base,error)) {return fail("Invalid local segment: "+error);}
-        const bool improvement = !std::isfinite(report.continuation_cost) ||
-          report.segment_cost < report.continuation_cost-context.settings.prediction.improvement;
-        bool continuous = std::abs(s-report.segment.progress.front()) <= 1e-6;
-        WholeBodyNominalSample first;
-        if (!candidate.sample(0.0,first,error)) {return fail(error);}
-        if (!last.positions.empty()) {
-          const auto prev_joints = Eigen::Map<const Eigen::VectorXd>(last.positions.data(),last.positions.size());
-          const auto & p = last.base_pose.position;
-          const auto & q = last.base_pose.orientation;
-          continuous = continuous && first.joints.size() == prev_joints.size() &&
-            (first.joints-prev_joints).lpNorm<Eigen::Infinity>() <= context.joint_tolerance &&
-            (facing || ((first.pose.translation()-Eigen::Vector3d(p.x,p.y,p.z)).norm() <= context.base_position_tolerance &&
-            Eigen::Quaterniond(first.pose.rotation()).angularDistance(Eigen::Quaterniond(q.w,q.x,q.y,q.z)) <= context.base_orientation_tolerance));
-        }
-        std::ostringstream log;
-        log << "selected_strategy=" << report.selected_strategy << " rho=[";
-        for (size_t i = 0; i < report.rho.size(); ++i) {
-          if (i) {log << ',';}
-          log << report.rho[i];
-        }
-        log << "] sigma_min=";
-        if (report.projected_singular_values.empty()) {log << "unavailable";}
-        else {log << report.projected_singular_values.back();}
-        log << " requested=" << reply.requested << " confirmed=" << confirmed << " cost=" << report.segment_cost
-            << " incumbent=" << report.continuation_cost << " rank=" << report.hierarchy_rank
-            << " configuration_error=" << report.configuration_error << " clearance=" << report.minimum_clearance
-            << " candidates=" << report.candidates << " compute_s=" << report.compute_seconds << " constraints=";
-        for (const auto & id : report.active_constraints) {log << id << ',';}
-        auto & history = request_template.prediction;
-        const bool switching = history.rejoin_periods > 0 && !history.incumbent_strategy.empty() &&
-          history.incumbent_strategy != "nominal";
-        const bool rejoining = switching && report.rejoin_streak >= history.rejoin_periods;
-        const bool hysteresis_preference = switching &&
-          (rejoining ? report.selected_strategy == "nominal" : report.selected_strategy != "nominal");
-        history.rejoin_streak = report.rejoin_streak;
-        const bool accepted = continuous && (boundary || improvement || hysteresis_preference);
-        if (accepted) {
-          history.strategy_names = report.strategy_names;
-          history.strategy_successes = report.strategy_successes;
-          if (!switching || rejoining || report.selected_strategy != "nominal") {
-            history.incumbent_strategy = report.selected_strategy;
+      pending = worker.get();
+      const double observed = time - pending->dispatched;
+      latency = std::max(observed, 0.8 * latency + 0.2 * observed);
+    }
+    const bool exhausted = stream.source == StreamSource::Local &&
+      time - stream.origin + stream.local->start >= stream.local->sampler.duration() - 1e-9;
+    if (pending && (!pending->ok || time + 1e-9 >= pending->apply_at ||
+      (!recovering && !pending->report.recovery_required && std::isfinite(pending->report.continuation_cost))))
+    {
+      auto reply = std::move(*pending);
+      pending.reset();
+      auto & report = reply.report;
+      if (!reply.ok) {
+        if (stalePrediction(reply.reason) || !stale.reason.empty()) {
+          if (reply.reason.find("STALE_SCENE:") == 0) {
+            global_valid = false;
+            local_valid = false;
+            enter_recovery("Collision scene changed during prediction");
           }
-          active = report.segment; sampler = std::move(candidate); local = 0;
-          nav_msgs::msg::Path base_path;
+          retry(reply.reason);
+        } else {
+          history.rejoin_streak = 0;
+          reference.feedback(static_cast<float>(s), "local_prediction_rejected", reply.reason);
+        }
+      } else {
+        stale = {};
+        global_valid = std::isfinite(report.continuation_cost);
+        global_healthy = global_valid && !report.recovery_required;
+        if (report.nominal_checked) {
+          rejoin_position = report.rejoin_position_tolerance;
+          rejoin_orientation = report.rejoin_orientation_tolerance;
+        }
+        const bool needs_recovery = report.recovery_required || !global_valid;
+        if (needs_recovery) {enter_recovery("Predicted nominal continuation is infeasible or stuck");}
+        history.rejoin_streak = report.rejoin_streak;
+        const bool rejoining = history.rejoin_periods == 0 ||
+          report.rejoin_streak >= history.rejoin_periods || history.incumbent_strategy.empty();
+        if (recovering && !needs_recovery && tracking_ok && !stalled && rejoining &&
+          stream.source != StreamSource::Local && time - stream.origin >= stream.splice.duration)
+        {
+          if (stream.source == StreamSource::Hold) {
+            auto target = global_at(time, command);
+            StreamSample joined;
+            if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
+            if (continuous(command, joined, context, facing) &&
+              reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation))
+            {
+              if (!begin_splice(std::move(target), time, command)) {return fail(error);}
+            }
+          }
+        }
+        if (recovering && report.outcome == CheckAction::Result::SUCCESS &&
+          report.selected_strategy != "nominal" && !report.segment.progress.empty())
+        {
+          auto candidate = std::make_shared<LocalStream>();
+          candidate->segment = report.segment;
+          candidate->terminal_rejoins = report.segment_rejoined;
+          if (candidate->segment.progress.size() < 2 ||
+            candidate->segment.progress.size() != candidate->segment.joints.points.size() ||
+            candidate->segment.joints.joint_names != nominal.joint_names() ||
+            !candidate->sampler.init(candidate->segment.joints, candidate->segment.base, error))
+          {return fail("Invalid local segment: " + error);}
+          Stream target;
+          target.source = StreamSource::Local;
+          target.origin = time;
+          target.local = candidate;
+          StreamSample joined;
+          // Prefer the forecast splice point. Trim elapsed trusted motion only
+          // when the late candidate matches the command that actually ran.
+          if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
+          const auto connects = [&] {
+              const double phase_tolerance = 1e-6 + 0.025 *
+                std::max(std::abs(command.phase.rate), std::abs(joined.phase.rate));
+              return std::abs(command.phase.s - joined.phase.s) <= phase_tolerance &&
+                continuous(command, joined, context, facing);
+            };
+          if (!connects()) {
+            candidate->start = std::max(0.0, time - reply.apply_at);
+            if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
+          }
+          const bool switching = !history.incumbent_strategy.empty() && history.rejoin_periods > 0;
+          const bool improvement = report.segment_cost < report.continuation_cost - history.improvement;
+          const bool accepted = connects() &&
+            candidate->start + blend_time <= candidate->sampler.duration() + 1e-9 &&
+            (stream.source != StreamSource::Local || exhausted || improvement || (switching && !rejoining));
+          std::ostringstream details;
+          details << "selected_strategy=" << report.selected_strategy << " rho=[";
+          for (double rho : report.rho) {details << rho << ',';}
+          details << "] sigma_min=";
+          if (report.projected_singular_values.empty()) {details << "unavailable";}
+          else {details << report.projected_singular_values.back();}
+          details << " requested=" << reply.requested << " confirmed=" << confirmed
+                  << " cost=" << report.segment_cost << " incumbent=" << report.continuation_cost
+                  << " rank=" << report.hierarchy_rank << " configuration_error=" << report.configuration_error
+                  << " clearance=" << report.minimum_clearance << " candidates=" << report.candidates
+                  << " compute_s=" << report.compute_seconds << " constraints=";
+          for (const auto & constraint : report.active_constraints) {details << constraint << ',';}
+          reference.feedback(static_cast<float>(s),
+            accepted ? "local_segment_accepted" : "local_segment_retained", details.str());
+          if (accepted) {
+            history.strategy_names = report.strategy_names;
+            history.strategy_successes = report.strategy_successes;
+            history.incumbent_strategy = report.selected_strategy;
+            local_valid = true;
+            if (reply.tracking_recovery) {candidate->recovery_trace = report.trace;}
+            if (!begin_splice(std::move(target), time, command)) {return fail(error);}
+          }
+        }
+        if (report.outcome == CheckAction::Result::SUCCESS && !report.segment.progress.empty()) {
+          nav_msgs::msg::Path base_path, left, right;
           base_path.header.frame_id = frame;
           base_path.header.stamp = stamp;
-          for (size_t i = 0; i < active.progress.size(); ++i) {
-            base_path.poses.push_back(poseMessage(
-              transformPose(active.base.points[i].transforms.front()), frame, stamp));
+          for (const auto & point : report.segment.base.points) {
+            base_path.poses.push_back(poseMessage(transformPose(point.transforms.front()), frame, stamp));
           }
           context.paths.base->publish(base_path);
-          nav_msgs::msg::Path predicted_path;
-          predicted_path.header = base_path.header;
-          if (facing && !report.left_path.poses.empty()) {
-            const auto publish = [&](const auto & publisher, const auto & path) {
-                if (!publisher) {return;}
-                predicted_path.poses = path.poses;
-                for (auto & pose : predicted_path.poses) {pose.header = predicted_path.header;}
-                publisher->publish(predicted_path);
-              };
-            publish(context.paths.predicted, report.left_path);
-            publish(context.paths.right, report.right_path);
-          } else {
+          left = report.left_path;
+          right = report.right_path;
+          if (left.poses.empty()) {
             for (const auto & sample : report.trace) {
-              geometry_msgs::msg::PoseStamped pose;
-              pose.header = predicted_path.header;
-              pose.pose = sample.tip_pose;
-              predicted_path.poses.push_back(pose);
-            }
-            context.paths.predicted->publish(predicted_path);
-            if (facing && context.paths.right) {
-              for (size_t i = 0; i < report.trace.size(); ++i) {
-                predicted_path.poses[i].pose = report.trace[i].right_tool_pose;
-              }
-              context.paths.right->publish(predicted_path);
+              left.poses.emplace_back().pose = sample.tip_pose;
+              if (facing) {right.poses.emplace_back().pose = sample.right_tool_pose;}
             }
           }
+          publishToolPaths(context.paths.predicted, context.paths.right, left, right, base_path.header);
+        } else if (report.outcome != CheckAction::Result::SUCCESS) {
+          reference.feedback(static_cast<float>(s), "local_prediction_rejected", reply.reason);
         }
-        reference.feedback(static_cast<float>(s),accepted ? "local_segment_accepted" : "local_segment_retained",log.str());
-        if (continuous) {
-          stale = {};
-        } else if (!stale.reason.empty()) {
-          reply.reason = "Local segment cannot reconnect continuously";
-          retry_now = true;
-        } else if (boundary && reply.at_boundary) {
-          return fail("Local segment cannot reconnect continuously");
-        }
-      } else if (!stale.reason.empty()) {
-        // The hierarchy may keep changing while the robot settles at the hold.
-        retry_now = true;
-      } else if (!retry_now) {
-        request_template.prediction.rejoin_streak = 0;
-        if ((reply.at_boundary && boundary) || reply.reason.find("NO_LOCAL_CONTINUATION") == 0) {
-          return fail(reply.reason);
-        }
-        // A validated prefix may finish while a prediction based on an older
-        // moving state is in flight. Retry once from its actual endpoint.
-        reference.feedback(static_cast<float>(s),"local_prediction_rejected",reply.reason);
-      }
-      if (retry_now) {
-        request_template.prediction.rejoin_streak = 0;
-        if (!stale.exhausted) {retry(stale, s, reply.reason);}
-      }
-      next_request = clock();
-      if (!retry_now) {
-        next_request += std::chrono::duration_cast<Clock::duration>(
-          std::chrono::duration<double>(context.settings.period));
+        context.paths.acceptVisualization(reply.id, frame, stamp);
       }
     }
-    const bool exhausted = sampler.empty() || local >= sampler.duration()-1e-9;
-    const bool stale_limit = stale.exhausted || clock() >= stale.deadline;
-    if (exhausted && stale_limit) {return fail(stale.reason + "; local prediction retry limit reached");}
-    if (!worker.valid() && !stale_limit && (exhausted || clock() >= next_request)) {
+
+    // Forecasts may arrive while a recovery prefix is still running. Once it
+    // ends, the checked global continuation can carry execution through the gap.
+    const bool nearing_local_end = stream.source == StreamSource::Local &&
+      time - stream.origin + stream.local->start + blend_time >= stream.local->sampler.duration() - 1e-9;
+    const bool global_allowed = global_valid && tracking_ok && !stalled &&
+      reference.allows(command.phase.s, confirmed, measured);
+    const bool rejoining = history.incumbent_strategy.empty() ||
+      history.rejoin_streak >= history.rejoin_periods;
+    const bool early_rejoin = stream.source == StreamSource::Local && stream.local->terminal_rejoins &&
+      global_healthy && rejoining && time - stream.origin >= stream.splice.duration;
+    if ((nearing_local_end || early_rejoin) && global_allowed && stream.origin != time) {
+      auto target = global_at(time, command);
+      StreamSample joined;
+      if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
+      if (continuous(command, joined, context, facing) &&
+        (nearing_local_end ||
+        reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation)))
+      {
+        if (!begin_splice(std::move(target), time, command)) {return fail(error);}
+      }
+    }
+    if (recovering && stream.source == StreamSource::Nominal && global_allowed && global_healthy &&
+      rejoining && time - stream.origin >= stream.splice.duration &&
+      reference.rejoined(measured, command.phase, command.body, rejoin_position, rejoin_orientation))
+    {rejoin();}
+
+    const bool local_running = stream.source == StreamSource::Local &&
+      time - stream.origin + stream.local->start < stream.local->sampler.duration() - 1e-9;
+    const bool local_allowed = local_valid && local_running &&
+      ((tracking_ok && reference.allows(command.phase.s, confirmed, measured)) ||
+      followsRecovery(*stream.local, time - stream.origin, measured, rejoin_position, rejoin_orientation, facing) ||
+      stream.origin == time);
+    if ((stream.source == StreamSource::Nominal && recovering && !global_allowed) ||
+      (stream.source == StreamSource::Local && !local_allowed))
+    {
+      Stream hold;
+      hold.source = StreamSource::Hold;
+      hold.origin = time;
+      hold.hold = previous_command.body.joints.size() ? previous_command : command;
+      stopSample(hold.hold);
+      stream = std::move(hold);
+      command = stream.hold;
+    }
+    if (!stream.sample(time, nominal, reference, command, error)) {return fail(error);}
+    if (dt <= 0.0) {stopSample(command);}
+    s = command.phase.s;
+    since_progress = s > maximum + 1e-8 ? 0.0 : since_progress + dt;
+    maximum = std::max(maximum, s);
+    referenceMessage(command, nominal, stamp, last);
+    reference.publish(command.phase, stamp, last);
+    reference.tracking_feedback(s, tracking);
+    previous_command = command;
+
+    const bool nominal_ended = stream.source == StreamSource::Nominal &&
+      stream.nominal_time + time - stream.origin >= reference.duration;
+    if (nominal_ended && !recovering && reference.reached_goal(measured)) {
+      error = facing ? "Facing goal reached" : "Cartesian pose target reached";
+      return true;
+    }
+    goal_wait = nominal_ended ? goal_wait + dt : 0.0;
+    if (nominal_ended && goal_wait > reference.goal_time_tolerance && !recovering) {
+      return fail("Goal tracking tolerance timed out");
+    }
+    if ((stale.exhausted || Clock::now() >= stale.deadline) &&
+      stream.source != StreamSource::Local)
+    {
+      return fail(stale.reason + "; local prediction retry limit reached");
+    }
+    if (recovering && since_progress > context.check_timeout) {
+      return fail("No sustained local recovery; global replanning required");
+    }
+
+    if (!worker.valid() && !pending && !stale.exhausted && Clock::now() < stale.deadline &&
+      (Clock::now() >= next_request || stream.source == StreamSource::Hold))
+    {
+      const double ahead = std::max(context.settings.lookahead, latency + 0.04);
+      // Leave room to blend out of a moving local segment. Anchoring the check
+      // at its endpoint would postpone a ready continuation until the prefix
+      // has already finished. A held segment can splice immediately.
+      double offset = ahead;
+      if (stream.source == StreamSource::Local) {
+        offset = std::clamp(stream.local->sampler.duration() - stream.local->start -
+          (time - stream.origin) - blend_time, 0.0, ahead);
+      } else if (stream.source == StreamSource::Hold) {
+        offset = 0.0;
+      }
+      StreamSample anchor;
+      if (!stream.sample(time + offset, nominal, reference, anchor, error)) {return fail(error);}
       auto goal = request_template;
-      goal.prediction.incumbent = active;
-      goal.prediction.incumbent_elapsed = local;
-      goal.prediction.start_progress = s;
-      goal.prediction.maximum_progress = maximum;
+      goal.prediction.start_progress = anchor.phase.s;
+      goal.prediction.maximum_progress = std::max(maximum, anchor.phase.s);
+      goal.prediction.application_offset = offset;
+      goal.prediction.streamed_stamp = stamp;
+      goal.prediction.force_recovery = !tracking_ok || stalled;
+      goal.prediction.visualization_id = static_cast<uint64_t>(Clock::now().time_since_epoch().count());
+      const Stream global_stream = global_at(time + offset, anchor);
+      const auto stale_deadline = stale.deadline;
+      next_request = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(context.settings.period));
       worker = std::async(std::launch::async,
-        [&, goal = std::move(goal), exhausted, retries = stale]() mutable {
+        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, stale_deadline]() mutable {
           Reply reply;
           reply.requested = goal.prediction.start_progress;
-          reply.at_boundary = exhausted;
-          reply.stale = std::move(retries);
-          const auto & joint_names = goal.nominal_joints.joint_names;
-          const auto attempt_canceled = [&] {return canceled() || clock() >= reply.stale.deadline;};
+          reply.dispatched = time;
+          reply.apply_at = time + offset;
+          reply.id = goal.prediction.visualization_id;
+          reply.tracking_recovery = goal.prediction.force_recovery;
+          const auto attempt_canceled = [&] {return canceled() || Clock::now() >= stale_deadline;};
+          if (!sampleWindow(predicted, nominal, reference, time, ahead + horizon,
+              goal.prediction.streamed_prefix, reply.reason) ||
+            !sampleWindow(global_stream, nominal, reference, time + offset, horizon,
+              goal.prediction.global_continuation, reply.reason))
+          {return reply;}
+          const auto & names = goal.nominal_joints.joint_names;
           const auto snapshot = [&](auto & scene) {
-              return context.moveit.snapshot(joint_names, context.state_timeout, context.state_max_age,
+              return context.moveit.snapshot(names, context.state_timeout, context.state_max_age,
                 scene, reply.reason, attempt_canceled);
             };
-          while (!attempt_canceled()) {
-            goal.validation_id = 0;
-            reply.reason.clear();
-            reply.report = CheckAction::Result();
-            planning_scene::PlanningScenePtr before, after;
-            if (!snapshot(before)) {break;}
-            before->getPlanningSceneMsg(goal.prediction.scene);
-            const auto deadline = std::min<Deadline>(reply.stale.deadline,
-              clock() + std::chrono::duration<double>(context.check_timeout));
-            CheckHandle::WrappedResult result;
-            if (!controllerRequest<CheckAction>(
-                context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {break;}
-            if (result.result) {reply.report = std::move(*result.result);}
-            if (!result.result || result.code != rclcpp_action::ResultCode::SUCCEEDED ||
-              reply.report.outcome != CheckAction::Result::SUCCESS || !reply.report.validation_id)
-            {
-              reply.reason = result.result ? reply.report.code + ": " + reply.report.message :
-                "Missing local prediction";
-              break;
-            }
-            if (!snapshot(after)) {break;}
-            moveit_msgs::msg::PlanningScene fresh;
-            after->getPlanningSceneMsg(fresh);
-            const auto & original = goal.prediction.scene;
-            if (original.world != fresh.world ||
-              original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
-              original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
-              original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
-              original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
-            {
-              reply.reason = "STALE_SCENE: collision geometry changed";
-              break;
-            }
-            for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
-              if (joint->getVariableCount() != 1) {continue;}
-              const auto & name = joint->getVariableNames().front();
-              if (std::find(joint_names.begin(), joint_names.end(), name) == joint_names.end() &&
-                std::abs(after->getCurrentState().getVariablePosition(name) -
-                before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
-              {
-                reply.reason = "STALE_SCENE: passive joint changed";
-                return reply;
-              }
-            }
-            goal.validation_id = reply.report.validation_id;
-            if (!controllerRequest<CheckAction>(
-                context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {break;}
-            reply.ok = result.result && result.code == rclcpp_action::ResultCode::SUCCEEDED &&
-              result.result->outcome == CheckAction::Result::SUCCESS &&
-              result.result->validation_id == goal.validation_id;
-            if (attempt_canceled()) {
-              reply.ok = false;
-              break;
-            }
-            if (reply.ok) {return reply;}
-            if (!result.result || result.result->code != "STALE_SNAPSHOT") {
-              reply.reason = result.result ? result.result->code + ": " + result.result->message :
-                "Missing local prediction revalidation";
-              break;
-            }
-            reply.reason = result.result->code + ": " + result.result->message;
-            if (!retry(reply.stale, reply.requested, reply.reason)) {break;}
-            goal.prediction.rejoin_streak = 0;
-            // Revalidate a new simulation and token from a fresh controller and scene snapshot.
+          planning_scene::PlanningScenePtr before, after;
+          if (!snapshot(before)) {return reply;}
+          before->getPlanningSceneMsg(goal.prediction.scene);
+          const auto deadline = std::min<Deadline>(stale_deadline,
+            Clock::now() + std::chrono::duration<double>(context.check_timeout));
+          CheckHandle::WrappedResult result;
+          if (!controllerRequest<CheckAction>(
+              context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {return reply;}
+          if (result.result) {
+            reply.report = std::move(*result.result);
+            if (!reply.report.code.empty()) {reply.reason = reply.report.code + ": " + reply.report.message;}
           }
-          if (clock() >= reply.stale.deadline) {
-            reply.stale.exhausted = true;
-            reply.reason = reply.stale.reason;
+          if (!result.result || !reply.report.validation_id ||
+            (reply.report.outcome != CheckAction::Result::SUCCESS && !reply.report.nominal_checked))
+          {
+            if (reply.reason.empty()) {reply.reason = "Missing local prediction";}
+            return reply;
+          }
+          if (!snapshot(after)) {return reply;}
+          moveit_msgs::msg::PlanningScene fresh;
+          after->getPlanningSceneMsg(fresh);
+          const auto & original = goal.prediction.scene;
+          if (original.world != fresh.world ||
+            original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
+            original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
+            original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
+            original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
+          {
+            reply.reason = "STALE_SCENE: collision geometry changed";
+            return reply;
+          }
+          for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
+            if (joint->getVariableCount() != 1) {continue;}
+            const auto & name = joint->getVariableNames().front();
+            if (std::find(names.begin(), names.end(), name) == names.end() &&
+              std::abs(after->getCurrentState().getVariablePosition(name) -
+              before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
+            {
+              reply.reason = "STALE_SCENE: passive joint changed";
+              return reply;
+            }
+          }
+          goal.validation_id = reply.report.validation_id;
+          if (!controllerRequest<CheckAction>(
+              context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {return reply;}
+          reply.ok = !attempt_canceled() && result.result &&
+            result.code == rclcpp_action::ResultCode::SUCCEEDED &&
+            result.result->outcome == CheckAction::Result::SUCCESS &&
+            result.result->validation_id == goal.validation_id;
+          if (!reply.ok) {
+            reply.reason = result.result ? result.result->code + ": " + result.result->message :
+              "Missing local prediction revalidation";
           }
           return reply;
         });
     }
-    if (!sampler.empty()) {
-      const double next = std::min(sampler.duration(),local+dt);
-      const auto phase = segmentPhase(active,next);
-      if (!reference.allows(phase.s, confirmed, measured)) {
-        return fail(facing ? "Validated progress no longer agrees with the measured facing geometry" :
-          "Validated progress no longer agrees with the measured tip");
-      }
-      const bool moving = dt > 0 && next > local;
-      local = next; s = phase.s;
-      double gained = s-maximum;
-      maximum = std::max(maximum,s);
-      no_progress = gained > 1e-8 ? 0.0 : no_progress+dt;
-      if (!sampler.reference(local, stamp, last, error, !moving)) {return fail(error);}
-      reference.publish({s, moving ? phase.rate : 0.0}, stamp, last);
-      reference.tracking_feedback(s, tracking);
-      if (s >= 1.0-1e-9 && reference.reached_goal(measured)) {
-        const auto nominal = global.sample(1,0);
-        planning_scene::PlanningScenePtr current;
-        if (!context.moveit.snapshot(request_template.nominal_joints.joint_names,context.state_timeout,context.state_max_age,current,error,canceled))
-        {return fail(error);}
-        const auto & state = current->getCurrentState();
-        double squared = 0.0;
-        if (!facing) {
-          const auto base_error = cartesianTrackingError(
-            nominal.pose, state.getGlobalLinkTransform(context.base_frame), Eigen::Matrix3d::Identity());
-          squared = base_error.head<3>().squaredNorm()/std::pow(context.settings.prediction.position_scale,2) +
-            base_error.tail<3>().squaredNorm()/std::pow(context.settings.prediction.angle_scale,2);
-        }
-        for (size_t i = 0; i < request_template.nominal_joints.joint_names.size(); ++i) {
-          squared += std::pow((state.getVariablePosition(request_template.nominal_joints.joint_names[i])-nominal.joints(i))/
-            context.settings.prediction.angle_scale,2);
-        }
-        if (std::sqrt(squared) <= context.settings.prediction.recovery_threshold) {
-          error = facing ? "Measured facing geometry and arms reached global endpoint" :
-            "Measured tip and whole body reached global endpoint"; return true;
-        }
-      }
-      if (no_progress > context.check_timeout && stale.reason.empty() &&
-        (!exhausted || !worker.valid()))
-      {
-        return fail("No sustained local recovery; global replanning required");
-      }
-    } else if (facing) {
-      reference.publish({s, 0.0}, stamp, last);
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    next_tick = std::max(next_tick + std::chrono::milliseconds(10), Clock::now());
+    std::this_thread::sleep_until(next_tick);
   }
-  error = "Predictive execution canceled"; return false;
+  error = "Predictive execution canceled";
+  return false;
 }
 
 }  // namespace sura_manipulation_actions

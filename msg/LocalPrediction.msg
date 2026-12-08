@@ -37,3 +37,12 @@ uint32 rejoin_streak
 float64[] weights [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
 # Wall seconds for continuing candidate paths. Zero inherits budget.
 float64 visualization_budget 0.0
+# Timed references for supervision. The prefix begins at streamed_stamp and
+# reaches the decision point at application_offset.
+LocalSegment streamed_prefix
+builtin_interfaces/Time streamed_stamp
+float64 application_offset
+LocalSegment global_continuation
+bool force_recovery
+uint64 visualization_id
+float64 blend_time 0.2

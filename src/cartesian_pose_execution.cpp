@@ -453,6 +453,13 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
 
   PredictiveReference reference;
   reference.initial_progress = path.duration() == 0 ? 1.0 : 0.0;
+  reference.duration = path.duration();
+  reference.goal_time_tolerance = rclcpp::Duration(pending.tracking_tolerances.goal_time_tolerance).seconds();
+  reference.nominal_phase = [&](double elapsed) {
+      const double u = path.duration() > 0.0 ? std::clamp(elapsed / path.duration(), 0.0, 1.0) : 1.0;
+      const double rate = u > 0.0 && u < 1.0 ? 30.0 * u * u * (1-u) * (1-u) / path.duration() : 0.0;
+      return PathPhase{path.timedProgress(elapsed), rate};
+    };
   reference.now = [this] {return now();};
   reference.canceled = [&] {
       return stopped_.load() || !execution_active_.load() ||
@@ -480,6 +487,10 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
       return within(poseError(path.atProgress(1), measured.left, axes, pending.pose_activation),
         pending.tracking_tolerances.tip_goal);
     };
+  reference.rejoined = [&](const ToolPoses & measured, PathPhase phase,
+      const WholeBodyNominalSample &, double position, double orientation) {
+      return posesWithin(path.atProgress(phase.s), measured.left, position, orientation);
+    };
   reference.publish = [&](PathPhase phase, const rclcpp::Time & stamp, msg::RobotNominalReference & nominal) {
       auto ref = poseMessage(path.atProgress(phase.s), reference_frame_, stamp);
       geometry_msgs::msg::TwistStamped ff;
@@ -501,7 +512,7 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
   return sura_manipulation_actions::executePredictive(
     {*context_, *moveit_node_, endpoint.checker, predictive_paths_, local_planner_, base_frame_,
       state_timeout_, state_max_age_, stpik_timeout_, start_joint_tolerance_,
-      base_position_tolerance_, base_orientation_tolerance_},
+      base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_, endpoint.check_action},
     reference, std::move(request_template), last, error);
 }
 

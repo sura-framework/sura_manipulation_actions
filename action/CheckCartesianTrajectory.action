@@ -100,6 +100,11 @@ string blocking_reason
 string[] strategy_names
 uint32[] strategy_successes
 uint32 rejoin_streak
+bool recovery_required
+bool segment_rejoined
+float64 rejoin_position_tolerance
+float64 rejoin_orientation_tolerance
+bool nominal_checked
 ---
 
 float32 progress

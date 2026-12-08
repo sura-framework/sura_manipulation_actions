@@ -82,6 +82,8 @@ protected:
 
   virtual bool legacyFacing() const {return false;}
   virtual double distanceSettleTime() const {return 2.5;}
+  virtual double nominalDuration() const {return 1.0;}
+  virtual double predictionPeriod() const {return 2.0;}
 
   void SetUp() override
   {
@@ -98,7 +100,7 @@ protected:
       rclcpp::Parameter("robot_description_semantic", std::string(kSrdf)),
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
       rclcpp::Parameter("execution_backend", "controller"),
-      rclcpp::Parameter("local_planner.period", 2.0),
+      rclcpp::Parameter("local_planner.period", predictionPeriod()),
       rclcpp::Parameter("local_planner.stale_retry_timeout", 0.6),
       rclcpp::Parameter("local_planner.stale_retries", 10000),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
@@ -344,7 +346,7 @@ protected:
         const double left = left_position_.load() + (goal->preparation_id ? posture_joint_delta_ : 0.0);
         const double move = goal->facing_path.points.back().distance - goal->facing_path.points.front().distance;
         // The returned joint schedule is deliberately different from the geometric timing.
-        constexpr double duration = 1.0;
+        const double duration = nominalDuration();
         for (int k = 0; k <= 4; ++k) {
           const double u = k / 4.0;
           trajectory_msgs::msg::JointTrajectoryPoint point;
@@ -358,6 +360,7 @@ protected:
         }
         handle->succeed(result);
       });
+    checker_group_ = fake_->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     checker_ = rclcpp_action::create_server<CheckAction>(
       fake_, tasks + "/check_cartesian_trajectory",
       [](const rclcpp_action::GoalUUID &, std::shared_ptr<const CheckAction::Goal>) {
@@ -399,10 +402,28 @@ protected:
         result->outcome = CheckAction::Result::SUCCESS;
         result->validation_id = check;
         if (predictive) {
-          result->segment.joints = goal->nominal_joints;
-          result->segment.base = goal->nominal_base;
-          result->segment.progress = goal->prediction.global_progress;
+          const int prediction = ++predictions_;
+          const int delay = prediction == 1 ? first_prediction_delay_ms_.load() : later_prediction_delay_ms_.load();
+          std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+          result->segment = goal->prediction.global_continuation;
+          result->nominal_checked = true;
+          result->rejoin_position_tolerance = 0.005;
+          result->rejoin_orientation_tolerance = 0.01;
           result->selected_strategy = "nominal";
+          if (prediction == 1 && recover_first_) {
+            result->recovery_required = true;
+            result->continuation_cost = first_infeasible_ ? std::numeric_limits<double>::infinity() : 1.0;
+            result->segment_cost = 0.1;
+            result->selected_strategy = "physical_progress";
+            const auto & points = result->segment.joints.points;
+            const double duration = rclcpp::Duration(points.back().time_from_start).seconds();
+            for (auto & point : result->segment.joints.points) {
+              const double phase = std::acos(-1.0) *
+                rclcpp::Duration(point.time_from_start).seconds() / duration;
+              point.positions.front() += 0.00025 * std::pow(std::sin(phase), 2);
+              point.velocities.front() += 0.00025 * std::acos(-1.0) * std::sin(2.0 * phase) / duration;
+            }
+          }
         }
         result->left_path.header.frame_id = result->right_path.header.frame_id =
           goal->trajectory.header.frame_id;
@@ -416,7 +437,7 @@ protected:
           right.pose.position.y = 0.456;
         }
         handle->succeed(result);
-      });
+      }, rcl_action_server_get_default_options(), checker_group_);
     // A fake robot: the measured joints follow the robot_nominal reference when asked to.
     nominal_sub_ = fake_->create_subscription<msg::RobotNominalReference>(
       tasks + "/tasks/robot_nominal/reference", rclcpp::QoS(10).reliable(),
@@ -565,6 +586,9 @@ protected:
   rclcpp_action::Server<PrepareAction>::SharedPtr preparer_;
   std::vector<PrepareAction::Goal> prepared_;
   rclcpp_action::Server<CheckAction>::SharedPtr checker_;
+  rclcpp::CallbackGroup::SharedPtr checker_group_;
+  std::atomic_int predictions_{0}, first_prediction_delay_ms_{0}, later_prediction_delay_ms_{0};
+  std::atomic_bool recover_first_{false}, first_infeasible_{false};
   std::vector<CheckAction::Goal> checked_;
   rclcpp::Service<rcl_interfaces::srv::SetParameters>::SharedPtr task_parameters_service_;
   bool followers_enabled_ = true;
@@ -1636,6 +1660,58 @@ TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresFacingStpikAndT
 class PredictiveFacingActionServerTest : public CartesianActionServerTest
 {
 protected:
+  double nominalDuration() const override {return 2.0;}
+  double predictionPeriod() const override {return 0.1;}
+
+  PlanAction::Goal predictiveGoal() const
+  {
+    auto request = goal(true);
+    request.execution_backend = "facing";
+    request.optimize_trajectory_nominal = true;
+    request.use_predictive_local_planner = true;
+    return request;
+  }
+
+  void checkStreamContinuity()
+  {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    ASSERT_GT(nominals_.size(), 50u);
+    for (std::size_t i = 1; i + 1 < nominals_.size(); ++i) {
+      const auto & a = nominals_[i - 1];
+      const auto & b = nominals_[i];
+      const double dt = (rclcpp::Time(b.header.stamp) - rclcpp::Time(a.header.stamp)).seconds();
+      ASSERT_GT(dt, 0.0);
+      EXPECT_LT(dt, 0.1);
+      const double expected = (a.velocities.front() + b.velocities.front()) * dt / 2.0;
+      EXPECT_NEAR(b.positions.front() - a.positions.front(), expected, 7e-5);
+      if (b.positions.front() < -0.001 && b.positions.front() > -0.009) {
+        EXPECT_LT(b.velocities.front(), -1e-4);
+      }
+    }
+  }
+
+  void runRecovery(bool infeasible, int delay_ms)
+  {
+    facing_ready_.store(true);
+    recover_first_.store(true);
+    first_infeasible_.store(infeasible);
+    later_prediction_delay_ms_.store(delay_ms);
+    const auto handle = sendGoal(predictiveGoal());
+    ASSERT_TRUE(handle);
+    auto result = client_->async_get_result(handle);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_EQ(result.get().code, rclcpp_action::ResultCode::SUCCEEDED);
+    checkStreamContinuity();
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    const auto recovery = std::find(stages_.begin(), stages_.end(), "local_mode_recovery");
+    ASSERT_NE(recovery, stages_.end());
+    const auto accepted = std::find(recovery, stages_.end(), "local_segment_accepted");
+    ASSERT_NE(accepted, stages_.end());
+    const auto rejoined = std::find(accepted, stages_.end(), "local_rejoined");
+    ASSERT_NE(rejoined, stages_.end());
+    EXPECT_NE(std::find(rejoined, stages_.end(), "local_mode_nominal"), stages_.end());
+  }
+
   void runWithStaleRevalidation(bool always_stale)
   {
     facing_ready_.store(true);
@@ -1653,7 +1729,7 @@ protected:
     EXPECT_EQ(finished.result->success, !always_stale) << finished.result->message;
     EXPECT_EQ(finished.code, always_stale ?
       rclcpp_action::ResultCode::ABORTED : rclcpp_action::ResultCode::SUCCEEDED);
-    const std::string expected_stage = always_stale ? "local_replan_required" : "local_segment_accepted";
+    const std::string expected_stage = always_stale ? "local_replan_required" : "local_mode_nominal";
     ASSERT_TRUE(waitUntil([this, &expected_stage]() {
       std::lock_guard<std::mutex> lock(observation_mutex_);
       return std::find(stages_.begin(), stages_.end(), expected_stage) != stages_.end();
@@ -1673,7 +1749,7 @@ protected:
     EXPECT_NE(tokens[1], tokens[3]);
     const bool accepted = std::find(stages_.begin(), stages_.end(), "local_segment_accepted") != stages_.end();
     const bool replan = std::find(stages_.begin(), stages_.end(), "local_replan_required") != stages_.end();
-    EXPECT_EQ(accepted, !always_stale);
+    EXPECT_FALSE(accepted);
     EXPECT_EQ(replan, always_stale);
     if (always_stale) {
       EXPECT_NE(finished.result->message.find("local prediction retry limit reached"), std::string::npos);
@@ -1689,6 +1765,58 @@ TEST_F(PredictiveFacingActionServerTest, RechecksWithFreshSnapshotAfterStaleVali
 TEST_F(PredictiveFacingActionServerTest, TimesOutWhenRevalidationRemainsStale)
 {
   runWithStaleRevalidation(true);
+}
+
+TEST_F(PredictiveFacingActionServerTest, SlowHealthyPredictionLeavesTheTimedGlobalStreamUntouched)
+{
+  facing_ready_.store(true);
+  first_prediction_delay_ms_.store(850);
+  const auto handle = sendGoal(predictiveGoal());
+  ASSERT_TRUE(handle);
+  ASSERT_TRUE(waitUntil([this]() {return predictions_.load() > 0;}));
+  ASSERT_TRUE(waitUntil([this]() {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    return !nominals_.empty() && nominals_.back().positions.front() < -0.001;
+  }, 0.65));
+  EXPECT_EQ(stpik_revalidations_.load(), 0);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  ASSERT_TRUE(finished.result->success) << finished.result->message;
+  checkStreamContinuity();
+
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_EQ(std::find(stages_.begin(), stages_.end(), "local_segment_accepted"), stages_.end());
+  const auto ordinary = std::find_if(checked_.begin(), checked_.end(),
+    [](const auto & check) {return check.prediction.global_progress.empty();});
+  ASSERT_NE(ordinary, checked_.end());
+  WholeBodyNominal global;
+  std::string reason;
+  ASSERT_TRUE(global.init(ordinary->nominal_joints, ordinary->nominal_base, reason)) << reason;
+  const auto first = rclcpp::Time(nominals_.front().header.stamp);
+  for (size_t i = 0; i + 1 < nominals_.size(); ++i) {
+    const auto & nominal = nominals_[i];
+    WholeBodyNominalSample expected;
+    ASSERT_TRUE(global.sample((rclcpp::Time(nominal.header.stamp) - first).seconds(), expected, reason));
+    EXPECT_NEAR(nominal.positions.front(), expected.joints(0), 2e-5);
+    EXPECT_NEAR(nominal.velocities.front(), expected.joint_velocities(0), 2e-4);
+  }
+  const auto prediction = std::find_if(checked_.begin(), checked_.end(),
+    [](const auto & check) {return !check.prediction.global_progress.empty();});
+  ASSERT_NE(prediction, checked_.end());
+  EXPECT_NEAR(prediction->prediction.application_offset, 0.5, 1e-6);
+  EXPECT_GT(prediction->prediction.start_progress, 0.1);
+}
+
+TEST_F(PredictiveFacingActionServerTest, InfeasibleNominalRecoversAndRejoinsContinuously)
+{
+  runRecovery(true, 0);
+}
+
+TEST_F(PredictiveFacingActionServerTest, LateRecoveryPredictionContinuesOnValidGlobalTrajectory)
+{
+  runRecovery(false, 750);
 }
 
 TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointSchedule)

@@ -35,4 +35,11 @@ inline geometry_msgs::msg::PoseStamped poseMessage(
   return result;
 }
 
+inline bool posesWithin(const Eigen::Isometry3d & a, const Eigen::Isometry3d & b,
+  double position, double orientation)
+{
+  return (a.translation() - b.translation()).norm() <= position &&
+    Eigen::Quaterniond(a.rotation()).angularDistance(Eigen::Quaterniond(b.rotation())) <= orientation;
+}
+
 }  // namespace sura_manipulation_actions

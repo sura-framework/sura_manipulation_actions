@@ -10,6 +10,8 @@
     local_planner.horizon: 0.5
     local_planner.budget: 1.0
     local_planner.visualization_budget: 0.0  # Inherit local_planner.budget.
+    local_planner.blend_time: 0.2
+    local_planner.lookahead: 0.0  # Inherit local_planner.horizon.
     local_planner.stale_retry_timeout: 5.0
     local_planner.stale_retries: 10
     local_planner.retreat_window: 0.05

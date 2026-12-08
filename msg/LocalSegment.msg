@@ -3,3 +3,5 @@
 float64[] progress
 trajectory_msgs/JointTrajectory joints
 trajectory_msgs/MultiDOFJointTrajectory base
+# Optional progress tangents at each knot for C1 interpolation.
+float64[] progress_rates
