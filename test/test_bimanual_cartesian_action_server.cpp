@@ -98,6 +98,9 @@ protected:
       rclcpp::Parameter("robot_description_semantic", std::string(kSrdf)),
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
       rclcpp::Parameter("execution_backend", "controller"),
+      rclcpp::Parameter("local_planner.period", 2.0),
+      rclcpp::Parameter("local_planner.stale_retry_timeout", 0.6),
+      rclcpp::Parameter("local_planner.stale_retries", 10000),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
       rclcpp::Parameter("arms.A.group", "left"),
       rclcpp::Parameter("arms.A.tip_frame", "left_tip"),
@@ -362,20 +365,25 @@ protected:
       },
       [](std::shared_ptr<CheckHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
       [this](std::shared_ptr<CheckHandle> handle) {
+        const auto goal = handle->get_goal();
+        const bool predictive = !goal->prediction.global_progress.empty();
         {
           std::lock_guard<std::mutex> lock(observation_mutex_);
-          checked_.push_back(*handle->get_goal());
+          checked_.push_back(*goal);
         }
         auto result = std::make_shared<CheckAction::Result>();
-        if (handle->get_goal()->validation_id != 0) {
+        if (goal->validation_id != 0) {
           ++stpik_revalidations_;
-          if (stale_stpik_snapshot_) {
+          const int remaining = predictive ? stale_predictive_validations_.load() : 0;
+          if (stale_stpik_snapshot_ || remaining != 0) {
+            if (remaining > 0) {--stale_predictive_validations_;}
             result->outcome = CheckAction::Result::UNAVAILABLE;
             result->code = "STALE_SNAPSHOT";
+            if (predictive) {result->message = "Effective task hierarchy changed";}
             handle->abort(result);
           } else {
             result->outcome = CheckAction::Result::SUCCESS;
-            result->validation_id = handle->get_goal()->validation_id;
+            result->validation_id = goal->validation_id;
             handle->succeed(result);
           }
           return;
@@ -390,8 +398,14 @@ protected:
         }
         result->outcome = CheckAction::Result::SUCCESS;
         result->validation_id = check;
+        if (predictive) {
+          result->segment.joints = goal->nominal_joints;
+          result->segment.base = goal->nominal_base;
+          result->segment.progress = goal->prediction.global_progress;
+          result->selected_strategy = "nominal";
+        }
         result->left_path.header.frame_id = result->right_path.header.frame_id =
-          handle->get_goal()->trajectory.header.frame_id;
+          goal->trajectory.header.frame_id;
         for (double x : {-0.65, -0.66, -0.67}) {
           auto & left = result->left_path.poses.emplace_back();
           left.pose.orientation.w = 1.0;
@@ -496,6 +510,9 @@ protected:
         std::lock_guard<std::mutex> lock(observation_mutex_);
         stage_ = msg->current_stage; message_ = msg->message;
         stages_.push_back(stage_);
+        if (stage_ == "local_prediction_retry" && first_retry_message_.empty()) {
+          first_retry_message_ = message_;
+        }
       };
     auto sent = client_->async_send_goal(goal, options);
     if (sent.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {return {};}
@@ -554,7 +571,7 @@ protected:
   std::vector<std::string> transition_events_;
   std::atomic_int stpik_checks_{0}, stpik_revalidations_{0};
   std::atomic_bool stale_stpik_snapshot_{false};
-  std::atomic_int rejected_stpik_checks_{0};
+  std::atomic_int rejected_stpik_checks_{0}, stale_predictive_validations_{0};
   std::atomic_bool safety_available_{true};
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
@@ -587,7 +604,7 @@ protected:
   std::atomic_int visual_refreshes_{0};
   std::atomic<double> right_position_{0.0};
   mutable std::mutex observation_mutex_;
-  std::string stage_, message_;
+  std::string stage_, message_, first_retry_message_;
   std::vector<std::string> stages_;
   trajectory_msgs::msg::JointTrajectory published_;
   nav_msgs::msg::Path path_view_;
@@ -1408,7 +1425,7 @@ TEST_F(InitialPostureActionServerTest, RejectsAChangedStartBeforeStreaming)
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
-  left_position_.store(0.36);
+  left_position_.store(0.40);  // Planned at 0.35 m.
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   const auto response = trigger(execute_);
   ASSERT_TRUE(response);
@@ -1422,6 +1439,30 @@ TEST_F(InitialPostureActionServerTest, RejectsAChangedStartBeforeStreaming)
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_TRUE(nominals_.empty());
   EXPECT_TRUE(references_.empty());
+}
+
+TEST_F(InitialPostureActionServerTest, AcceptsStartDriftWithinFacingTolerance)
+{
+  auto handle = sendGoal(initialPostureGoal());
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {return waiting("Proposal published");}));
+  left_position_.store(0.36);  // Planned at 0.35 m.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  measured_facing_distance_.store(2.35);
+  follow_facing_.store(true);
+  const auto response = trigger(execute_);
+  ASSERT_TRUE(response);
+  ASSERT_TRUE(response->success) << response->message;
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get();
+  ASSERT_TRUE(finished.result);
+  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::SUCCEEDED);
+  EXPECT_TRUE(finished.result->success) << finished.result->message;
+  EXPECT_EQ(stpik_checks_.load(), 2);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_FALSE(nominals_.empty());
+  EXPECT_FALSE(references_.empty());
 }
 
 TEST(FacingOffsetReplanToleranceTest, IgnoresThirtyDegreesOfLocalRoll)
@@ -1590,6 +1631,64 @@ TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresFacingStpikAndT
   const auto valid = sendGoal(request);
   ASSERT_TRUE(valid);
   client_->async_cancel_goal(valid);
+}
+
+class PredictiveFacingActionServerTest : public CartesianActionServerTest
+{
+protected:
+  void runWithStaleRevalidation(bool always_stale)
+  {
+    facing_ready_.store(true);
+    stale_predictive_validations_.store(always_stale ? -1 : 1);
+    auto request = goal(true);
+    request.execution_backend = "facing";
+    request.optimize_trajectory_nominal = true;
+    request.use_predictive_local_planner = true;
+    auto handle = sendGoal(request);
+    ASSERT_TRUE(handle);
+    auto result = client_->async_get_result(handle);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto finished = result.get();
+    ASSERT_TRUE(finished.result);
+    EXPECT_EQ(finished.result->success, !always_stale) << finished.result->message;
+    EXPECT_EQ(finished.code, always_stale ?
+      rclcpp_action::ResultCode::ABORTED : rclcpp_action::ResultCode::SUCCEEDED);
+    const std::string expected_stage = always_stale ? "local_replan_required" : "local_segment_accepted";
+    ASSERT_TRUE(waitUntil([this, &expected_stage]() {
+      std::lock_guard<std::mutex> lock(observation_mutex_);
+      return std::find(stages_.begin(), stages_.end(), expected_stage) != stages_.end();
+    }));
+
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    EXPECT_EQ(first_retry_message_, "attempt=1 STALE_SNAPSHOT: Effective task hierarchy changed");
+    std::vector<uint64_t> tokens;
+    for (const auto & check : checked_) {
+      if (!check.prediction.global_progress.empty()) {tokens.push_back(check.validation_id);}
+    }
+    ASSERT_GE(tokens.size(), 4u);
+    EXPECT_EQ(tokens[0], 0u);
+    EXPECT_NE(tokens[1], 0u);
+    EXPECT_EQ(tokens[2], 0u);
+    EXPECT_NE(tokens[3], 0u);
+    EXPECT_NE(tokens[1], tokens[3]);
+    const bool accepted = std::find(stages_.begin(), stages_.end(), "local_segment_accepted") != stages_.end();
+    const bool replan = std::find(stages_.begin(), stages_.end(), "local_replan_required") != stages_.end();
+    EXPECT_EQ(accepted, !always_stale);
+    EXPECT_EQ(replan, always_stale);
+    if (always_stale) {
+      EXPECT_NE(finished.result->message.find("local prediction retry limit reached"), std::string::npos);
+    }
+  }
+};
+
+TEST_F(PredictiveFacingActionServerTest, RechecksWithFreshSnapshotAfterStaleValidation)
+{
+  runWithStaleRevalidation(false);
+}
+
+TEST_F(PredictiveFacingActionServerTest, TimesOutWhenRevalidationRemainsStale)
+{
+  runWithStaleRevalidation(true);
 }
 
 TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointSchedule)

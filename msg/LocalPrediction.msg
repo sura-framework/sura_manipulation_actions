@@ -35,3 +35,5 @@ uint32 rejoin_streak
 # Configuration, Cartesian, terminal, inverse clearance, smoothness, exploration,
 # manipulability and continuability. A six-element array omits the last two terms.
 float64[] weights [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
+# Wall seconds for continuing candidate paths. Zero inherits budget.
+float64 visualization_budget 0.0

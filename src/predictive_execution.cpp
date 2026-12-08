@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <sstream>
 #include <thread>
 
@@ -15,6 +16,21 @@ namespace
 {
 using CheckAction = action::CheckCartesianTrajectory;
 using CheckHandle = rclcpp_action::ClientGoalHandle<CheckAction>;
+using Clock = std::chrono::steady_clock;
+using Deadline = std::chrono::time_point<Clock, std::chrono::duration<double>>;
+
+struct StaleRetries
+{
+  Deadline deadline = Deadline::max();
+  uint32_t attempts = 0;
+  bool exhausted = false;
+  std::string reason;
+};
+
+bool stalePrediction(const std::string & reason)
+{
+  return reason.find("STALE_SNAPSHOT:") == 0 || reason.find("STALE_SCENE:") == 0;
+}
 
 template<typename T>
 T parameter(rclcpp_lifecycle::LifecycleNode & node, const std::string & name, const T & fallback)
@@ -61,7 +77,6 @@ visualization_msgs::msg::MarkerArray exploredMarkers(const std_msgs::msg::Header
     marker.color.a = 0.85F;
     marker.points.reserve(poses.size());
     for (const auto & pose : poses) {marker.points.push_back(pose.position);}
-    if (right) {std::swap(marker.color.r, marker.color.g);}
   };
   for (const auto & path : paths) {
     append(path.poses, path.rejoined, false);
@@ -81,6 +96,14 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   settings.progress_rate_scale = parameter<double>(node, "local_planner.progress_rate_scale", 1.0);
   settings.horizon = parameter<double>(node, "local_planner.horizon", settings.horizon);
   settings.budget = parameter<double>(node, "local_planner.budget", settings.budget);
+  settings.visualization_budget = parameter<double>(node, "local_planner.visualization_budget", 0.0);
+  stale_retry_timeout = parameter<double>(node, "local_planner.stale_retry_timeout", 5.0);
+  if (!std::isfinite(stale_retry_timeout) || stale_retry_timeout <= 0.0 ||
+    !std::isfinite(settings.visualization_budget) || settings.visualization_budget < 0.0)
+  {
+    error = "Local planner retry timeout must be finite and positive, and visualization budget finite and nonnegative";
+    return false;
+  }
   settings.retreat_window = parameter<double>(node, "local_planner.retreat_window", settings.retreat_window);
   settings.gain = parameter<double>(node, "local_planner.gain", settings.gain);
   settings.amplitude = parameter<double>(node, "local_planner.amplitude", settings.amplitude);
@@ -98,6 +121,7 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
       std::make_pair("random_seed", &settings.random_seed),
       std::make_pair("combination_count", &settings.combination_count),
       std::make_pair("svd_count", &settings.svd_count),
+      std::make_pair("stale_retries", &stale_retries),
       std::make_pair("rejoin_periods", &settings.rejoin_periods)})
   {
     const auto value = parameter<int64_t>(node, std::string("local_planner.") + entry.first,
@@ -162,13 +186,26 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     bool at_boundary = false;
     bool ok = false;
     std::string reason;
+    StaleRetries stale;
   };
+  const auto clock = Clock::now;
+  StaleRetries stale;
+  const auto retry = [&](StaleRetries & retries, double progress, const std::string & reason) {
+      retries.reason = reason;
+      if (retries.deadline == Deadline::max()) {
+        retries.deadline = clock() + std::chrono::duration<double>(context.settings.stale_retry_timeout);
+      }
+      retries.exhausted = retries.attempts >= context.settings.stale_retries || clock() >= retries.deadline;
+      if (retries.exhausted) {return false;}
+      reference.feedback(static_cast<float>(progress), "local_prediction_retry",
+        "attempt=" + std::to_string(++retries.attempts) + " " + reason);
+      return true;
+    };
   std::future<Reply> worker;
   struct CancelOnExit {
     std::atomic_bool & flag;
     ~CancelOnExit() {flag.store(true);}
   } cancel_on_exit{stop};  // Cancel the remote goal before waiting for the future.
-  const auto clock = std::chrono::steady_clock::now;
   auto next_request = clock();
   auto previous = reference.now();
   const auto start = previous;
@@ -209,7 +246,9 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     const bool boundary = sampler.empty() || local >= sampler.duration()-1e-9;
     if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       auto reply = worker.get();
-      if (!reply.report.explored_paths.empty()) {
+      stale = std::move(reply.stale);
+      bool retry_now = stalePrediction(reply.reason);
+      if (!retry_now && !reply.report.explored_paths.empty()) {
         std_msgs::msg::Header header;
         header.frame_id = frame;
         header.stamp = stamp;
@@ -273,84 +312,154 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           context.paths.base->publish(base_path);
           nav_msgs::msg::Path predicted_path;
           predicted_path.header = base_path.header;
-          for (const auto & sample : report.trace) {
-            geometry_msgs::msg::PoseStamped pose;
-            pose.header = predicted_path.header;
-            pose.pose = sample.tip_pose;
-            predicted_path.poses.push_back(pose);
-          }
-          context.paths.predicted->publish(predicted_path);
-          if (facing && context.paths.right) {
-            for (size_t i = 0; i < report.trace.size(); ++i) {
-              predicted_path.poses[i].pose = report.trace[i].right_tool_pose;
+          if (facing && !report.left_path.poses.empty()) {
+            const auto publish = [&](const auto & publisher, const auto & path) {
+                if (!publisher) {return;}
+                predicted_path.poses = path.poses;
+                for (auto & pose : predicted_path.poses) {pose.header = predicted_path.header;}
+                publisher->publish(predicted_path);
+              };
+            publish(context.paths.predicted, report.left_path);
+            publish(context.paths.right, report.right_path);
+          } else {
+            for (const auto & sample : report.trace) {
+              geometry_msgs::msg::PoseStamped pose;
+              pose.header = predicted_path.header;
+              pose.pose = sample.tip_pose;
+              predicted_path.poses.push_back(pose);
             }
-            context.paths.right->publish(predicted_path);
+            context.paths.predicted->publish(predicted_path);
+            if (facing && context.paths.right) {
+              for (size_t i = 0; i < report.trace.size(); ++i) {
+                predicted_path.poses[i].pose = report.trace[i].right_tool_pose;
+              }
+              context.paths.right->publish(predicted_path);
+            }
           }
         }
         reference.feedback(static_cast<float>(s),accepted ? "local_segment_accepted" : "local_segment_retained",log.str());
-        if (boundary && reply.at_boundary && !continuous) {return fail("Local segment cannot reconnect continuously");}
-      } else {
+        if (continuous) {
+          stale = {};
+        } else if (!stale.reason.empty()) {
+          reply.reason = "Local segment cannot reconnect continuously";
+          retry_now = true;
+        } else if (boundary && reply.at_boundary) {
+          return fail("Local segment cannot reconnect continuously");
+        }
+      } else if (!stale.reason.empty()) {
+        // The hierarchy may keep changing while the robot settles at the hold.
+        retry_now = true;
+      } else if (!retry_now) {
         request_template.prediction.rejoin_streak = 0;
-        if ((reply.at_boundary && boundary) || reply.reason.find("STALE_SCENE") == 0 ||
-          reply.reason.find("NO_LOCAL_CONTINUATION") == 0) {return fail(reply.reason);}
+        if ((reply.at_boundary && boundary) || reply.reason.find("NO_LOCAL_CONTINUATION") == 0) {
+          return fail(reply.reason);
+        }
         // A validated prefix may finish while a prediction based on an older
         // moving state is in flight. Retry once from its actual endpoint.
         reference.feedback(static_cast<float>(s),"local_prediction_rejected",reply.reason);
       }
-      next_request = clock() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(context.settings.period));
+      if (retry_now) {
+        request_template.prediction.rejoin_streak = 0;
+        if (!stale.exhausted) {retry(stale, s, reply.reason);}
+      }
+      next_request = clock();
+      if (!retry_now) {
+        next_request += std::chrono::duration_cast<Clock::duration>(
+          std::chrono::duration<double>(context.settings.period));
+      }
     }
     const bool exhausted = sampler.empty() || local >= sampler.duration()-1e-9;
-    if (!worker.valid() && (exhausted || clock() >= next_request)) {
+    const bool stale_limit = stale.exhausted || clock() >= stale.deadline;
+    if (exhausted && stale_limit) {return fail(stale.reason + "; local prediction retry limit reached");}
+    if (!worker.valid() && !stale_limit && (exhausted || clock() >= next_request)) {
       auto goal = request_template;
       goal.prediction.incumbent = active;
       goal.prediction.incumbent_elapsed = local;
       goal.prediction.start_progress = s;
       goal.prediction.maximum_progress = maximum;
-      worker = std::async(std::launch::async,[&,clock,goal=std::move(goal),exhausted]() mutable {
-        Reply reply; reply.requested = goal.prediction.start_progress; reply.at_boundary = exhausted;
-        planning_scene::PlanningScenePtr before, after;
-        auto snapshot = [&](auto & scene) {
-            return context.moveit.snapshot(request_template.nominal_joints.joint_names,context.state_timeout,context.state_max_age,scene,reply.reason,canceled);
-          };
-        if (!snapshot(before)) {return reply;}
-        before->getPlanningSceneMsg(goal.prediction.scene);
-        const auto deadline = clock()+std::chrono::duration<double>(context.check_timeout);
-        CheckHandle::WrappedResult result;
-        if (!controllerRequest<CheckAction>(context.checker,goal,deadline,canceled,result,reply.reason)) {return reply;}
-        if (result.result) {reply.report = std::move(*result.result);}
-        if (!result.result || result.code != rclcpp_action::ResultCode::SUCCEEDED ||
-          reply.report.outcome != CheckAction::Result::SUCCESS || !reply.report.validation_id) {
-          reply.reason = result.result ? reply.report.code+": "+reply.report.message : "Missing local prediction";
-          return reply;
-        }
-        if (!snapshot(after)) {return reply;}
-        moveit_msgs::msg::PlanningScene fresh;
-        after->getPlanningSceneMsg(fresh);
-        const auto & original = goal.prediction.scene;
-        if (original.world != fresh.world || original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
-          original.fixed_frame_transforms != fresh.fixed_frame_transforms || original.link_padding != fresh.link_padding ||
-          original.link_scale != fresh.link_scale ||
-          original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects) {
-          reply.reason = "STALE_SCENE: collision geometry changed"; return reply;
-        }
-        const auto & joint_names = request_template.nominal_joints.joint_names;
-        for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
-          if (joint->getVariableCount() != 1) {continue;}
-          const auto & name = joint->getVariableNames().front();
-          if (std::find(joint_names.begin(),joint_names.end(),name) == joint_names.end() &&
-            std::abs(after->getCurrentState().getVariablePosition(name) -
-            before->getCurrentState().getVariablePosition(name)) > context.joint_tolerance) {
-            reply.reason = "STALE_SCENE: passive joint changed"; return reply;
+      worker = std::async(std::launch::async,
+        [&, goal = std::move(goal), exhausted, retries = stale]() mutable {
+          Reply reply;
+          reply.requested = goal.prediction.start_progress;
+          reply.at_boundary = exhausted;
+          reply.stale = std::move(retries);
+          const auto & joint_names = goal.nominal_joints.joint_names;
+          const auto attempt_canceled = [&] {return canceled() || clock() >= reply.stale.deadline;};
+          const auto snapshot = [&](auto & scene) {
+              return context.moveit.snapshot(joint_names, context.state_timeout, context.state_max_age,
+                scene, reply.reason, attempt_canceled);
+            };
+          while (!attempt_canceled()) {
+            goal.validation_id = 0;
+            reply.reason.clear();
+            reply.report = CheckAction::Result();
+            planning_scene::PlanningScenePtr before, after;
+            if (!snapshot(before)) {break;}
+            before->getPlanningSceneMsg(goal.prediction.scene);
+            const auto deadline = std::min<Deadline>(reply.stale.deadline,
+              clock() + std::chrono::duration<double>(context.check_timeout));
+            CheckHandle::WrappedResult result;
+            if (!controllerRequest<CheckAction>(
+                context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {break;}
+            if (result.result) {reply.report = std::move(*result.result);}
+            if (!result.result || result.code != rclcpp_action::ResultCode::SUCCEEDED ||
+              reply.report.outcome != CheckAction::Result::SUCCESS || !reply.report.validation_id)
+            {
+              reply.reason = result.result ? reply.report.code + ": " + reply.report.message :
+                "Missing local prediction";
+              break;
+            }
+            if (!snapshot(after)) {break;}
+            moveit_msgs::msg::PlanningScene fresh;
+            after->getPlanningSceneMsg(fresh);
+            const auto & original = goal.prediction.scene;
+            if (original.world != fresh.world ||
+              original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
+              original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
+              original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
+              original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
+            {
+              reply.reason = "STALE_SCENE: collision geometry changed";
+              break;
+            }
+            for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
+              if (joint->getVariableCount() != 1) {continue;}
+              const auto & name = joint->getVariableNames().front();
+              if (std::find(joint_names.begin(), joint_names.end(), name) == joint_names.end() &&
+                std::abs(after->getCurrentState().getVariablePosition(name) -
+                before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
+              {
+                reply.reason = "STALE_SCENE: passive joint changed";
+                return reply;
+              }
+            }
+            goal.validation_id = reply.report.validation_id;
+            if (!controllerRequest<CheckAction>(
+                context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {break;}
+            reply.ok = result.result && result.code == rclcpp_action::ResultCode::SUCCEEDED &&
+              result.result->outcome == CheckAction::Result::SUCCESS &&
+              result.result->validation_id == goal.validation_id;
+            if (attempt_canceled()) {
+              reply.ok = false;
+              break;
+            }
+            if (reply.ok) {return reply;}
+            if (!result.result || result.result->code != "STALE_SNAPSHOT") {
+              reply.reason = result.result ? result.result->code + ": " + result.result->message :
+                "Missing local prediction revalidation";
+              break;
+            }
+            reply.reason = result.result->code + ": " + result.result->message;
+            if (!retry(reply.stale, reply.requested, reply.reason)) {break;}
+            goal.prediction.rejoin_streak = 0;
+            // Revalidate a new simulation and token from a fresh controller and scene snapshot.
           }
-        }
-        goal.validation_id = reply.report.validation_id;
-        if (!controllerRequest<CheckAction>(context.checker,goal,deadline,canceled,result,reply.reason)) {return reply;}
-        reply.ok = result.result && result.code == rclcpp_action::ResultCode::SUCCEEDED &&
-          result.result->outcome == CheckAction::Result::SUCCESS && result.result->validation_id == goal.validation_id;
-        if (!reply.ok) {reply.reason = "STALE_SNAPSHOT: local prediction no longer valid";}
-        return reply;
-      });
+          if (clock() >= reply.stale.deadline) {
+            reply.stale.exhausted = true;
+            reply.reason = reply.stale.reason;
+          }
+          return reply;
+        });
     }
     if (!sampler.empty()) {
       const double next = std::min(sampler.duration(),local+dt);
@@ -389,7 +498,13 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
             "Measured tip and whole body reached global endpoint"; return true;
         }
       }
-      if (no_progress > context.check_timeout) {return fail("No sustained local recovery; global replanning required");}
+      if (no_progress > context.check_timeout && stale.reason.empty() &&
+        (!exhausted || !worker.valid()))
+      {
+        return fail("No sustained local recovery; global replanning required");
+      }
+    } else if (facing) {
+      reference.publish({s, 0.0}, stamp, last);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }

@@ -6,6 +6,9 @@
     local_planner.period: 0.25
     local_planner.horizon: 0.5
     local_planner.budget: 1.0
+    local_planner.visualization_budget: 0.0  # Inherit local_planner.budget.
+    local_planner.stale_retry_timeout: 5.0
+    local_planner.stale_retries: 10
     local_planner.retreat_window: 0.05
     local_planner.gain: 0.5
     local_planner.amplitude: 0.2
@@ -97,6 +100,7 @@
     execution.wait_margin: 5.0
     execution.feedback_rate: 10.0
     execution.start_joint_tolerance: 0.001
+    facing.start_joint_tolerance: 0.02  # rad for revolute joints, m for prismatic joints.
     execution.start_prismatic_tolerance: 0.0001
     execution.base_position_tolerance: 0.05
     execution.base_orientation_tolerance: 0.1

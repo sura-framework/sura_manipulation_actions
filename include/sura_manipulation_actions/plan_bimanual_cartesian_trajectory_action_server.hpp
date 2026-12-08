@@ -200,6 +200,7 @@ private:
   std::string robot_namespace_, moveit_namespace_, action_name_, fixed_frame_, execution_backend_;
   std::string relative_reference_frame_;
   double state_timeout_{2.0}, state_max_age_{2.0}, planning_time_{5.0}, cartesian_step_{0.005};
+  double facing_start_joint_tolerance_ = 0.02;
   double start_joint_tolerance_{0.001}, start_prismatic_tolerance_{0.0001};
   double base_position_tolerance_{0.005}, base_orientation_tolerance_{0.01};
   // STPIK tolerances per facing row: left pointing (2), right pointing (2), roll, distance.

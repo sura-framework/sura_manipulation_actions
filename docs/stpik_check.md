@@ -59,7 +59,7 @@ cada check. Ambos ejemplos están en `task_priority_kinematic_control/config/`.
 | `stpik.singular_value_tolerance` | `1e-6` | Diagnóstico del Jacobiano proyectado y ponderado. |
 | `stpik.velocity_limits` | `[]` | Vacío usa límites efectivos; un vector completo añade límites más estrictos. |
 | `stpik.wall_timeout` | `30.0` s | Presupuesto real; expirar deja viabilidad desconocida. |
-| `stpik.snapshot_joint_tolerance` | `0.001` | Cambio articular máximo durante el check. |
+| `stpik.snapshot_joint_tolerance` | `0.02` | Cambio absoluto máximo por articulación en sus unidades nativas (rad para revolutas, m para prismáticas). |
 | `stpik.snapshot_position_tolerance` | `0.005` m | Cambio de posición de base máximo. |
 | `stpik.snapshot_orientation_tolerance` | `0.01` rad | Cambio angular de base máximo. |
 
@@ -90,7 +90,10 @@ bringup remapea también sus cinco endpoints internos en Humble.
 ## Resultados y frescura
 
 `SUCCESS` devuelve un identificador de validación. Al terminar, el host verifica
-estado real, backend y configuración frente al snapshot. El planificador vuelve
+estado real, backend y configuración frente al snapshot. Para la ejecución
+predictiva de facing con base bloqueada se omite la comparación de posición y
+orientación de la base. Se siguen comprobando la validez del estado y los
+límites de seguridad. El planificador vuelve
 a comprobar TF y disponibilidad y revalida ese identificador antes de preparar
 la tarea. Cambios de ganancias, prioridades, habilitaciones, máscaras, referencias,
 histéresis, solver, backend o parámetros del checker invalidan la comprobación.

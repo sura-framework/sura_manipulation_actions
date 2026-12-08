@@ -108,6 +108,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   cartesian_step_ = parameter<double>(*this, "planning.cartesian_step", 0.005);
   state_timeout_ = parameter<double>(*this, "current_state_timeout", 2.0);
   state_max_age_ = parameter<double>(*this, "current_state_max_age", 2.0);
+  facing_start_joint_tolerance_ = parameter<double>(*this, "facing.start_joint_tolerance", 0.02);
   start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.001);
   start_prismatic_tolerance_ = parameter<double>(*this, "execution.start_prismatic_tolerance", 0.0001);
   base_position_tolerance_ = parameter<double>(*this, "execution.base_position_tolerance", 0.005);
@@ -117,7 +118,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     error = "local_planner.period must be finite and positive"; return false;
   }
   const std::vector<double> positive{planning_time_, cartesian_step_, state_timeout_, state_max_age_,
-    start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_};
+    facing_start_joint_tolerance_, start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_};
   if (std::any_of(positive.begin(), positive.end(), [](double value) {return !std::isfinite(value) || value <= 0.0;})) {
     error = "Planning, state, and execution tolerance defaults must be finite and positive"; return false;
   }
@@ -840,8 +841,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
   for (std::size_t i = 0; i < plan.joint_trajectory.joint_names.size(); ++i) {
     const auto & name = plan.joint_trajectory.joint_names[i];
     const auto * joint = context_->model()->getJointOfVariable(name);
-    const double tolerance = joint->getType() == moveit::core::JointModel::PRISMATIC ?
-      start_prismatic_tolerance_ : start_joint_tolerance_;
+    const double tolerance = pending.backend == "facing" ? facing_start_joint_tolerance_ :
+      (joint->getType() == moveit::core::JointModel::PRISMATIC ?
+      start_prismatic_tolerance_ : start_joint_tolerance_);
     double delta = measured.getVariablePosition(name) - planned_start.getVariablePosition(name);
     if (joint->getType() == moveit::core::JointModel::REVOLUTE &&
       static_cast<const moveit::core::RevoluteJointModel *>(joint)->isContinuous()) {delta = std::remainder(delta, 2.0 * std::acos(-1.0));}
@@ -2047,8 +2049,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       reference.publish({last_progress, 0.0}, now(), last);
       success = executePredictive(
         {*context_, *moveit_node_, facing_.checker, predictive_paths_, local_planner_,
-          model->getRootLinkName(), state_timeout_, state_max_age_, stpik_timeout_, start_joint_tolerance_,
-          base_position_tolerance_, base_orientation_tolerance_},
+          model->getRootLinkName(), state_timeout_, state_max_age_, stpik_timeout_, facing_start_joint_tolerance_,
+          base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_},
         reference, std::move(goal), last, error);
     } catch (const std::exception & exception) {error = exception.what();}
     try {

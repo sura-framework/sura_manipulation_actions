@@ -15,6 +15,8 @@ struct LocalPlannerSettings
 {
   bool enabled = false;
   double period = 0.25;
+  double stale_retry_timeout = 5.0;
+  uint32_t stale_retries = 10;
   msg::LocalPrediction prediction;
   bool load(rclcpp_lifecycle::LifecycleNode & node, std::string & error);
 };
@@ -37,6 +39,7 @@ struct PredictiveExecutionContext
   std::string base_frame;
   double state_timeout, state_max_age, check_timeout;
   double joint_tolerance, base_position_tolerance, base_orientation_tolerance;
+  double passive_joint_tolerance = joint_tolerance;
 };
 
 // Operations on the measured reference. Scheduling and segment acceptance are
