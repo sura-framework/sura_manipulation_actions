@@ -1930,7 +1930,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       if ((left.tip_offset && !readFacingOffset(0, left.tip_offset, error)) ||
         (right.tip_offset && !readFacingOffset(1, right.tip_offset, error))) {return false;}
       moveit::core::RobotState state(model);
-      if (!plan.facing_timing && s < plan.repositioning_end_progress) {
+      if (!pending->use_predictive_local_planner && !plan.facing_timing &&
+        s < plan.repositioning_end_progress)
+      {
         planning_scene::PlanningScenePtr measured_scene;
         if (!context_->snapshot(names, 0.0, state_max_age_, measured_scene, error, canceled) ||
           !bimanual_cartesian::BimanualCartesianPlanner::validateRepositioningState(
@@ -2068,7 +2070,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       success = executePredictive(
         {*context_, *moveit_node_, facing_.checker, predictive_paths_, local_planner_,
           model->getRootLinkName(), state_timeout_, state_max_age_, stpik_timeout_, facing_start_joint_tolerance_,
-          base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_, facing_.check_action},
+          base_position_tolerance_, base_orientation_tolerance_, facing_.check_action},
         reference, std::move(goal), last, error);
     } catch (const std::exception & exception) {error = exception.what();}
     try {

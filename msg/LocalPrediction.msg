@@ -4,6 +4,7 @@ float64 start_progress
 float64 maximum_progress
 LocalSegment incumbent
 float64 incumbent_elapsed
+# Legacy request fields retained for compatibility. Local prediction ignores all three.
 moveit_msgs/PlanningScene scene
 string robot_description
 string robot_description_semantic
@@ -32,8 +33,10 @@ string[] strategy_names
 uint32[] strategy_successes
 string incumbent_strategy
 uint32 rejoin_streak
-# Configuration, Cartesian, terminal, inverse clearance, smoothness, exploration,
-# manipulability and continuability. A six-element array omits the last two terms.
+# Configuration, Cartesian, terminal, safety margin, smoothness, exploration,
+# manipulability and continuability. Safety margin combines squared preventive
+# task deficits and inverse clearance from enabled self-collision tasks.
+# A six-element array omits the last two terms.
 float64[] weights [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
 # Wall seconds for continuing candidate paths. Zero inherits budget.
 float64 visualization_budget 0.0

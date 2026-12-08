@@ -41,6 +41,12 @@ public:
   bool jointPositions(
     const std::vector<std::string> & joint_names, double max_age,
     std::vector<double> & positions, std::string & error) const;
+  // Observed joints and base TF for supervision, using no planning scene.
+  bool observedState(
+    const std::vector<std::string> & joint_names, const std::string & frame,
+    const std::string & base_frame, double timeout, double max_age,
+    std::vector<double> & positions, Eigen::Isometry3d & base_pose, std::string & error,
+    const std::function<bool()> & canceled = {}) const;
   void display(const robot_trajectory::RobotTrajectory & trajectory) const;
   // Resolve input and floating base at one common TF instant, then freeze them.
   bool transformTarget(

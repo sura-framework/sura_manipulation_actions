@@ -57,7 +57,6 @@ struct PredictiveExecutionContext
   std::string base_frame;
   double state_timeout, state_max_age, check_timeout;
   double joint_tolerance, base_position_tolerance, base_orientation_tolerance;
-  double passive_joint_tolerance = joint_tolerance;
   std::string checker_action;
 };
 

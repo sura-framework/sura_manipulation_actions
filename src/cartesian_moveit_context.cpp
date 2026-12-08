@@ -185,6 +185,50 @@ bool CartesianMoveItContext::jointPositions(
   return true;
 }
 
+bool CartesianMoveItContext::observedState(
+  const std::vector<std::string> & joint_names, const std::string & frame,
+  const std::string & base_frame, double timeout, double max_age,
+  std::vector<double> & positions, Eigen::Isometry3d & base_pose, std::string & error,
+  const std::function<bool()> & canceled) const
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+  do {
+    if (canceled && canceled()) {error = "State acquisition canceled"; return false;}
+    if (jointPositions(joint_names, max_age, positions, error)) {
+      if (frame == base_frame) {
+        base_pose.setIdentity();
+        error.clear();
+        return true;
+      }
+      try {
+        const auto base = tf_buffer_->lookupTransform(frame, base_frame, tf2::TimePointZero);
+        const rclcpp::Time stamp(base.header.stamp, node_->get_clock()->get_clock_type());
+        if (stamp.nanoseconds() && std::abs((node_->now() - stamp).seconds()) > max_age) {
+          error = "Missing or stale base TF";
+        } else {
+          const auto & t = base.transform.translation;
+          const auto & q = base.transform.rotation;
+          const Eigen::Vector3d translation(t.x, t.y, t.z);
+          const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+          if (!translation.allFinite() || !rotation.coeffs().allFinite() || rotation.norm() < 1e-12) {
+            error = "Base TF is not finite";
+            return false;
+          }
+          base_pose.translation() = translation;
+          base_pose.linear() = rotation.normalized().toRotationMatrix();
+          error.clear();
+          return true;
+        }
+      } catch (const tf2::TransformException & ex) {
+        error = std::string("Base TF unavailable: ") + ex.what();
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {break;}
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  } while (rclcpp::ok());
+  return false;
+}
+
 bool CartesianMoveItContext::transformTarget(
   planning_scene::PlanningScenePtr & scene,
   const geometry_msgs::msg::PoseStamped & target, double max_age,

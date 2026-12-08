@@ -512,7 +512,7 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
   return sura_manipulation_actions::executePredictive(
     {*context_, *moveit_node_, endpoint.checker, predictive_paths_, local_planner_, base_frame_,
       state_timeout_, state_max_age_, stpik_timeout_, start_joint_tolerance_,
-      base_position_tolerance_, base_orientation_tolerance_, start_joint_tolerance_, endpoint.check_action},
+      base_position_tolerance_, base_orientation_tolerance_, endpoint.check_action},
     reference, std::move(request_template), last, error);
 }
 

@@ -1862,6 +1862,12 @@ TEST_F(PredictiveFacingActionServerTest, SlowHealthyPredictionLeavesTheTimedGlob
   const auto prediction = std::find_if(checked_.begin(), checked_.end(),
     [](const auto & check) {return !check.prediction.global_progress.empty();});
   ASSERT_NE(prediction, checked_.end());
+  for (const auto & check : checked_) {
+    if (check.prediction.global_progress.empty()) {continue;}
+    EXPECT_TRUE(check.prediction.robot_description.empty());
+    EXPECT_TRUE(check.prediction.robot_description_semantic.empty());
+    EXPECT_EQ(check.prediction.scene, moveit_msgs::msg::PlanningScene());
+  }
   EXPECT_NEAR(prediction->prediction.application_offset, 0.5, 1e-6);
   EXPECT_GT(prediction->prediction.start_progress, 0.1);
 }

@@ -32,7 +32,7 @@ struct StaleRetries
 
 bool stalePrediction(const std::string & reason)
 {
-  return reason.find("STALE_SNAPSHOT:") == 0 || reason.find("STALE_SCENE:") == 0 ||
+  return reason.find("STALE_SNAPSHOT:") == 0 ||
     reason.find("PREDICTION_TIMEOUT:") == 0 || reason.find("CHECK_TIMEOUT:") == 0 || reason.find("CANCELED:") == 0;
 }
 
@@ -464,9 +464,6 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   auto & history = request_template.prediction;
   history.global_progress = std::move(progress);
   history.blend_time = context.settings.blend_time;
-  if (!context.parameter_node.get_parameter("robot_description", history.robot_description) ||
-    !context.parameter_node.get_parameter("robot_description_semantic", history.robot_description_semantic))
-  {error = "Local prediction needs the planning URDF and SRDF"; return false;}
 
   context.paths.watch(context.parameter_node, context.checker_action);
 
@@ -514,18 +511,17 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   StreamSample previous_command;
   auto fail = [&](const std::string & reason) {
       error = reason;
-      // Retain a measured hold for the caller when a snapshot is immediately available.
-      planning_scene::PlanningScenePtr scene;
+      std::vector<double> positions;
+      Eigen::Isometry3d base_pose;
       std::string unavailable;
-      if (context.moveit.snapshot(request_template.nominal_joints.joint_names, 0.0,
-          context.state_max_age, scene, unavailable, canceled))
+      const auto & names = nominal.joint_names();
+      if (context.moveit.observedState(names, frame, context.base_frame, 0.0,
+          context.state_max_age, positions, base_pose, unavailable, canceled))
       {
-        const auto & state = scene->getCurrentState();
         last.header.frame_id = frame;
-        last.base_pose = poseMessage(state.getGlobalLinkTransform(context.base_frame), frame, reference.now()).pose;
-        last.joint_names = request_template.nominal_joints.joint_names;
-        last.positions.clear();
-        for (const auto & joint : last.joint_names) {last.positions.push_back(state.getVariablePosition(joint));}
+        last.base_pose = poseMessage(base_pose, frame, reference.now()).pose;
+        last.joint_names = names;
+        last.positions = std::move(positions);
         last.velocities.assign(last.positions.size(), 0.0);
         last.base_twist = geometry_msgs::msg::Twist();
       }
@@ -623,11 +619,6 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       auto & report = reply.report;
       if (!reply.ok) {
         if (reply.retryable || stalePrediction(reply.reason) || !stale.reason.empty()) {
-          if (retry_limited() && reply.reason.find("STALE_SCENE:") == 0) {
-            global_valid = false;
-            local_valid = false;
-            enter_recovery("Collision scene changed during prediction");
-          }
           retry(reply);
         } else {
           history.rejoin_streak = 0;
@@ -845,7 +836,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       next_request = Clock::now() + std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(context.settings.period));
       worker = std::async(std::launch::async,
-        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon, stale_deadline]() mutable {
+        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon, stale_deadline, frame]() mutable {
           Reply reply;
           reply.requested = goal.prediction.start_progress;
           reply.dispatched = time;
@@ -863,15 +854,17 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
             !sampleWindow(global_stream, nominal, reference, time + offset, horizon,
               goal.prediction.global_continuation, reply.reason))
           {return reply;}
-          const auto & names = goal.nominal_joints.joint_names;
-          const auto snapshot = [&](auto & scene) {
-              return context.moveit.snapshot(names, context.state_timeout, context.state_max_age,
-                scene, reply.reason, attempt_canceled);
+          // Check state freshness here. The controller captures and compares its own
+          // task/model snapshot for the rollout and the validation token.
+          const auto observed = [&] {
+              std::vector<double> positions;
+              Eigen::Isometry3d base_pose;
+              return context.moveit.observedState(goal.nominal_joints.joint_names, frame,
+                context.base_frame, context.state_timeout, context.state_max_age, positions,
+                base_pose, reply.reason, attempt_canceled);
             };
-          planning_scene::PlanningScenePtr before, after;
           const auto snapshot_start = Clock::now();
-          const bool captured = snapshot(before);
-          if (captured) {before->getPlanningSceneMsg(goal.prediction.scene);}
+          const bool captured = observed();
           reply.snapshot_seconds = std::chrono::duration<double>(Clock::now() - snapshot_start).count();
           if (!captured) {reply.retryable = true; return reply;}
           // Leave one period for transport, snapshot revalidation and the fine replay.
@@ -903,30 +896,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           }
           const auto revalidation_start = Clock::now();
           const auto revalidate = [&] {
-              if (!snapshot(after)) {reply.retryable = true; return;}
-              moveit_msgs::msg::PlanningScene fresh;
-              after->getPlanningSceneMsg(fresh);
-              const auto & original = goal.prediction.scene;
-              if (original.world != fresh.world ||
-                original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
-                original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
-                original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
-                original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
-              {
-                reply.reason = "STALE_SCENE: collision geometry changed";
-                return;
-              }
-              for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
-                if (joint->getVariableCount() != 1) {continue;}
-                const auto & name = joint->getVariableNames().front();
-                if (std::find(names.begin(), names.end(), name) == names.end() &&
-                  std::abs(after->getCurrentState().getVariablePosition(name) -
-                  before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
-                {
-                  reply.reason = "STALE_SCENE: passive joint changed";
-                  return;
-                }
-              }
+              if (!observed()) {reply.retryable = true; return;}
               goal.validation_id = reply.report.validation_id;
               if (!request()) {reply.retryable = true; return;}
               reply.ok = !attempt_canceled() && result.result &&
