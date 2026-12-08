@@ -46,3 +46,7 @@ LocalSegment global_continuation
 bool force_recovery
 uint64 visualization_id
 float64 blend_time 0.2
+# Integration step for prediction rollouts. Recovery admission uses stpik.dt.
+float64 dt 0.05
+# Recovery mode can persist after the live tracking trigger clears.
+bool in_recovery

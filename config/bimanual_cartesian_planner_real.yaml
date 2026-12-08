@@ -4,9 +4,10 @@
     local_planner.enabled: false
     local_planner.explore: true
     local_planner.progress_rate_scale: 1.0
-    local_planner.period: 0.25
-    local_planner.horizon: 0.5
-    local_planner.budget: 1.0
+    local_planner.period: 0.5
+    local_planner.dt: 0.05
+    local_planner.horizon: 1.0
+    local_planner.budget: 0.25
     local_planner.visualization_budget: 0.0  # Inherit local_planner.budget.
     local_planner.blend_time: 0.2
     local_planner.lookahead: 0.0  # Inherit local_planner.horizon.

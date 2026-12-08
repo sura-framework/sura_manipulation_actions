@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -16,12 +18,14 @@ namespace sura_manipulation_actions
 struct LocalPlannerSettings
 {
   bool enabled = false;
-  double period = 0.25;
+  double period = 0.5;
   double blend_time = 0.2;
   double lookahead = 0.0;
   double stale_retry_timeout = 5.0;
   uint32_t stale_retries = 10;
   msg::LocalPrediction prediction;
+  // A timed-out request retains the slot across executions until it reaches a terminal state.
+  std::shared_ptr<std::atomic_bool> prediction_in_flight = std::make_shared<std::atomic_bool>(false);
   bool load(rclcpp_lifecycle::LifecycleNode & node, std::string & error);
 };
 

@@ -32,7 +32,8 @@ struct StaleRetries
 
 bool stalePrediction(const std::string & reason)
 {
-  return reason.find("STALE_SNAPSHOT:") == 0 || reason.find("STALE_SCENE:") == 0;
+  return reason.find("STALE_SNAPSHOT:") == 0 || reason.find("STALE_SCENE:") == 0 ||
+    reason.find("PREDICTION_TIMEOUT:") == 0 || reason.find("CANCELED:") == 0;
 }
 
 template<typename T>
@@ -292,12 +293,13 @@ bool continuous(const StreamSample & a, const StreamSample & b, const Predictive
 bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::string & error)
 {
   enabled = parameter<bool>(node, "local_planner.enabled", false);
-  period = parameter<double>(node, "local_planner.period", 0.25);
+  period = parameter<double>(node, "local_planner.period", 0.5);
   auto & settings = prediction;
   settings.explore = parameter<bool>(node, "local_planner.explore", true);
   settings.progress_rate_scale = parameter<double>(node, "local_planner.progress_rate_scale", 1.0);
-  settings.horizon = parameter<double>(node, "local_planner.horizon", settings.horizon);
-  settings.budget = parameter<double>(node, "local_planner.budget", settings.budget);
+  settings.dt = parameter<double>(node, "local_planner.dt", settings.dt);
+  settings.horizon = parameter<double>(node, "local_planner.horizon", 1.0);
+  settings.budget = parameter<double>(node, "local_planner.budget", 0.25);
   blend_time = parameter<double>(node, "local_planner.blend_time", 0.2);
   lookahead = parameter<double>(node, "local_planner.lookahead", 0.0);
   if (!std::isfinite(blend_time) || blend_time <= 0.0 ||
@@ -306,6 +308,13 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
     !std::isfinite(period) || period <= 0.0)
   {
     error = "Local planner blend time, period and horizon must be finite and positive, and lookahead finite and nonnegative";
+    return false;
+  }
+  if (!std::isfinite(settings.dt) || settings.dt < 1e-6 ||
+    settings.horizon / settings.dt > 10000 ||
+    !std::isfinite(settings.budget) || settings.budget <= 0.0)
+  {
+    error = "Local planner dt must be at least 1e-6 s, with at most 10000 horizon steps and a positive finite budget";
     return false;
   }
   if (lookahead == 0.0) {lookahead = settings.horizon;}
@@ -462,8 +471,16 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     double dispatched = 0.0;
     double apply_at = 0.0;
     uint64_t id = 0;
-    bool ok = false, tracking_recovery = false;
+    bool ok = false, tracking_recovery = false, retryable = false;
+    double snapshot_seconds = 0.0, check_seconds = 0.0, revalidation_seconds = 0.0;
     std::string reason;
+    std::string timings() const
+    {
+      std::ostringstream out;
+      out << "snapshot_s=" << snapshot_seconds << " controller_check_s=" << check_seconds
+          << " revalidation_s=" << revalidation_seconds;
+      return out.str();
+    }
   };
   std::atomic_bool stop{false};
   const auto canceled = [&] {return stop.load() || !rclcpp::ok() || reference.canceled();};
@@ -475,6 +492,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   } cancel_on_exit{stop};
   std::optional<Reply> pending;
   StaleRetries stale;
+  uint64_t nominal_retries = 0;
   auto next_tick = Clock::now();
   auto next_request = next_tick;
   const auto start = reference.now();
@@ -515,6 +533,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     };
   const auto rejoin = [&] {
       recovering = false;
+      stale = {};
       history.incumbent_strategy.clear();
       history.rejoin_streak = 0;
       reference.feedback(static_cast<float>(s), "local_rejoined", "Global trajectory rejoined");
@@ -534,18 +553,23 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
         stream.nominal_time + time - stream.origin : timeAtProgress(reference, command.phase.s);
       return target;
     };
-  const auto retry = [&](const std::string & reason) {
-      stale.reason = reason;
+  const auto retry_limited = [&] {return recovering || stream.source == StreamSource::Hold;};
+  const auto retry = [&](const Reply & reply) {
+      history.rejoin_streak = 0;
+      if (!retry_limited()) {
+        reference.feedback(static_cast<float>(s), "local_prediction_retry",
+          "attempt=" + std::to_string(++nominal_retries) + " " + reply.reason + " " + reply.timings());
+        return;
+      }
+      stale.reason = reply.reason;
       if (stale.deadline == Deadline::max()) {
         stale.deadline = Clock::now() + std::chrono::duration<double>(context.settings.stale_retry_timeout);
       }
       stale.exhausted = stale.attempts >= context.settings.stale_retries || Clock::now() >= stale.deadline;
       if (!stale.exhausted) {
         reference.feedback(static_cast<float>(s), "local_prediction_retry",
-          "attempt=" + std::to_string(++stale.attempts) + " " + reason);
-        next_request = Clock::now();
+          "attempt=" + std::to_string(++stale.attempts) + " " + reply.reason + " " + reply.timings());
       }
-      history.rejoin_streak = 0;
     };
 
   reference.feedback(static_cast<float>(s), "local_mode_nominal", "Streaming the global trajectory");
@@ -578,8 +602,10 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
 
     if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       pending = worker.get();
-      const double observed = time - pending->dispatched;
-      latency = std::max(observed, 0.8 * latency + 0.2 * observed);
+      if (pending->ok) {
+        const double observed = time - pending->dispatched;
+        latency = std::max(observed, 0.8 * latency + 0.2 * observed);
+      }
     }
     const bool exhausted = stream.source == StreamSource::Local &&
       time - stream.origin + stream.local->start >= stream.local->sampler.duration() - 1e-9;
@@ -590,19 +616,21 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       pending.reset();
       auto & report = reply.report;
       if (!reply.ok) {
-        if (stalePrediction(reply.reason) || !stale.reason.empty()) {
-          if (reply.reason.find("STALE_SCENE:") == 0) {
+        if (reply.retryable || stalePrediction(reply.reason) || !stale.reason.empty()) {
+          if (retry_limited() && reply.reason.find("STALE_SCENE:") == 0) {
             global_valid = false;
             local_valid = false;
             enter_recovery("Collision scene changed during prediction");
           }
-          retry(reply.reason);
+          retry(reply);
         } else {
           history.rejoin_streak = 0;
           reference.feedback(static_cast<float>(s), "local_prediction_rejected", reply.reason);
         }
       } else {
         stale = {};
+        nominal_retries = 0;
+        reference.feedback(static_cast<float>(s), "local_prediction_latency", reply.timings());
         global_valid = std::isfinite(report.continuation_cost);
         global_healthy = global_valid && !report.recovery_required;
         if (report.nominal_checked) {
@@ -750,6 +778,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       hold.hold = previous_command.body.joints.size() ? previous_command : command;
       stopSample(hold.hold);
       stream = std::move(hold);
+      next_request = Clock::now();
       command = stream.hold;
     }
     if (!stream.sample(time, nominal, reference, command, error)) {return fail(error);}
@@ -772,7 +801,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     if (nominal_ended && goal_wait > reference.goal_time_tolerance && !recovering) {
       return fail("Goal tracking tolerance timed out");
     }
-    if ((stale.exhausted || Clock::now() >= stale.deadline) &&
+    if (retry_limited() && (stale.exhausted || Clock::now() >= stale.deadline) &&
       stream.source != StreamSource::Local)
     {
       return fail(stale.reason + "; local prediction retry limit reached");
@@ -782,7 +811,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     }
 
     if (!worker.valid() && !pending && !stale.exhausted && Clock::now() < stale.deadline &&
-      (Clock::now() >= next_request || stream.source == StreamSource::Hold))
+      Clock::now() >= next_request)
     {
       const double ahead = std::max(context.settings.lookahead, latency + 0.04);
       // Leave room to blend out of a moving local segment. Anchoring the check
@@ -803,19 +832,25 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       goal.prediction.application_offset = offset;
       goal.prediction.streamed_stamp = stamp;
       goal.prediction.force_recovery = !tracking_ok || stalled;
+      goal.prediction.in_recovery = recovering || stream.source == StreamSource::Hold;
       goal.prediction.visualization_id = static_cast<uint64_t>(Clock::now().time_since_epoch().count());
       const Stream global_stream = global_at(time + offset, anchor);
       const auto stale_deadline = stale.deadline;
       next_request = Clock::now() + std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(context.settings.period));
       worker = std::async(std::launch::async,
-        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, stale_deadline]() mutable {
+        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon, stale_deadline]() mutable {
           Reply reply;
           reply.requested = goal.prediction.start_progress;
           reply.dispatched = time;
           reply.apply_at = time + offset;
           reply.id = goal.prediction.visualization_id;
           reply.tracking_recovery = goal.prediction.force_recovery;
+          if (context.settings.prediction_in_flight->load()) {
+            reply.reason = "Previous controller action still awaiting a terminal response";
+            reply.retryable = true;
+            return reply;
+          }
           const auto attempt_canceled = [&] {return canceled() || Clock::now() >= stale_deadline;};
           if (!sampleWindow(predicted, nominal, reference, time, ahead + horizon,
               goal.prediction.streamed_prefix, reply.reason) ||
@@ -828,13 +863,25 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
                 scene, reply.reason, attempt_canceled);
             };
           planning_scene::PlanningScenePtr before, after;
-          if (!snapshot(before)) {return reply;}
-          before->getPlanningSceneMsg(goal.prediction.scene);
+          const auto snapshot_start = Clock::now();
+          const bool captured = snapshot(before);
+          if (captured) {before->getPlanningSceneMsg(goal.prediction.scene);}
+          reply.snapshot_seconds = std::chrono::duration<double>(Clock::now() - snapshot_start).count();
+          if (!captured) {reply.retryable = true; return reply;}
+          // Leave one period for transport, snapshot revalidation and the fine replay.
+          const double check_window = std::min(context.check_timeout,
+            goal.prediction.budget + context.settings.period);
+          const auto check_start = Clock::now();
           const auto deadline = std::min<Deadline>(stale_deadline,
-            Clock::now() + std::chrono::duration<double>(context.check_timeout));
+            check_start + std::chrono::duration<double>(check_window));
           CheckHandle::WrappedResult result;
-          if (!controllerRequest<CheckAction>(
-              context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {return reply;}
+          const auto request = [&] {
+              return controllerRequest<CheckAction>(context.checker, goal, deadline, attempt_canceled,
+                result, reply.reason, context.settings.prediction_in_flight);
+            };
+          const bool received = request();
+          reply.check_seconds = std::chrono::duration<double>(Clock::now() - check_start).count();
+          if (!received) {reply.retryable = true; return reply;}
           if (result.result) {
             reply.report = std::move(*result.result);
             if (!reply.report.code.empty()) {reply.reason = reply.report.code + ": " + reply.report.message;}
@@ -843,43 +890,52 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
             (reply.report.outcome != CheckAction::Result::SUCCESS && !reply.report.nominal_checked))
           {
             if (reply.reason.empty()) {reply.reason = "Missing local prediction";}
+            reply.retryable = !result.result || result.code == rclcpp_action::ResultCode::CANCELED ||
+              (reply.report.outcome == CheckAction::Result::SUCCESS && !reply.report.validation_id);
             return reply;
           }
-          if (!snapshot(after)) {return reply;}
-          moveit_msgs::msg::PlanningScene fresh;
-          after->getPlanningSceneMsg(fresh);
-          const auto & original = goal.prediction.scene;
-          if (original.world != fresh.world ||
-            original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
-            original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
-            original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
-            original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
-          {
-            reply.reason = "STALE_SCENE: collision geometry changed";
-            return reply;
-          }
-          for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
-            if (joint->getVariableCount() != 1) {continue;}
-            const auto & name = joint->getVariableNames().front();
-            if (std::find(names.begin(), names.end(), name) == names.end() &&
-              std::abs(after->getCurrentState().getVariablePosition(name) -
-              before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
-            {
-              reply.reason = "STALE_SCENE: passive joint changed";
-              return reply;
-            }
-          }
-          goal.validation_id = reply.report.validation_id;
-          if (!controllerRequest<CheckAction>(
-              context.checker, goal, deadline, attempt_canceled, result, reply.reason)) {return reply;}
-          reply.ok = !attempt_canceled() && result.result &&
-            result.code == rclcpp_action::ResultCode::SUCCEEDED &&
-            result.result->outcome == CheckAction::Result::SUCCESS &&
-            result.result->validation_id == goal.validation_id;
-          if (!reply.ok) {
-            reply.reason = result.result ? result.result->code + ": " + result.result->message :
-              "Missing local prediction revalidation";
-          }
+          const auto revalidation_start = Clock::now();
+          const auto revalidate = [&] {
+              if (!snapshot(after)) {reply.retryable = true; return;}
+              moveit_msgs::msg::PlanningScene fresh;
+              after->getPlanningSceneMsg(fresh);
+              const auto & original = goal.prediction.scene;
+              if (original.world != fresh.world ||
+                original.allowed_collision_matrix != fresh.allowed_collision_matrix ||
+                original.fixed_frame_transforms != fresh.fixed_frame_transforms ||
+                original.link_padding != fresh.link_padding || original.link_scale != fresh.link_scale ||
+                original.robot_state.attached_collision_objects != fresh.robot_state.attached_collision_objects)
+              {
+                reply.reason = "STALE_SCENE: collision geometry changed";
+                return;
+              }
+              for (const auto * joint : after->getRobotModel()->getActiveJointModels()) {
+                if (joint->getVariableCount() != 1) {continue;}
+                const auto & name = joint->getVariableNames().front();
+                if (std::find(names.begin(), names.end(), name) == names.end() &&
+                  std::abs(after->getCurrentState().getVariablePosition(name) -
+                  before->getCurrentState().getVariablePosition(name)) > context.passive_joint_tolerance)
+                {
+                  reply.reason = "STALE_SCENE: passive joint changed";
+                  return;
+                }
+              }
+              goal.validation_id = reply.report.validation_id;
+              if (!request()) {reply.retryable = true; return;}
+              reply.ok = !attempt_canceled() && result.result &&
+                result.code == rclcpp_action::ResultCode::SUCCEEDED &&
+                result.result->outcome == CheckAction::Result::SUCCESS &&
+                result.result->validation_id == goal.validation_id;
+              if (!reply.ok) {
+                reply.retryable = attempt_canceled() || !result.result ||
+                  result.code == rclcpp_action::ResultCode::CANCELED;
+                reply.reason = result.result ? result.result->code + ": " + result.result->message :
+                  "Missing local prediction revalidation";
+              }
+            };
+          revalidate();
+          reply.revalidation_seconds =
+            std::chrono::duration<double>(Clock::now() - revalidation_start).count();
           return reply;
         });
     }

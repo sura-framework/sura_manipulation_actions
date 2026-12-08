@@ -101,6 +101,8 @@ protected:
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
       rclcpp::Parameter("execution_backend", "controller"),
       rclcpp::Parameter("local_planner.period", predictionPeriod()),
+      rclcpp::Parameter("local_planner.horizon", 0.5),
+      rclcpp::Parameter("local_planner.budget", 1.0),
       rclcpp::Parameter("local_planner.stale_retry_timeout", 0.6),
       rclcpp::Parameter("local_planner.stale_retries", 10000),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
@@ -366,7 +368,10 @@ protected:
       [](const rclcpp_action::GoalUUID &, std::shared_ptr<const CheckAction::Goal>) {
         return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
       },
-      [](std::shared_ptr<CheckHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+      [this](std::shared_ptr<CheckHandle> handle) {
+        if (!handle->get_goal()->prediction.global_progress.empty()) {++prediction_cancels_;}
+        return rclcpp_action::CancelResponse::ACCEPT;
+      },
       [this](std::shared_ptr<CheckHandle> handle) {
         const auto goal = handle->get_goal();
         const bool predictive = !goal->prediction.global_progress.empty();
@@ -403,6 +408,10 @@ protected:
         result->validation_id = check;
         if (predictive) {
           const int prediction = ++predictions_;
+          if (drop_predictions_ && (!hold_before_drop_ || prediction > 1)) {
+            unanswered_prediction_ = handle;
+            return;
+          }
           const int delay = prediction == 1 ? first_prediction_delay_ms_.load() : later_prediction_delay_ms_.load();
           std::this_thread::sleep_for(std::chrono::milliseconds(delay));
           result->segment = goal->prediction.global_continuation;
@@ -410,6 +419,11 @@ protected:
           result->rejoin_position_tolerance = 0.005;
           result->rejoin_orientation_tolerance = 0.01;
           result->selected_strategy = "nominal";
+          if (prediction == 1 && hold_before_drop_) {
+            result->recovery_required = true;
+            result->continuation_cost = std::numeric_limits<double>::infinity();
+            result->segment = msg::LocalSegment();
+          }
           if (prediction == 1 && recover_first_) {
             result->recovery_required = true;
             result->continuation_cost = first_infeasible_ ? std::numeric_limits<double>::infinity() : 1.0;
@@ -495,6 +509,7 @@ protected:
     // Stop the worker while ROS callbacks are still serviced.
     server_->deactivate();
     if (spin_.joinable()) {stopExecutor();}
+    unanswered_prediction_.reset();
     static_cast<rclcpp_lifecycle::LifecycleNode &>(*server_).cleanup();
     server_.reset();
     fake_.reset();
@@ -589,6 +604,9 @@ protected:
   rclcpp::CallbackGroup::SharedPtr checker_group_;
   std::atomic_int predictions_{0}, first_prediction_delay_ms_{0}, later_prediction_delay_ms_{0};
   std::atomic_bool recover_first_{false}, first_infeasible_{false};
+  std::atomic_bool drop_predictions_{false}, hold_before_drop_{false};
+  std::atomic_int prediction_cancels_{0};
+  std::shared_ptr<CheckHandle> unanswered_prediction_;
   std::vector<CheckAction::Goal> checked_;
   rclcpp::Service<rcl_interfaces::srv::SetParameters>::SharedPtr task_parameters_service_;
   bool followers_enabled_ = true;
@@ -1726,17 +1744,18 @@ protected:
     ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     const auto finished = result.get();
     ASSERT_TRUE(finished.result);
-    EXPECT_EQ(finished.result->success, !always_stale) << finished.result->message;
-    EXPECT_EQ(finished.code, always_stale ?
-      rclcpp_action::ResultCode::ABORTED : rclcpp_action::ResultCode::SUCCEEDED);
-    const std::string expected_stage = always_stale ? "local_replan_required" : "local_mode_nominal";
-    ASSERT_TRUE(waitUntil([this, &expected_stage]() {
+    EXPECT_TRUE(finished.result->success) << finished.result->message;
+    EXPECT_EQ(finished.code, rclcpp_action::ResultCode::SUCCEEDED);
+    ASSERT_TRUE(waitUntil([this]() {
       std::lock_guard<std::mutex> lock(observation_mutex_);
-      return std::find(stages_.begin(), stages_.end(), expected_stage) != stages_.end();
+      return !first_retry_message_.empty();
     }));
 
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    EXPECT_EQ(first_retry_message_, "attempt=1 STALE_SNAPSHOT: Effective task hierarchy changed");
+    EXPECT_EQ(first_retry_message_.find("attempt=1 STALE_SNAPSHOT: Effective task hierarchy changed"), 0u);
+    EXPECT_NE(first_retry_message_.find("snapshot_s="), std::string::npos);
+    EXPECT_NE(first_retry_message_.find("controller_check_s="), std::string::npos);
+    EXPECT_NE(first_retry_message_.find("revalidation_s="), std::string::npos);
     std::vector<uint64_t> tokens;
     for (const auto & check : checked_) {
       if (!check.prediction.global_progress.empty()) {tokens.push_back(check.validation_id);}
@@ -1750,8 +1769,35 @@ protected:
     const bool accepted = std::find(stages_.begin(), stages_.end(), "local_segment_accepted") != stages_.end();
     const bool replan = std::find(stages_.begin(), stages_.end(), "local_replan_required") != stages_.end();
     EXPECT_FALSE(accepted);
-    EXPECT_EQ(replan, always_stale);
-    if (always_stale) {
+    EXPECT_FALSE(replan);
+  }
+
+  void runWithUnansweredPrediction(bool hold)
+  {
+    facing_ready_.store(true);
+    hold_before_drop_.store(hold);
+    drop_predictions_.store(true);
+    const auto handle = sendGoal(predictiveGoal());
+    ASSERT_TRUE(handle);
+    auto result = client_->async_get_result(handle);
+    ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto finished = result.get();
+    ASSERT_TRUE(finished.result);
+    EXPECT_EQ(finished.result->success, !hold) << finished.result->message;
+    EXPECT_EQ(finished.code, hold ? rclcpp_action::ResultCode::ABORTED :
+      rclcpp_action::ResultCode::SUCCEEDED);
+    ASSERT_TRUE(waitUntil([this]() {return prediction_cancels_.load() > 0;}));
+    EXPECT_EQ(predictions_.load(), hold ? 2 : 1);
+    ASSERT_TRUE(waitUntil([&] {
+      std::lock_guard<std::mutex> lock(observation_mutex_);
+      return !first_retry_message_.empty() && (!hold ||
+        std::find(stages_.begin(), stages_.end(), "local_replan_required") != stages_.end());
+    }));
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    EXPECT_NE(first_retry_message_.find("Controller action canceled or timed out"), std::string::npos);
+    const auto replan = std::find(stages_.begin(), stages_.end(), "local_replan_required");
+    EXPECT_EQ(replan != stages_.end(), hold);
+    if (hold) {
       EXPECT_NE(finished.result->message.find("local prediction retry limit reached"), std::string::npos);
     }
   }
@@ -1762,9 +1808,19 @@ TEST_F(PredictiveFacingActionServerTest, RechecksWithFreshSnapshotAfterStaleVali
   runWithStaleRevalidation(false);
 }
 
-TEST_F(PredictiveFacingActionServerTest, TimesOutWhenRevalidationRemainsStale)
+TEST_F(PredictiveFacingActionServerTest, CompletesNominalWhenRevalidationRemainsStale)
 {
   runWithStaleRevalidation(true);
+}
+
+TEST_F(PredictiveFacingActionServerTest, CompletesNominalWithAnUnansweredPrediction)
+{
+  runWithUnansweredPrediction(false);
+}
+
+TEST_F(PredictiveFacingActionServerTest, HoldFailsWhenPredictionRemainsUnanswered)
+{
+  runWithUnansweredPrediction(true);
 }
 
 TEST_F(PredictiveFacingActionServerTest, SlowHealthyPredictionLeavesTheTimedGlobalStreamUntouched)
