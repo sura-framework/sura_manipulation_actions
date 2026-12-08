@@ -34,6 +34,17 @@ using Vector6 = Eigen::Matrix<double, 6, 1>;
 
 inline double wrapAngle(double angle) {return std::atan2(std::sin(angle), std::cos(angle));}
 
+// Compare translation and tilt of the offset's local z axis. Roll about z is ignored.
+inline bool offsetExceedsReplanTolerance(
+  const Eigen::Isometry3d & before, const Eigen::Isometry3d & now,
+  double translation_tolerance, double tilt_tolerance)
+{
+  const Eigen::Vector3d before_z = before.rotation().col(2);
+  const Eigen::Vector3d now_z = now.rotation().col(2);
+  return (now.translation() - before.translation()).norm() > translation_tolerance ||
+         std::atan2(before_z.cross(now_z).norm(), before_z.dot(now_z)) > tilt_tolerance;
+}
+
 // Relaxes the pointing and roll tolerances while the tools are close. With
 // w = (far - distance) / (far - near) in [0, 1], a base tolerance is multiplied by
 // 1 + 99 * ramp * w, never beyond max_tolerance (nor below the base). Over the last

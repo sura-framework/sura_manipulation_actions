@@ -55,11 +55,11 @@ Mantén la publicación de los offsets durante la planificación y la ejecución
 trayectoria y el seguimiento mide los puntos con los offsets recientes. Un
 offset activo ausente o caducado impide continuar. Si cambia un flag entre
 la planificación y la ejecución, envía un nuevo goal.
-En un plan aprobado por STPIK durante la búsqueda de postura inicial, el
-servidor también comprueba cuánto ha cambiado cada offset antes de publicar
-referencias. `facing.offset_replan_tolerance` admite por defecto 0.002 m de
-traslación y 0.02 rad de rotación. Si se supera alguno de esos valores,
-envía un nuevo goal.
+For plans approved by STPIK during the initial posture search, the server
+checks each offset again before publishing references.
+`facing.offset_replan_tolerance` defaults to 0.002 m of translation at index
+0 and 0.02 rad of tilt of the offset's local z axis at index 1. The check
+ignores roll about that axis. Send a new goal if either tolerance is exceeded.
 
 ## Goal y restricciones
 

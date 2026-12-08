@@ -1503,9 +1503,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingOffsetsReady(
     std::optional<Eigen::Isometry3d> offset;
     if (!readFacingOffset(i, offset, error)) {return false;}
     if (pending.optimize_initial_posture &&
-      ((offset->translation() - before->translation()).norm() > facing_offset_replan_tolerance_[0] ||
-      Eigen::AngleAxisd(before->rotation().transpose() * offset->rotation()).angle() >
-      facing_offset_replan_tolerance_[1]))
+      facing::offsetExceedsReplanTolerance(
+        *before, *offset, facing_offset_replan_tolerance_[0], facing_offset_replan_tolerance_[1]))
     {error = obsolete; return false;}
   }
   const auto tasks = facing_.checkedTasks();

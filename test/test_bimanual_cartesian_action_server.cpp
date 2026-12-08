@@ -20,6 +20,7 @@
 #include "sura_manipulation_actions/msg/facing_reference.hpp"
 #include "sura_manipulation_actions/msg/robot_nominal_reference.hpp"
 #include "sura_manipulation_actions/base_trajectory_sampling.hpp"
+#include "sura_manipulation_actions/facing_geometry.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"
 #include "sura_manipulation_actions/srv/check_facing_execution.hpp"
 #include "sura_manipulation_actions/action/prepare_cartesian_posture.hpp"
@@ -1421,6 +1422,31 @@ TEST_F(InitialPostureActionServerTest, RejectsAChangedStartBeforeStreaming)
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_TRUE(nominals_.empty());
   EXPECT_TRUE(references_.empty());
+}
+
+TEST(FacingOffsetReplanToleranceTest, IgnoresThirtyDegreesOfLocalRoll)
+{
+  Eigen::Isometry3d before = Eigen::Isometry3d::Identity();
+  before.rotate(Eigen::AngleAxisd(facing::kPi / 4.0, Eigen::Vector3d::UnitY()));
+  Eigen::Isometry3d now = before;
+  now.rotate(Eigen::AngleAxisd(facing::kPi / 6.0, Eigen::Vector3d::UnitZ()));
+  EXPECT_FALSE(facing::offsetExceedsReplanTolerance(before, now, 0.002, 0.02));
+}
+
+TEST(FacingOffsetReplanToleranceTest, RejectsFifteenDegreesOfTilt)
+{
+  const Eigen::Isometry3d before = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d now = before;
+  now.rotate(Eigen::AngleAxisd(facing::kPi / 12.0, Eigen::Vector3d::UnitX()));
+  EXPECT_TRUE(facing::offsetExceedsReplanTolerance(before, now, 0.002, 0.02));
+}
+
+TEST(FacingOffsetReplanToleranceTest, RejectsThreeCentimetersOfTranslation)
+{
+  const Eigen::Isometry3d before = Eigen::Isometry3d::Identity();
+  Eigen::Isometry3d now = before;
+  now.translation().x() = 0.03;
+  EXPECT_TRUE(facing::offsetExceedsReplanTolerance(before, now, 0.002, 0.02));
 }
 
 TEST_F(InitialPostureActionServerTest, RejectsAChangedOffsetBeforeStreaming)
