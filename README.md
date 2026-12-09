@@ -99,6 +99,17 @@ Por defecto usa la descripcion de `cirtesub_description`:
 - SRDF: `moveit2/cirtesub_dual_alpha.srdf.xacro`
 - Configuracion MoveIt: `moveit2/planning_pipelines.yaml`, `ompl_planning.yaml`, `joint_limits.yaml`, `kinematics.yaml`
 
+## Girona500 con Bravo
+
+Usa el mismo perfil que en el bringup del robot.
+
+```bash
+ros2 launch sura_manipulation_actions manipulation_actions.launch.py robot_namespace:=girona500
+ros2 launch sura_manipulation_actions manipulation_actions.launch.py robot_namespace:=girona500 description_profile:=single_bravo
+```
+
+Los launches de Cartesian, Hybrid Planning y RViz también aceptan `robot_namespace` y `description_profile`. Con `single_bravo`, el brazo se identifica como `left` o `bravo`.
+
 ## Lifecycle: configure y activate
 
 El nodo se llama:
@@ -153,7 +164,7 @@ Goal:
 ```text
 string arm_name
 string predefined_pose
-float64[4] joint_positions
+float64[] joint_positions
 float64 planning_time
 float64 goal_tolerance
 bool execute
@@ -174,7 +185,7 @@ string state
 string message
 float64 closest_distance
 string closest_object
-float64[4] joint_error
+float64[] joint_error
 ```
 
 `arm_name` acepta:
@@ -184,7 +195,7 @@ float64[4] joint_error
 
 `predefined_pose` es opcional. Si no esta vacio, tiene prioridad sobre `joint_positions` y se busca en el YAML de poses predefinidas para el brazo indicado. El nombre se normaliza quitando espacios y pasando a minusculas.
 
-`joint_positions` son 4 posiciones articulares en radianes. El gripper (`axis_a`) queda fuera de la planificacion y se controla por separado. Orden por defecto:
+`joint_positions` contiene una posición en radianes por articulación, en el orden configurado por el controlador o, en su defecto, el grupo MoveIt. Bravo usa `joint1` a `joint6`. El gripper Alpha (`axis_a`) se controla por separado. Orden de Alpha:
 
 ```text
 cirtesub/alpha_left/axis_b

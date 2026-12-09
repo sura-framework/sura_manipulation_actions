@@ -61,7 +61,9 @@ private:
   void handleAccepted(const std::shared_ptr<GoalHandlePlanBimanualJointTrajectory> goal_handle);
   void executeGoal(const std::shared_ptr<GoalHandlePlanBimanualJointTrajectory> goal_handle);
 
-  bool initializeMoveIt(std::string & error_message);
+  bool initializeMoveIt(
+    const std::string & left_group_name, const std::string & right_group_name,
+    std::string & error_message);
   void copyParametersToMoveItNode();
   bool validateGoal(
     const PlanBimanualJointTrajectory::Goal & goal,

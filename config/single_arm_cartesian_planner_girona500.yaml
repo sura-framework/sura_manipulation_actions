@@ -33,7 +33,7 @@
     local_planner.rejoin_periods: 0
     local_planner.weights: [1.0, 1.0, 2.0, 0.01, 0.01, 0.01]
     execution_backend: controller
-    joint_states_topic: /${robot_namespace}/bravo/joint_states
+    joint_states_topic: /${robot_namespace}/${arm_topic_prefix}/joint_states
     arm_names:
     - bravo_left
     - bravo_right

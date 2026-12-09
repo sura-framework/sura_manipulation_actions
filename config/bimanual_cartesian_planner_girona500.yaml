@@ -33,7 +33,7 @@
     robot_namespace: girona500
     relative_reference_frame: ${robot_namespace}/base_link
     execution_backend: controller
-    joint_states_topic: /${robot_namespace}/bravo/joint_states
+    joint_states_topic: /${robot_namespace}/${arm_topic_prefix}/joint_states
     arm_names: [bravo_left, bravo_right]
     pair_names: [dual_bravo]
     arms.bravo_left.group: bravo_left

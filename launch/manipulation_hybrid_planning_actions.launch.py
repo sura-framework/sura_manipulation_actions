@@ -181,8 +181,10 @@ def _launch_setup(context):
                     "execution_backend": arg("execution_backend"),
                     "hybrid_result_timeout": float(arg("hybrid_result_timeout")),
                     "predefined_poses_file": poses_file,
-                    "left_hybrid_action": "/hybrid_planning_left/run_hybrid_planning",
-                    "right_hybrid_action": "/hybrid_planning_right/run_hybrid_planning",
+                    **{
+                        f"{side}_hybrid_action": f"/hybrid_planning_{side}/run_hybrid_planning"
+                        for side in settings.arms
+                    },
                     "joint_states_topic": joint_states_topic,
                     "max_velocity_scaling_factor": float(arg("max_velocity_scaling_factor")),
                     "max_acceleration_scaling_factor": float(

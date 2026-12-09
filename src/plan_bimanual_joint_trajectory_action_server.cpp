@@ -1,4 +1,6 @@
 #include "sura_manipulation_actions/plan_bimanual_joint_trajectory_action_server.hpp"
+
+#include "configured_arm_joints.hpp"
 #include "sura_manipulation_actions/floating_base_state.hpp"
 
 #include <algorithm>
@@ -144,27 +146,11 @@ PlanBimanualJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::St
   planning_scene_publish_rate_ =
     getOrDeclareParameter(*this, "planning_scene_publish_rate", 10.0);
   execution_feedback_rate_ = getOrDeclareParameter(*this, "execution_feedback_rate", 10.0);
-  left_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "left_joint_names",
-    {
-      "cirtesub/alpha_left/axis_b",
-      "cirtesub/alpha_left/axis_c",
-      "cirtesub/alpha_left/axis_d",
-      "cirtesub/alpha_left/axis_e",
-    });
-  right_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "right_joint_names",
-    {
-      "cirtesub/alpha_right/axis_b",
-      "cirtesub/alpha_right/axis_c",
-      "cirtesub/alpha_right/axis_d",
-      "cirtesub/alpha_right/axis_e",
-    });
+  const auto left_group_name = getOrDeclareParameter(*this, "left_group_name", left_arm_name);
+  const auto right_group_name = getOrDeclareParameter(*this, "right_group_name", right_arm_name);
 
   std::string error_message;
-  if (!initializeMoveIt(error_message)) {
+  if (!initializeMoveIt(left_group_name, right_group_name, error_message)) {
     RCLCPP_ERROR(get_logger(), "Failed to configure bimanual planner: %s", error_message.c_str());
     cleanupResources();
     return CallbackReturn::FAILURE;
@@ -336,7 +322,9 @@ void PlanBimanualJointTrajectoryActionServer::executeGoal(
   busy_.store(false);
 }
 
-bool PlanBimanualJointTrajectoryActionServer::initializeMoveIt(std::string & error_message)
+bool PlanBimanualJointTrajectoryActionServer::initializeMoveIt(
+  const std::string & left_group_name, const std::string & right_group_name,
+  std::string & error_message)
 {
   std::lock_guard<std::mutex> lock(moveit_mutex_);
   if (planning_pipeline_ && planning_scene_monitor_) {
@@ -357,6 +345,9 @@ bool PlanBimanualJointTrajectoryActionServer::initializeMoveIt(std::string & err
       error_message = "Failed to load MoveIt robot model from robot_description";
       return false;
     }
+
+    left_joint_names_ = configuredArmJoints(*this, *model, "left_joint_names", left_group_name);
+    right_joint_names_ = configuredArmJoints(*this, *model, "right_joint_names", right_group_name);
 
     planning_scene_monitor_ =
       std::make_shared<planning_scene_monitor::PlanningSceneMonitor>(

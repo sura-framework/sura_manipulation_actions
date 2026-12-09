@@ -24,6 +24,7 @@
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "sura_manipulation_actions/action/follow_cartesian_trajectory.hpp"
 #include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
+#include "sura_manipulation_actions/msg/local_prediction_visualization.hpp"
 #include "tf2_ros/static_transform_broadcaster.h"
 #include "tf2_ros/transform_broadcaster.h"
 #include "tf2_ros/buffer.h"
@@ -115,6 +116,8 @@ protected:
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
       rclcpp::Parameter("execution_backend", "controller"),
       rclcpp::Parameter("pose.stpik_timeout", 1.0),
+      // Apply predictive replies before the short fixture trajectory ends.
+      rclcpp::Parameter("local_planner.lookahead", 0.04),
       rclcpp::Parameter("execution.coordinated_action", ns_ + "/follow_cartesian_trajectory"),
       rclcpp::Parameter("execution.base_manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
@@ -223,7 +226,10 @@ protected:
       [this](std::shared_ptr<CartesianFollowHandle> handle) {
         std::lock_guard<std::mutex> lock(observation_mutex_); coordinated_handle_ = handle;
       });
-    checker_ = rclcpp_action::create_server<CheckAction>(fake_, ns_ + "/task_priority/check_cartesian_trajectory",
+    const auto checker_name = ns_ + "/task_priority/check_cartesian_trajectory";
+    const auto prediction_visualization = fake_->create_publisher<msg::LocalPredictionVisualization>(
+      checker_name + "/local_prediction_visualization", rclcpp::QoS(4));
+    checker_ = rclcpp_action::create_server<CheckAction>(fake_, checker_name,
       [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const CheckAction::Goal> goal) {
         {std::lock_guard<std::mutex> lock(observation_mutex_); checked_goal_ = *goal;}
         check_requests_.fetch_add(1); return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -232,7 +238,8 @@ protected:
       }, [this](std::shared_ptr<CheckServerHandle> handle) {
         std::lock_guard<std::mutex> lock(observation_mutex_); check_handle_ = handle;
       });
-    check_timer_ = fake_->create_wall_timer(std::chrono::milliseconds(5), [this]() {
+    check_timer_ = fake_->create_wall_timer(
+      std::chrono::milliseconds(5), [this, prediction_visualization]() {
       std::shared_ptr<CheckServerHandle> handle;
       {std::lock_guard<std::mutex> lock(observation_mutex_);
         if (!check_handle_ || (hold_check_.load() && !check_handle_->is_canceling())) {return;}
@@ -244,24 +251,34 @@ protected:
       }
       result->code = result->outcome == CheckAction::Result::FAIL ? "COLLISION_CLEARANCE" :
         result->outcome == CheckAction::Result::UNAVAILABLE ? "CHECK_UNAVAILABLE" : "SUCCESS";
-      if (!handle->get_goal()->prediction.global_progress.empty()) {
+      const auto & goal = *handle->get_goal();
+      if (goal.prediction.visualization_id != 0 && goal.validation_id == 0) {
         ++local_requests_;
-        result->segment.joints = handle->get_goal()->nominal_joints;
-        result->segment.base = handle->get_goal()->nominal_base;
-        result->segment.progress = handle->get_goal()->prediction.global_progress;
-        result->trace.resize(1);
-        result->trace.front().tip_pose.position.y = 0.123;
-        result->trace.front().tip_pose.orientation.w = 1.0;
-        result->explored_paths.resize(2);
-        for (auto & candidate : result->explored_paths) {
-          candidate.poses.assign(2, result->trace.front().tip_pose);
+        result->nominal_checked = true;
+        result->selected_strategy = "nominal";
+        msg::LocalPredictionVisualization visualization;
+        visualization.id = goal.prediction.visualization_id;
+        visualization.explored_paths.resize(2);
+        geometry_msgs::msg::Pose tip;
+        tip.position.y = 0.123;
+        tip.orientation.w = 1.0;
+        for (auto & candidate : visualization.explored_paths) {
+          candidate.poses.assign(2, tip);
         }
-        result->explored_paths[0].poses.back().position.y = 0.25;
-        result->explored_paths[0].rejoined = true;
-        result->explored_paths[1].poses.back().position.y = -0.25;
+        visualization.explored_paths[0].poses.back().position.y = 0.25;
+        visualization.explored_paths[0].rejoined = true;
+        visualization.explored_paths[1].poses.back().position.y = -0.25;
+        prediction_visualization->publish(visualization);
         if (reject_local_.load()) {
           result->outcome = result->FAIL;
           result->code = "NO_LOCAL_CONTINUATION";
+          result->recovery_required = true;
+          result->continuation_cost = std::numeric_limits<double>::infinity();
+        } else {
+          result->segment.joints = goal.nominal_joints;
+          result->segment.base = goal.nominal_base;
+          result->segment.progress = goal.prediction.global_progress;
+          result->trace.emplace_back().tip_pose = tip;
         }
       }
       result->message = "fixture check"; result->validation_id = 42;
@@ -331,11 +348,11 @@ protected:
   {
     // Stop the worker while ROS callbacks are still serviced.
     server_->deactivate();
-    static_cast<rclcpp_lifecycle::LifecycleNode &>(*server_).cleanup();
     executor_.cancel();
     spin_.join();
     executor_.remove_node(server_->get_node_base_interface());
     executor_.remove_node(fake_);
+    static_cast<rclcpp_lifecycle::LifecycleNode &>(*server_).cleanup();
     server_.reset();
     fake_.reset();
   }
@@ -973,7 +990,7 @@ protected:
         result->nominal_progress = {0.0,1.0};
         std::string error;
         using namespace sura_manipulation_actions;
-        EXPECT_TRUE(buildWholeBodyNominal({0.0,0.15}, {BaseCoordinates::Zero(),BaseCoordinates::Zero()},
+        EXPECT_TRUE(buildWholeBodyNominal({0.0,0.30}, {BaseCoordinates::Zero(),BaseCoordinates::Zero()},
           {Eigen::Vector2d::Zero(),Eigen::Vector2d::Zero()},{"left_joint","right_joint"},"base",
           result->nominal_joints,result->nominal_base,error));
         h->succeed(result);
@@ -999,7 +1016,9 @@ protected:
     } else {
       EXPECT_TRUE(waitUntil([&] {return base_knots == 2 && predicted_pose_received;}));
     }
-    if (reject) {EXPECT_NE(result->message.find("NO_LOCAL_CONTINUATION"),std::string::npos);}
+    if (reject) {
+      EXPECT_NE(result->message.find("No sustained local recovery"), std::string::npos);
+    }
     EXPECT_EQ(backend_requests_.load(),0);
   }
 };

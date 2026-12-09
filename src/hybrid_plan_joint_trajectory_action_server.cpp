@@ -1,5 +1,7 @@
 #include "sura_manipulation_actions/hybrid_plan_joint_trajectory_action_server.hpp"
 
+#include "configured_arm_joints.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -9,6 +11,7 @@
 #include <stdexcept>
 
 #include "ament_index_cpp/get_package_share_directory.hpp"
+#include "moveit/rdf_loader/rdf_loader.h"
 #include "moveit_msgs/msg/joint_constraint.hpp"
 #include "moveit_msgs/msg/motion_sequence_item.hpp"
 #include "moveit_msgs/msg/move_it_error_codes.hpp"
@@ -94,22 +97,37 @@ void HybridPlanJointTrajectoryActionServer::configure()
   max_acceleration_scaling_factor_ =
     getOrDeclareParameter(*this, "max_acceleration_scaling_factor", 0.05);
 
-  left_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this, "left_joint_names",
-    {
-      "cirtesub/alpha_left/axis_b",
-      "cirtesub/alpha_left/axis_c",
-      "cirtesub/alpha_left/axis_d",
-      "cirtesub/alpha_left/axis_e",
-    });
-  right_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this, "right_joint_names",
-    {
-      "cirtesub/alpha_right/axis_b",
-      "cirtesub/alpha_right/axis_c",
-      "cirtesub/alpha_right/axis_d",
-      "cirtesub/alpha_right/axis_e",
-    });
+  left_joint_names_ = getOrDeclareParameter(*this, "left_joint_names", std::vector<std::string>{});
+  right_joint_names_ =
+    getOrDeclareParameter(*this, "right_joint_names", std::vector<std::string>{});
+  if (left_joint_names_.empty() || (!right_arm_name_.empty() && right_joint_names_.empty())) {
+    const auto urdf = getOrDeclareParameter(*this, "robot_description", std::string{});
+    const auto srdf = getOrDeclareParameter(*this, "robot_description_semantic", std::string{});
+    if (!urdf.empty() && !srdf.empty()) {
+      const rdf_loader::RDFLoader description(urdf, srdf);
+      if (!description.getURDF() || !description.getSRDF()) {
+        throw std::runtime_error("Failed to load the hybrid planner's URDF and SRDF");
+      }
+      const moveit::core::RobotModel model(description.getURDF(), description.getSRDF());
+      if (left_joint_names_.empty()) {
+        left_joint_names_ = activeGroupJoints(model, left_group_name_);
+      }
+      if (!right_arm_name_.empty() && right_joint_names_.empty()) {
+        right_joint_names_ = activeGroupJoints(model, right_group_name_);
+      }
+    } else {
+      // Preserve direct invocation against pre-existing Alpha hybrid components.
+      const auto use_alpha_defaults = [this](const std::string & arm, auto & joints) {
+          if (joints.empty() && (arm == "alpha_left" || arm == "alpha_right")) {
+            for (const char * axis : {"axis_b", "axis_c", "axis_d", "axis_e"}) {
+              joints.push_back(namespacedTopic(arm + "/" + axis).substr(1));
+            }
+          }
+        };
+      use_alpha_defaults(left_arm_name_, left_joint_names_);
+      use_alpha_defaults(right_arm_name_, right_joint_names_);
+    }
+  }
 
   if (execution_backend_ != "controller" && execution_backend_ != "task") {
     throw std::runtime_error(

@@ -34,7 +34,10 @@ def launch_actions(monkeypatch, tmp_path):
                 **overrides):
         launch = load_launch(filename)
         monkeypatch.setattr(launch, "Node", dict)
-        monkeypatch.setattr(launch, "LifecycleNode", dict)
+        monkeypatch.setattr(launch, "LifecycleNode", dict, raising=False)
+        if hasattr(launch, "_launch_setup"):
+            monkeypatch.setattr(launch, "ComposableNodeContainer", dict)
+            monkeypatch.setattr(launch, "ComposableNode", dict)
         context = LaunchContext()
         context.launch_configurations.update(
             robot_namespace=namespace, description_profile=description_profile,
@@ -42,7 +45,8 @@ def launch_actions(monkeypatch, tmp_path):
         for action in launch.generate_launch_description().entities:
             if isinstance(action, DeclareLaunchArgument):
                 action.execute(context)
-        return {action["name"]: action for action in launch._setup(context) if "name" in action}
+        setup = getattr(launch, "_setup", None) or launch._launch_setup
+        return {action["name"]: action for action in setup(context) if "name" in action}
 
     return actions
 
@@ -210,3 +214,94 @@ def test_girona_profile(layout, launch_actions, monkeypatch, tmp_path):
         assert relay_destinations(actions) == {f"{manager}/task_priority/tasks/right_pose/offset"}
         relay = actions["zip_tie_facing_offsets"]["parameters"][0]
         assert relay["task_topic_prefix"] == f"{manager}/task_priority/tasks"
+
+    standalone = launch_actions("girona500", profile_name,
+                                filename="manipulation_cartesian_actions.launch.py")
+    planner = "bimanual_cartesian" if layout == "dual" else "cartesian"
+    assert parameters(standalone, planner)["arm_names"] == arm_names
+    assert parameters(standalone, planner)["joint_states_topic"] == "/girona500/bravo/joint_states"
+
+    hybrid = launch_actions("girona500", profile_name, execution_backend="task",
+                            filename="manipulation_hybrid_planning_actions.launch.py")
+    assert ("hybrid_planning_right_container" in hybrid) == (layout == "dual")
+    left_container = hybrid["hybrid_planning_left_container"]
+    local = next(node for node in left_container["composable_node_descriptions"]
+                 if node["name"] == "local_planner")
+    assert local["parameters"][1]["local_solution_topic"] == (
+        f"{manager}/task_priority/tasks/left_joint_trajectory/joint_trajectory")
+    assert hybrid["hybrid_plan_joint_trajectory_action_server"]["parameters"][-1][
+        "left_joint_names"] == joint["left_joint_names"]
+
+    rviz = launch_actions("girona500", profile_name, filename="manipulation_rviz.launch.py")
+    assert str(share / "moveit2/kinematics.yaml") in rviz["rviz2_manipulation"]["parameters"]
+
+
+@pytest.mark.parametrize(
+    ("namespace", "profile_name", "manager_ns", "arm_names", "joint_suffixes"),
+    [
+        ("cirtesub", "", "alpha/controller", ("alpha_left", "alpha_right"),
+         ("axis_b", "axis_c", "axis_d", "axis_e")),
+        ("girona500", "", "bravo/controller", ("bravo_left", "bravo_right"),
+         tuple(f"joint{i}" for i in range(1, 7))),
+        ("girona500", "single_bravo", "bravo/controller", ("bravo",),
+         tuple(f"joint{i}" for i in range(1, 7))),
+    ],
+)
+def test_installed_bringup_descriptions(
+        namespace, profile_name, manager_ns, arm_names, joint_suffixes, monkeypatch, tmp_path):
+    """Check the real bringup API, MoveIt files, controller lists, and planner presets together."""
+    from xml.etree import ElementTree
+
+    from ament_index_python.packages import PackageNotFoundError
+
+    pytest.importorskip("sura_bringup.profiles")
+    try:
+        profiles.get_package_share_directory(f"{namespace}_description")
+    except PackageNotFoundError:
+        pytest.skip(f"{namespace}_description is unavailable")
+
+    get_share = profiles.get_package_share_directory
+    monkeypatch.setattr(profiles, "get_package_share_directory",
+                        lambda package: str(PACKAGE) if package == "sura_manipulation_actions"
+                        else get_share(package))
+    monkeypatch.setenv("ROS_LOG_DIR", str(tmp_path / "log"))
+    arguments = dict(profiles.DESCRIPTION_ARGUMENTS, robot_namespace=namespace,
+                     description_profile=profile_name)
+    settings = profiles.RobotSettings(arguments.get)
+    assert settings.profile
+    assert settings.manager_topic == f"/{namespace}/{manager_ns}"
+    assert tuple(settings.arm_names) == arm_names
+
+    context = LaunchContext()
+    urdf = ElementTree.fromstring(settings.description_parameter().evaluate(context))
+    srdf = ElementTree.fromstring(settings.description_parameter(semantic=True).evaluate(context))
+    groups = {group.get("name") for group in srdf.findall("group")}
+    joints = {joint.get("name") for joint in urdf.findall("joint")}
+    links = {link.get("name") for link in urdf.findall("link")}
+    for filename in ("joint_limits_file", "kinematics_file", "planning_pipelines_file",
+                     "ompl_planning_file"):
+        assert Path(settings.moveit_file(filename)).is_file()
+
+    joint_parameters = settings.joint_parameters()
+    config = settings.planner_config(settings.config_path("single_arm_cartesian_planner"))
+    with open(settings.config_path("predefined_poses"), encoding="utf-8") as stream:
+        poses = yaml.safe_load(stream)["predefined_poses"]
+    assert config["joint_states_topic"] == settings.joint_states_topic
+    assert tuple(config["arm_names"]) == arm_names
+    for side, arm in settings.arms.items():
+        joint_names = [f"{namespace}/{arm}/{suffix}" for suffix in joint_suffixes]
+        assert joint_parameters[f"{side}_joint_names"] == joint_names
+        assert joints.issuperset(joint_names)
+        assert joint_parameters[f"{side}_group_name"] in groups
+        assert config[f"arms.{arm}.tip_frame"] in links
+        controller = f"{settings.manager_topic}/{arm}_joint_trajectory_controller"
+        assert config[f"arms.{arm}.controller_action"] == f"{controller}/follow_joint_trajectory"
+        assert all(len(positions) == len(joint_names) for positions in poses[arm].values())
+
+    if len(arm_names) == 2:
+        assert settings.bimanual_group in groups
+        config = settings.planner_config(settings.config_path("bimanual_cartesian_planner"))
+        pair = f"pairs.{settings.bimanual_group}"
+        assert config[f"{pair}.group"] == settings.bimanual_group
+        assert config[f"{pair}.task_manager_service"] == (
+            f"{settings.manager_topic}/controller_manager/list_controllers")

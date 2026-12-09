@@ -66,9 +66,10 @@ class RobotSettings:
         description = self.profile.get("description", {})
         self.gcs = self.profile.get("gcs") or {}
         self.share = get_package_share_directory("sura_manipulation_actions")
-        package = description.get("package", "cirtesub_description")
+        self.description_package = description.get("package", "cirtesub_description")
         moveit_package = self.gcs.get(
-            "moveit_package", package if self.gcs.get("srdf") else "cirtesub_description")
+            "moveit_package",
+            f"{self.namespace}_description" if self.gcs.get("srdf") else "cirtesub_description")
         moveit_dir = self.gcs.get("moveit_dir", "moveit2")
         environment = self.profile.get("robot", {}).get("environment", "sim")
         simulated = environment == "sim"
@@ -77,7 +78,7 @@ class RobotSettings:
         desired = self.topic(f"{topic_prefix}/desired_joint_states")
         stonefish_states = self.topic(f"stonefish/{topic_prefix}/joint_states")
         defaults = {
-            "robot_description_package": package,
+            "robot_description_package": self.description_package,
             "robot_description_file": description.get(
                 "xacro", "urdf/cirtesub_dual_alpha.urdf.xacro"),
             "robot_description_semantic_package": moveit_package,
@@ -112,6 +113,7 @@ class RobotSettings:
                 value = value.replace("${robot_namespace}/", "")
             value = value.replace("${robot_namespace}", self.namespace)
             value = value.replace("${arm_manager_namespace}", self.manager_namespace)
+            value = value.replace("${arm_topic_prefix}", self.arm_topic_prefix)
             return value.replace("//", "/")
         if isinstance(value, dict):
             return {key: self.render(item) for key, item in value.items()}
@@ -135,8 +137,7 @@ class RobotSettings:
         return os.path.join(share, description[name])
 
     def config_path(self, name):
-        package = self.profile.get("description", {}).get("package")
-        suffix = "_girona500" if package == "girona500_description" else ""
+        suffix = "_girona500" if self.description_package == "girona500_description" else ""
         if suffix and self.layout == "single":
             suffix += "_single"
         return os.path.join(self.share, "config", f"{name}{suffix}.yaml")
@@ -192,8 +193,7 @@ class RobotSettings:
         control = self.profile.get("ros2_control", {})
         controllers = {}
         if control.get("params"):
-            package = control.get(
-                "params_package", self.description_arguments["robot_description_package"])
+            package = control.get("params_package", self.description_package)
             path = os.path.join(get_package_share_directory(package), control["params"])
             with open(path, encoding="utf-8") as stream:
                 controllers = yaml.safe_load(stream) or {}

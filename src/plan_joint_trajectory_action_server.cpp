@@ -1,4 +1,6 @@
 #include "sura_manipulation_actions/plan_joint_trajectory_action_server.hpp"
+
+#include "configured_arm_joints.hpp"
 #include "sura_manipulation_actions/floating_base_state.hpp"
 
 #include <algorithm>
@@ -200,27 +202,6 @@ PlanJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State &)
   planning_scene_publish_rate_ =
     getOrDeclareParameter(*this, "planning_scene_publish_rate", 10.0);
 
-  left_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "left_joint_names",
-    {
-      "cirtesub/alpha_left/axis_b",
-      "cirtesub/alpha_left/axis_c",
-      "cirtesub/alpha_left/axis_d",
-      "cirtesub/alpha_left/axis_e",
-    });
-  right_joint_names_ = getOrDeclareParameter<std::vector<std::string>>(
-    *this,
-    "right_joint_names",
-    {
-      "cirtesub/alpha_right/axis_b",
-      "cirtesub/alpha_right/axis_c",
-      "cirtesub/alpha_right/axis_d",
-      "cirtesub/alpha_right/axis_e",
-    });
-  left_task_joint_names_ = getOrDeclareParameter(*this, "left_task_joint_names", left_joint_names_);
-  right_task_joint_names_ = getOrDeclareParameter(*this, "right_task_joint_names", right_joint_names_);
-
   if (execution_backend_ != "controller" && execution_backend_ != "task") {
     RCLCPP_ERROR(
       get_logger(),
@@ -231,13 +212,13 @@ PlanJointTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State &)
   }
 
   std::string error_message;
-  if (!loadPredefinedPoses(error_message)) {
+  if (!initializeMoveIt(error_message)) {
     RCLCPP_ERROR(get_logger(), "Failed to configure manipulation action server: %s", error_message.c_str());
     cleanupResources();
     return CallbackReturn::FAILURE;
   }
 
-  if (!initializeMoveIt(error_message)) {
+  if (!loadPredefinedPoses(error_message)) {
     RCLCPP_ERROR(get_logger(), "Failed to configure manipulation action server: %s", error_message.c_str());
     cleanupResources();
     return CallbackReturn::FAILURE;
@@ -555,6 +536,15 @@ bool PlanJointTrajectoryActionServer::initializeMoveIt(std::string & error_messa
       error_message = "Failed to load MoveIt robot model from robot_description";
       return false;
     }
+
+    left_joint_names_ = configuredArmJoints(*this, *model, "left_joint_names", left_group_name_);
+    right_joint_names_ = configuredArmJoints(*this, *model, "right_joint_names", right_group_name_);
+    left_task_joint_names_ = getOrDeclareParameter(
+      *this, "left_task_joint_names", std::vector<std::string>{});
+    right_task_joint_names_ = getOrDeclareParameter(
+      *this, "right_task_joint_names", std::vector<std::string>{});
+    if (left_task_joint_names_.empty()) {left_task_joint_names_ = left_joint_names_;}
+    if (right_task_joint_names_.empty()) {right_task_joint_names_ = right_joint_names_;}
 
     planning_scene_monitor_ =
       std::make_shared<planning_scene_monitor::PlanningSceneMonitor>(moveit_node_, robot_model_loader_);

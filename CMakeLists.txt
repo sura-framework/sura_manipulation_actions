@@ -161,7 +161,9 @@ target_include_directories(hybrid_plan_joint_trajectory_action_server
 )
 ament_target_dependencies(hybrid_plan_joint_trajectory_action_server
   ament_index_cpp
+  moveit_core
   moveit_msgs
+  moveit_ros_planning
   rclcpp
   rclcpp_action
 )
