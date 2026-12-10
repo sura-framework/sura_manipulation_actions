@@ -40,6 +40,7 @@ find_package(yaml-cpp REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CartesianPoseSample.msg"
   "msg/CartesianPoseTrajectory.msg"
+  "msg/RecoveryDiagnostics.msg"
   "msg/PredictionSample.msg"
   "msg/LocalSegment.msg"
   "msg/LocalCandidatePath.msg"

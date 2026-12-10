@@ -7,3 +7,8 @@ float64 cost
 float64 rho
 # For facing, poses contains the left tool and right_poses contains its paired samples.
 geometry_msgs/Pose[] right_poses
+# Diagnostics from the first and last evaluated rollout samples, before visualization.
+RecoveryDiagnostics first_diagnostics
+RecoveryDiagnostics last_diagnostics
+# Sign of net progress per elapsed rollout second. NaN if no interval was sampled.
+float64 mean_progress_rate_sign
