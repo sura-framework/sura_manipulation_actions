@@ -15,6 +15,8 @@
 
 namespace sura_manipulation_actions
 {
+enum class LocalPlannerBaseline {None, StpikNominal, Slowed, StopAndRecover};
+
 struct LocalPlannerSettings
 {
   bool enabled = false;
@@ -23,10 +25,16 @@ struct LocalPlannerSettings
   double lookahead = 0.0;
   double stale_retry_timeout = 5.0;
   uint32_t stale_retries = 10;
+  LocalPlannerBaseline baseline = LocalPlannerBaseline::None;
+  double slowed_rate_scale = 0.5;
+  double slowed_error_threshold = 0.15;
+  double nominal_tolerance = 0.15;
+  double operational_tolerance = 0.05;
   msg::LocalPrediction prediction;
   // A timed-out request retains the slot across executions until it reaches a terminal state.
   std::shared_ptr<std::atomic_bool> prediction_in_flight = std::make_shared<std::atomic_bool>(false);
   bool load(rclcpp_lifecycle::LifecycleNode & node, std::string & error);
+  double baselineRate(const msg::RecoveryDiagnostics & diagnostics, double current_rate) const;
 };
 
 struct PredictivePaths

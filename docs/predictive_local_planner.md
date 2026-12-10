@@ -27,6 +27,23 @@ Active right_pose y robot_nominal en la jerarquía. Con la pose de la brida ya d
 
 El perfil single_arm_cartesian_planner.yaml contiene los parámetros local_planner. horizon y period están en segundos, retreat_window es una fracción geométrica. position_scale y angle_scale normalizan metros y radianes. progress_rate_scale igual a cero congela la referencia. explore igual a false ejecuta la misma predicción nominal sin la búsqueda adicional. La comparación de coste usa el mismo horizonte. El cuarto peso penaliza los déficits cuadráticos de los márgenes preventivos de las tareas y la proximidad según la distancia mínima de la tarea de autocolisión. Sin una distancia de autocolisión, ese término de proximidad es cero. El presupuesto vencido se distingue del agotamiento de candidatos.
 
+## Métodos de comparación
+
+Active el planificador predictivo y use los parámetros del prefijo `local_planner.` de la tabla.
+
+| Método | `progress_policy` | `baseline` | `explore` |
+| --- | --- | --- | --- |
+| full | `full` | `none` | `true` |
+| monotone | `monotone` | `none` | `true` |
+| hold | `hold` | `none` | `true` |
+| stpik_nominal | `full` | `stpik_nominal` | `false` |
+| slowed | `full` | `slowed` | `false` |
+| stop_and_recover | `full` | `stop_and_recover` | `false` |
+
+`full` permite avanzar, pausar y retroceder. `monotone` descarta las tasas negativas y usa una ventana de retroceso efectiva de cero. `hold` mantiene fijo el progreso durante la recuperación y permite que la búsqueda ajuste la configuración a ese progreso.
+
+Los tres modos de `baseline` desactivan la búsqueda automáticamente. `stpik_nominal` usa la continuación STPIK nominal. `slowed` multiplica la tasa nominal por `slowed.rate_scale` (0,5) cuando la norma J1 de `e_g` supera `slowed.error_threshold` (0,15). `stop_and_recover` mantiene la referencia al progreso actual hasta que las normas J1 de `e_g` y `e_H` sean menores o iguales a `stop_and_recover.nominal_tolerance` (0,15) y `stop_and_recover.operational_tolerance` (0,05), respectivamente. El ejecutor actualiza la tasa con los diagnósticos revalidados de cada predicción y usa la misma tasa en la referencia que envía al predictor.
+
 ## Pruebas y reproducción
 
 ```bash

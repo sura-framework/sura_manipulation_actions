@@ -5,6 +5,12 @@
     base_frame: ${robot_namespace}/base_link
     local_planner.enabled: false
     local_planner.explore: true
+    local_planner.progress_policy: full
+    local_planner.baseline: none
+    local_planner.slowed.rate_scale: 0.5
+    local_planner.slowed.error_threshold: 0.15
+    local_planner.stop_and_recover.nominal_tolerance: 0.15
+    local_planner.stop_and_recover.operational_tolerance: 0.05
     local_planner.progress_rate_scale: 1.0
     local_planner.period: 0.5
     local_planner.dt: 0.05
