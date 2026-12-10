@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Turn on the controlled-point offsets of task priority tasks once the controller is up."""
 
+import time
+
 import rclpy
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
@@ -23,19 +25,29 @@ def main(args=None):
         if not client.wait_for_service(timeout_sec=timeout):
             node.get_logger().error(f"{controller} not available after {timeout:.0f} s; offsets not enabled")
             return
-        request = SetParameters.Request(parameters=[
-            Parameter(name=name, value=ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=True))
-            for name in names])
-        future = client.call_async(request)
-        rclpy.spin_until_future_complete(node, future, timeout_sec=30.0)
-        if future.result() is None:
-            node.get_logger().error("set_parameters did not answer; offsets not enabled")
-            return
-        for name, result in zip(names, future.result().results):
-            if result.successful:
-                node.get_logger().info(f"{name} = true")
-            else:
-                node.get_logger().error(f"{name} rejected: {result.reason}")
+        # The controller rejects an offset until its first sample arrives, and the relays
+        # may still be starting: retry the rejected parameters until the timeout.
+        deadline = time.monotonic() + timeout
+        pending = {name: "set_parameters did not answer" for name in names}
+        while pending and rclpy.ok():
+            requested = list(pending)
+            request = SetParameters.Request(parameters=[
+                Parameter(name=name, value=ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=True))
+                for name in requested])
+            future = client.call_async(request)
+            rclpy.spin_until_future_complete(node, future, timeout_sec=5.0)
+            if future.result() is not None:
+                for name, result in zip(requested, future.result().results):
+                    if result.successful:
+                        del pending[name]
+                        node.get_logger().info(f"{name} = true")
+                    else:
+                        pending[name] = result.reason
+            if not pending or time.monotonic() >= deadline:
+                break
+            time.sleep(1.0)
+        for name, reason in pending.items():
+            node.get_logger().error(f"{name} rejected: {reason}")
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
