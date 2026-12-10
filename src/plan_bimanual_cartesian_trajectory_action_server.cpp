@@ -2052,6 +2052,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
           facing_.nominal->publish(joints);
         }
       };
+    reference.disturbance_target = [&](msg::DisturbanceAnchor & anchor) {
+        anchor.command.activation = mask;
+        anchor.facing_tasks = facing_.tasks;
+        anchor.facing_target = geometry.command(anchor.progress, 0.0);
+        anchor.facing_target.header = anchor.command.header;
+      };
     reference.tracking_feedback = [&](double s, const BaseCoordinates & tracking) {
         auto output = std::make_shared<Action::Feedback>();
         output->progress = static_cast<float>(s);

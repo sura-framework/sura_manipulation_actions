@@ -7,6 +7,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "sura_manipulation_actions/msg/local_prediction_visualization.hpp"
+#include "sura_manipulation_actions/msg/disturbance_anchor.hpp"
 
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 #include "sura_manipulation_actions/cartesian_moveit_context.hpp"
@@ -85,6 +86,7 @@ struct PredictiveReference
   std::function<bool(const ToolPoses &)> reached_goal;
   std::function<bool(const ToolPoses &, PathPhase, const WholeBodyNominalSample &, double, double)> rejoined;
   std::function<void(PathPhase, const rclcpp::Time &, msg::RobotNominalReference &)> publish;
+  std::function<void(msg::DisturbanceAnchor &)> disturbance_target;
   std::function<void(double, const BaseCoordinates &)> tracking_feedback;
   std::function<void(float, const std::string &, const std::string &)> feedback;
 };
