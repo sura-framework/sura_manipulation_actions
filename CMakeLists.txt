@@ -270,6 +270,10 @@ if(BUILD_TESTING)
   target_include_directories(test_cartesian_pose_path PRIVATE include)
   ament_target_dependencies(test_cartesian_pose_path geometry_msgs nav_msgs)
   target_link_libraries(test_cartesian_pose_path Eigen3::Eigen "${cpp_typesupport_target}")
+  ament_add_gtest(test_cartesian_moveit_context test/test_cartesian_moveit_context.cpp)
+  ament_target_dependencies(test_cartesian_moveit_context
+    geometry_msgs moveit_core moveit_msgs moveit_ros_planning rclcpp sensor_msgs tf2_ros)
+  target_link_libraries(test_cartesian_moveit_context bimanual_cartesian_planning)
   ament_add_gtest(test_bimanual_cartesian_action_server
     test/test_bimanual_cartesian_action_server.cpp
     src/plan_bimanual_cartesian_trajectory_action_server.cpp)

@@ -3,6 +3,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,12 +33,13 @@ public:
     const std::string & scene_output_topic, const std::string & display_topic,
     double scene_publish_rate, std::string & error);
   const moveit::core::RobotModelConstPtr & model() const {return model_;}
-  // joint_stamp returns the oldest observation stamp among the requested joints.
+  // joint_stamp returns the oldest observation stamp among the requested joints
+  // with observations, or the snapshot time if none were observed.
   bool snapshot(
     const std::vector<std::string> & joint_names, double timeout, double max_age,
     planning_scene::PlanningScenePtr & scene, std::string & error,
     const std::function<bool()> & canceled = {}, rclcpp::Time * joint_stamp = nullptr) const;
-  // Latest observed positions, without copying the planning scene. For supervision.
+  // Latest joint positions, without copying the planning scene. For supervision.
   bool jointPositions(
     const std::vector<std::string> & joint_names, double max_age,
     std::vector<double> & positions, std::string & error) const;
@@ -61,8 +63,15 @@ private:
     double position;
     rclcpp::Time stamp;
   };
+  // Call with observation_mutex_ held.
+  std::optional<double> jointPosition(
+    const std::string & name, const rclcpp::Time & now, double max_age,
+    std::string & defaulted) const;
+  void logPassiveDefaults(const std::string & defaulted) const;
+
   rclcpp::Node::SharedPtr node_;
   moveit::core::RobotModelConstPtr model_;
+  std::map<std::string, double> passive_defaults_;
   robot_model_loader::RobotModelLoaderPtr loader_;
   planning_scene_monitor::PlanningSceneMonitorPtr monitor_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr observation_sub_;

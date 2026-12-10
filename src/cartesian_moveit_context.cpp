@@ -38,6 +38,14 @@ bool CartesianMoveItContext::start(
     loader_ = std::make_shared<robot_model_loader::RobotModelLoader>(node_, "robot_description");
     model_ = loader_->getModel();
     if (!model_) {error = "MoveIt could not load robot_description / SRDF"; return false;}
+    passive_defaults_.clear();
+    for (const auto * joint : model_->getActiveJointModels()) {
+      if (joint->isPassive() && joint->getVariableCount() == 1) {
+        double position;
+        joint->getVariableDefaultPositions(&position);
+        passive_defaults_.emplace(joint->getVariableNames().front(), position);
+      }
+    }
     tf_buffer_ = std::make_unique<tf2_ros::Buffer>(node_->get_clock());
     // Timestamped Buffer lookups use the timeout-capable overload. Let the
     // listener service TF independently and enable the buffer's dedicated-thread flag.
@@ -77,13 +85,45 @@ bool CartesianMoveItContext::start(
   }
 }
 
+std::optional<double> CartesianMoveItContext::jointPosition(
+  const std::string & name, const rclcpp::Time & now, double max_age,
+  std::string & defaulted) const
+{
+  const auto observation = observations_.find(name);
+  if (observation != observations_.end()) {
+    if (std::abs((now - observation->second.stamp).seconds()) > max_age) {
+      return std::nullopt;
+    }
+    return observation->second.position;
+  }
+  const auto passive = passive_defaults_.find(name);
+  if (passive == passive_defaults_.end()) {
+    return std::nullopt;
+  }
+  if (!defaulted.empty()) {defaulted += ", ";}
+  defaulted += name;
+  return passive->second;
+}
+
+void CartesianMoveItContext::logPassiveDefaults(const std::string & defaulted) const
+{
+  if (!defaulted.empty()) {
+    // Humble's INFO_ONCE guard is shared across contexts and is not atomic.
+    static std::mutex log_mutex;
+    std::lock_guard<std::mutex> lock(log_mutex);
+    RCLCPP_INFO_ONCE(
+      node_->get_logger(), "Using default positions for unobserved passive joints: %s",
+      defaulted.c_str());
+  }
+}
+
 bool CartesianMoveItContext::snapshot(
   const std::vector<std::string> & joint_names, double timeout, double max_age,
   planning_scene::PlanningScenePtr & scene, std::string & error,
   const std::function<bool()> & canceled, rclcpp::Time * joint_stamp) const
 {
-  // Uncommanded joints still affect collision geometry. Do not use unobserved
-  // default positions for a gripper, torso, or another arm in the scene.
+  // Uncommanded joints still affect collision geometry. Require fresh
+  // observations except for SRDF passive joints that have never been observed.
   std::set<std::string> required(joint_names.begin(), joint_names.end());
   for (const auto * joint : model_->getActiveJointModels()) {
     if (joint->getVariableCount() == 1) {
@@ -96,25 +136,25 @@ bool CartesianMoveItContext::snapshot(
     if (canceled && canceled()) {error = "State acquisition canceled"; return false;}
     std::map<std::string, double> positions;
     std::ostringstream missing;
+    std::string defaulted;
     rclcpp::Time oldest_joint_stamp(0, 0, node_->get_clock()->get_clock_type());
     {
       std::lock_guard<std::mutex> lock(observation_mutex_);
       const auto current = node_->now();
       for (const auto & name : required) {
-        const auto it = observations_.find(name);
-        if (it == observations_.end() ||
-          (current - it->second.stamp).seconds() > max_age ||
-          (it->second.stamp - current).seconds() > max_age)
-        {
-          missing << name << " ";
+        if (const auto position = jointPosition(name, current, max_age, defaulted)) {
+          positions[name] = *position;
         } else {
-          positions[name] = it->second.position;
+          missing << name << " ";
         }
       }
       if (joint_stamp && positions.size() == required.size()) {
         oldest_joint_stamp = current;
         for (const auto & name : joint_names) {
-          oldest_joint_stamp = std::min(oldest_joint_stamp, observations_.at(name).stamp);
+          const auto observation = observations_.find(name);
+          if (observation != observations_.end()) {
+            oldest_joint_stamp = std::min(oldest_joint_stamp, observation->second.stamp);
+          }
         }
       }
     }
@@ -154,6 +194,7 @@ bool CartesianMoveItContext::snapshot(
           }
         }
         state.update();
+        logPassiveDefaults(defaulted);
         if (joint_stamp) {*joint_stamp = oldest_joint_stamp;}
         error.clear();
         return true;
@@ -172,16 +213,18 @@ bool CartesianMoveItContext::jointPositions(
   std::vector<double> & positions, std::string & error) const
 {
   positions.clear();
+  std::string defaulted;
   std::lock_guard<std::mutex> lock(observation_mutex_);
   const auto current = node_->now();
   for (const auto & name : joint_names) {
-    const auto it = observations_.find(name);
-    if (it == observations_.end() || std::abs((current - it->second.stamp).seconds()) > max_age) {
+    const auto position = jointPosition(name, current, max_age, defaulted);
+    if (!position) {
       error = "Missing or stale joint state: " + name;
       return false;
     }
-    positions.push_back(it->second.position);
+    positions.push_back(*position);
   }
+  logPassiveDefaults(defaulted);
   return true;
 }
 
