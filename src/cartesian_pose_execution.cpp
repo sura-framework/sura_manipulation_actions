@@ -167,19 +167,23 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
         return stopped_.load() || pending->handle->is_canceling() || !pending->handle->is_active();
       };
     feedback(pending->handle, 0.0F, "acquiring_pose", "Reading tool TF; generating a geometric pose reference");
+    std::string predictive_fallback;
     {
       // With use_offset on the pose task, start pose and target are poses of the tip, not of the tool.
       // Without a reachable controller at planning time the plan is for the tool; execution rechecks.
       std::string offset_error;
       bool use_offset = false;
       if (!readUseOffset(*pending, use_offset, std::min(execution_options_.controller_wait_timeout, 1.0), offset_error)) {
-        if (pending->use_predictive_local_planner) {finish(pending,false,offset_error); return;}
+        if (pending->use_predictive_local_planner) {
+          predictive_fallback = "Predictive planning unavailable: " + offset_error;
+          pending->use_predictive_local_planner = false;
+        }
         RCLCPP_WARN(get_logger(), "Cannot read use_offset of %s; planning for the tool: %s",
           pose_endpoints_.at(pending->arm.name).task_id.c_str(), offset_error.c_str());
       }
       if (pending->use_predictive_local_planner && require_tip_offset_ && !use_offset) {
-        finish(pending,false,"Predictive zip-tie tracking requires the selected task to use its measured tip offset");
-        return;
+        predictive_fallback = "Predictive planning requires a measured tip offset";
+        pending->use_predictive_local_planner = false;
       }
       pending->use_tip_offset = use_offset;
       if (use_offset) {
@@ -215,14 +219,30 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
     desired.header.stamp = now();
     for (auto & point : desired.poses) {point.header.stamp = desired.header.stamp;}
     pending->views = visualization_->publishPosePath(desired);
-    if ((pending->handle->get_goal()->optimize_initial_posture || pending->wants_nominal) &&
-      !preparePosture(*pending, false, error))
-    {
-      finish(pending, false, error); return;
+    if (pending->handle->get_goal()->use_stpik) {
+      uint64_t validation_id = 0;
+      bool retryable = false;
+      feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric pose trajectory");
+      if (!checkPoseTrajectory(*pending, validation_id, retryable, error, true)) {
+        finish(pending, false, canceled() ? "Pose planning canceled" : error); return;
+      }
+      if ((pending->handle->get_goal()->optimize_initial_posture || pending->wants_nominal) &&
+        !preparePosture(*pending, false, error))
+      {
+        if (canceled()) {finish(pending, false, "Pose planning canceled"); return;}
+        pending->proposal.fallback_reason = error;
+        pending->wants_nominal = false;
+      }
+      pending->use_predictive_local_planner &= pending->wants_nominal;
     }
-    retain(pending, pending->handle->get_goal()->use_stpik ?
-      "Geometric tool path published; STPIK validation will run when execution is requested" :
-      "Geometric tool path published; use_stpik=false; waiting for Pose execution");
+    if (!predictive_fallback.empty()) {
+      if (!pending->proposal.fallback_reason.empty()) {pending->proposal.fallback_reason += " | ";}
+      pending->proposal.fallback_reason += predictive_fallback;
+    }
+    const auto & proposal = pending->proposal;
+    retain(pending, proposal.level.empty() ? "Geometric tool path published; use_stpik=false" :
+      "Planned with " + proposal.level + (proposal.fallback_reason.empty() ? "" :
+      " (fallback: " + proposal.fallback_reason + ")"));
     if (canceled()) {finish(pending, false, "Pose planning canceled"); return;}
     if (pending->handle->get_goal()->execute && !canceled()) {
       {std::lock_guard<std::mutex> lock(mutex_);
@@ -336,13 +356,6 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
   goal.operation = apply ? goal.APPLY : goal.PLAN;
   goal.preparation_id = apply ? pending.proposal.preparation_id : 0;
   goal.full_trajectory = pending.wants_nominal;
-  planning_scene::PlanningScenePtr scene;
-  if (!context_->snapshot(pending.arm.joint_names, state_timeout_, state_max_age_, scene, error, canceled)) {return false;}
-  scene->getPlanningSceneMsg(goal.scene);
-  if (!moveit_node_->get_parameter("robot_description", goal.robot_description) ||
-      !moveit_node_->get_parameter("robot_description_semantic", goal.robot_description_semantic)) {
-    error = "Posture optimization requires the MoveIt URDF and SRDF"; return false;
-  }
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
   if (!controllerRequest<PrepareAction>(endpoint.preparer, goal, deadline, canceled, wrapped, error)) {return false;}
@@ -350,7 +363,7 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
       !wrapped.result->proposal.preparation_id) {
     error = wrapped.result ? wrapped.result->message : "Missing posture result"; return false;
   }
-  if (pending.wants_nominal) {
+  if (wrapped.result->proposal.level == "wt") {
     WholeBodyNominal nominal;
     if (!nominal.init(wrapped.result->nominal_joints, wrapped.result->nominal_base, error)) {
       error = "Invalid nominal trajectory from the controller: " + error; return false;
@@ -365,10 +378,20 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
     pending.plan.joint_trajectory = pending.nominal_joints;
     pending.plan.base_trajectory = pending.nominal_base;
     visualization_->publishPoseNominal(pending.nominal_joints, pending.nominal_base, pending.views);
-    feedback(pending.handle, apply ? 0.8F : 0.5F, apply ? "nominal_replanned" : "nominal_planned",
+    feedback(pending.handle, apply ? 0.8F : 0.5F, apply ? "nominal_revalidated" : "nominal_planned",
       "Whole-body nominal (" + wrapped.result->nominal_method + ", cost " +
       std::to_string(wrapped.result->nominal_cost) + ", " + std::to_string(pending.nominal_joints.points.size()) +
       " knots over " + std::to_string(pending.nominal.duration()) + " s)", &wrapped.result->proposal);
+  }
+  pending.wants_nominal = wrapped.result->proposal.level == "wt";
+  if (!pending.wants_nominal) {
+    pending.use_predictive_local_planner = false;
+    pending.nominal = {};
+    pending.nominal_joints = trajectory_msgs::msg::JointTrajectory();
+    pending.nominal_base = trajectory_msgs::msg::MultiDOFJointTrajectory();
+    pending.nominal_progress.clear();
+    pending.plan.joint_trajectory = trajectory_msgs::msg::JointTrajectory();
+    pending.plan.base_trajectory = trajectory_msgs::msg::MultiDOFJointTrajectory();
   }
   pending.proposal = wrapped.result->proposal;
   pending.posture_applied = apply;
@@ -376,12 +399,12 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
 }
 
 bool PlanCartesianTrajectoryActionServer::checkPoseTrajectory(
-  const PendingPlan & pending, uint64_t & validation_id, bool & retryable, std::string & error)
+  PendingPlan & pending, uint64_t & validation_id, bool & retryable, std::string & error, bool planning)
 {
   retryable = true;
   const auto client = pose_endpoints_.at(pending.arm.name).checker;
-  const auto canceled = [this, &pending]() {
-      return !rclcpp::ok() || stopped_.load() || !execution_active_.load() ||
+  const auto canceled = [this, &pending, planning]() {
+      return !rclcpp::ok() || stopped_.load() || (!planning && !execution_active_.load()) ||
         pending.handle->is_canceling() || !pending.handle->is_active();
     };
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(stpik_timeout_);
@@ -395,7 +418,7 @@ bool PlanCartesianTrajectoryActionServer::checkPoseTrajectory(
   CheckAction::Goal goal;
   setTrackingGoal(goal, pending, reference_frame_, pose_endpoints_.at(pending.arm.name).task_id);
   goal.validation_id = validation_id;
-  if (pending.wants_nominal) {
+  if (!planning && pending.wants_nominal) {
     goal.nominal_joints = pending.nominal_joints;
     goal.nominal_base = pending.nominal_base;
   }
@@ -405,7 +428,16 @@ bool PlanCartesianTrajectoryActionServer::checkPoseTrajectory(
   const auto & report = *wrapped.result;
   if (wrapped.code == rclcpp_action::ResultCode::SUCCEEDED &&
     report.outcome == CheckAction::Result::SUCCESS && report.validation_id != 0)
-  {validation_id = report.validation_id; return true;}
+  {
+    if (validation_id == 0 && (planning || pending.proposal.level.empty())) {
+      copyStpikMetrics(report, pending.proposal);
+      pending.proposal.level = "stpik";
+      pending.proposal.baseline_feasible = true;
+      pending.proposal.baseline_cost = report.cost;
+    }
+    validation_id = report.validation_id;
+    return true;
+  }
   retryable = report.outcome != CheckAction::Result::FAIL;
   std::ostringstream detail;
   detail << "STPIK " << report.code << " at t=" << report.time_from_start << " s: " << report.message;
@@ -531,7 +563,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
   msg::RobotNominalReference last_predictive_reference;
-  const bool predictive = pending->use_predictive_local_planner;
+  bool predictive = pending->use_predictive_local_planner;
   double last_nominal_time = 0.0;
   const auto publish_zero = [&]() {
       geometry_msgs::msg::TwistStamped zero;
@@ -548,11 +580,11 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
     if (pending->wants_nominal && pending->nominal.empty()) {
       finish(pending, false, "Whole-body nominal trajectory is unavailable"); return;
     }
-    if ((pending->handle->get_goal()->optimize_initial_posture || pending->wants_nominal) &&
-      !pending->posture_applied &&
+    if ((pending->proposal.level == "ip" || pending->wants_nominal) && !pending->posture_applied &&
         (!preparePosture(*pending, true, error) || !validatePosePending(*pending, error))) {
       finish(pending, false, error); return;
     }
+    predictive = pending->use_predictive_local_planner;
     if (pending->handle->get_goal()->use_stpik) {
       // This gate precedes ALL target/feedforward publications and parameter writes.
       uint64_t validation_id = 0;

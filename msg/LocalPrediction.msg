@@ -4,10 +4,6 @@ float64 start_progress
 float64 maximum_progress
 LocalSegment incumbent
 float64 incumbent_elapsed
-# Legacy request fields retained for compatibility. Local prediction ignores all three.
-moveit_msgs/PlanningScene scene
-string robot_description
-string robot_description_semantic
 bool explore true
 # Normalized geometric advance relative to the global nominal cruising rate.
 float64 progress_rate_scale 1.0

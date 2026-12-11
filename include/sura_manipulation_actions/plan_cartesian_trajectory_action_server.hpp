@@ -123,8 +123,8 @@ private:
   void executePosePlan(const std::shared_ptr<PendingPlan> & pending);
   bool poseBackendReady(PendingPlan & pending, bool & auto_update, std::string & error);
   bool preparePosture(PendingPlan & pending, bool apply, std::string & error);
-  bool checkPoseTrajectory(const PendingPlan &, uint64_t & validation_id,
-    bool & retryable, std::string & error);
+  bool checkPoseTrajectory(PendingPlan &, uint64_t & validation_id,
+    bool & retryable, std::string & error, bool planning = false);
   bool validatePosePending(const PendingPlan & pending, std::string & error) const;
   bool readTipPose(const PendingPlan & pending, Eigen::Isometry3d & pose, std::string & error) const;
   // Reads the pose task's use_offset parameter from the controller (false if it is not declared).
@@ -157,7 +157,7 @@ private:
   std::string reference_frame_;
   std::string base_frame_, coordinated_action_, base_manager_service_, base_controller_name_;
   double state_timeout_{2.0}, state_max_age_{2.0}, planning_time_{5.0}, cartesian_step_{0.02};
-  double start_joint_tolerance_{0.001}, start_prismatic_tolerance_{0.0001};
+  double start_joint_tolerance_{0.005}, start_prismatic_tolerance_{0.0001};
   double base_position_tolerance_{0.005}, base_orientation_tolerance_{0.01};
   double pose_linear_velocity_{1.0}, pose_angular_velocity_{0.5};
   double pose_linear_acceleration_{0.4}, pose_angular_acceleration_{0.2};

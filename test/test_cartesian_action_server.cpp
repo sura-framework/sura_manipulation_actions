@@ -787,19 +787,15 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionRetriesBusyParameterPrepara
   }
 }
 
-TEST_F(SingleCartesianActionServerTest, StpikFailureBlocksBothPoseExecutionEntrypointsWithoutWritingToTask)
+TEST_F(SingleCartesianActionServerTest, StpikFailureRejectsPosePlanningWithoutWritingToTask)
 {
   backend_active_.store(true); check_outcome_.store(CheckAction::Result::FAIL);
   for (bool immediate : {false, true}) {
     const int before = check_requests_.load();
     auto handle = sendGoal(poseGoal(immediate)); ASSERT_TRUE(handle);
     auto result = client_->async_get_result(handle);
-    if (!immediate) {
-      ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-      EXPECT_EQ(check_requests_.load(), before);
-      auto executed = trigger(execute_); ASSERT_TRUE(executed); ASSERT_TRUE(executed->success);
-    }
     ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(check_requests_.load(), before + 1);
     const auto response = result.get(); ASSERT_TRUE(response.result);
     EXPECT_FALSE(response.result->success);
     EXPECT_NE(response.result->message.find("COLLISION_CLEARANCE"), std::string::npos);
@@ -821,7 +817,7 @@ TEST_F(SingleCartesianActionServerTest, StpikDefaultsToEnabledAndReceivesTheGoal
   auto result = client_->async_get_result(handle);
   ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   EXPECT_TRUE(result.get().result->success);
-  EXPECT_EQ(check_requests_.load(), 2);
+  EXPECT_EQ(check_requests_.load(), 3);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_DOUBLE_EQ(checked_goal_.path_tolerance[2], 0.21);
   EXPECT_DOUBLE_EQ(checked_goal_.goal_tolerance[2], 0.22);
@@ -839,19 +835,18 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedAndAppliedOnce
     [&](std::shared_ptr<PrepareHandle> handle) {
       const auto & request = *handle->get_goal();
       EXPECT_EQ(request.tip_frame, "left_tip");
-      EXPECT_FALSE(request.robot_description.empty());
-      EXPECT_FALSE(request.scene.is_diff);
       if (request.operation == request.PLAN) {
         EXPECT_EQ(request.preparation_id, 0u);
         ++plans;
       } else {
         EXPECT_EQ(request.preparation_id, 71u);
-        EXPECT_EQ(check_requests_.load(), 0);
+        EXPECT_EQ(check_requests_.load(), 1);
         ++applies;
       }
       auto response = std::make_shared<Prepare::Result>();
       response->success = true;
       response->proposal.preparation_id = 71;
+      response->proposal.level = "ip";
       handle->succeed(response);
     });
   backend_active_.store(true);
@@ -874,7 +869,7 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedAndAppliedOnce
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_EQ(finished.result->proposal.preparation_id, 71u);
   EXPECT_EQ(applies.load(), 1);
-  EXPECT_EQ(check_requests_.load(), 2);
+  EXPECT_EQ(check_requests_.load(), 3);
 }
 
 TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStreamed)
@@ -905,6 +900,7 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStrea
       auto response = std::make_shared<Prepare::Result>();
       response->success = true;
       response->proposal.preparation_id = 72;
+      response->proposal.level = "wt";
       const auto trajectory = nominal(request.operation == request.PLAN ? 0.0 : 0.002);
       response->nominal_joints = trajectory.first;
       response->nominal_base = trajectory.second;
@@ -921,6 +917,7 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStrea
   backend_active_.store(true);
   auto request = poseGoal();
   request.optimize_trajectory_nominal = true;
+  request.optimize_initial_posture = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -987,6 +984,7 @@ protected:
       [](std::shared_ptr<ServerHandle> h) {
         auto result = std::make_shared<Prepare::Result>();
         result->success = true; result->proposal.preparation_id = 1;
+        result->proposal.level = "wt";
         result->nominal_progress = {0.0,1.0};
         std::string error;
         using namespace sura_manipulation_actions;
@@ -1038,9 +1036,35 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalRequiresPoseAndStpik)
   request.optimize_trajectory_nominal = true;
   request.use_stpik = false;
   auto handle = sendGoal(request);
-  EXPECT_FALSE(handle);  request.use_stpik = true;
-  request.optimize_initial_posture = true;
-  EXPECT_FALSE(sendGoal(request));
+  EXPECT_FALSE(handle);
+}
+
+TEST_F(SingleCartesianActionServerTest, FailedPosturePreparationKeepsTheStpikPlan)
+{
+  using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;
+  using Handle = rclcpp_action::ServerGoalHandle<Prepare>;
+  auto server = rclcpp_action::create_server<Prepare>(fake_, ns_ + "/task_priority/prepare_cartesian_posture",
+    [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Prepare::Goal>) {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }, [](std::shared_ptr<Handle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+    [](std::shared_ptr<Handle> handle) {
+      auto response = std::make_shared<Prepare::Result>();
+      response->message = "Posture budget exhausted";
+      handle->abort(response);
+    });
+  backend_active_.store(true);
+  auto request = poseGoal(true);
+  request.optimize_trajectory_nominal = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto response = result.get().result;
+  ASSERT_TRUE(response);
+  EXPECT_TRUE(response->success) << response->message;
+  EXPECT_EQ(response->proposal.level, "stpik");
+  EXPECT_EQ(response->proposal.fallback_reason, "Posture budget exhausted");
+  EXPECT_TRUE(response->joint_trajectory.points.empty());
 }
 
 TEST_F(SingleCartesianActionServerTest, PoseCanSkipStpikForImmediateAndPendingExecutionWithoutAChecker)
@@ -1099,9 +1123,12 @@ TEST_F(SingleCartesianActionServerTest, DisablingStpikPreservesExecutionTracking
 
 TEST_F(SingleCartesianActionServerTest, StpikUnavailableRetainsThePlanAndRetryChecksAgain)
 {
-  backend_active_.store(true); check_outcome_.store(CheckAction::Result::UNAVAILABLE);
-  auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
+  backend_active_.store(true);
+  auto handle = sendGoal(poseGoal()); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
+  check_outcome_.store(CheckAction::Result::UNAVAILABLE);
+  auto first = trigger(execute_); ASSERT_TRUE(first && first->success);
   ASSERT_TRUE(waitUntil([this]() {return waiting("CHECK_UNAVAILABLE");}));
   EXPECT_NE(result.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
   EXPECT_TRUE(automaticTarget());
@@ -1111,7 +1138,7 @@ TEST_F(SingleCartesianActionServerTest, StpikUnavailableRetainsThePlanAndRetryCh
   auto executed = trigger(execute_); ASSERT_TRUE(executed); ASSERT_TRUE(executed->success);
   ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   EXPECT_TRUE(result.get().result->success);
-  EXPECT_EQ(check_requests_.load(), 3);  // failed attempt, simulation, freshness token.
+  EXPECT_EQ(check_requests_.load(), 4);  // Baseline, failed attempt, simulation and freshness token.
 }
 
 TEST_F(SingleCartesianActionServerTest, StaleStpikTokenBlocksReferencesAndParameterChanges)
@@ -1120,7 +1147,7 @@ TEST_F(SingleCartesianActionServerTest, StaleStpikTokenBlocksReferencesAndParame
   auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("CHECK_UNAVAILABLE");}));
-  EXPECT_EQ(check_requests_.load(), 2); EXPECT_TRUE(automaticTarget());
+  EXPECT_EQ(check_requests_.load(), 3); EXPECT_TRUE(automaticTarget());
   {std::lock_guard<std::mutex> lock(observation_mutex_);
     EXPECT_TRUE(pose_targets_[0].empty()); EXPECT_TRUE(pose_feedforwards_[0].empty());}
   auto canceled = trigger(cancel_); ASSERT_TRUE(canceled);
@@ -1129,12 +1156,15 @@ TEST_F(SingleCartesianActionServerTest, StaleStpikTokenBlocksReferencesAndParame
 
 TEST_F(SingleCartesianActionServerTest, MissingStpikServerRetainsThePlanWithoutTaskWrites)
 {
-  backend_active_.store(true); checker_.reset();
-  auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
+  backend_active_.store(true);
+  auto handle = sendGoal(poseGoal()); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
+  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
+  checker_.reset();
+  auto executed = trigger(execute_); ASSERT_TRUE(executed && executed->success);
   ASSERT_TRUE(waitUntil([this]() {return waiting("plan retained");}));
   EXPECT_NE(result.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
-  EXPECT_EQ(check_requests_.load(), 0); EXPECT_TRUE(automaticTarget());
+  EXPECT_EQ(check_requests_.load(), 1); EXPECT_TRUE(automaticTarget());
   {std::lock_guard<std::mutex> lock(observation_mutex_);
     EXPECT_TRUE(pose_targets_[0].empty()); EXPECT_TRUE(pose_feedforwards_[0].empty());}
   auto canceled = trigger(cancel_); ASSERT_TRUE(canceled);

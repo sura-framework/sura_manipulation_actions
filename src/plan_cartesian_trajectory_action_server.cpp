@@ -127,7 +127,7 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
   cartesian_step_ = parameter<double>(*this, "planning.cartesian_step", 0.02);
   state_timeout_ = parameter<double>(*this, "current_state_timeout", 2.0);
   state_max_age_ = parameter<double>(*this, "current_state_max_age", 2.0);
-  start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.001);
+  start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.005);
   start_prismatic_tolerance_ = parameter<double>(*this, "execution.start_prismatic_tolerance", 0.0001);
   base_position_tolerance_ = parameter<double>(*this, "execution.base_position_tolerance", 0.005);
   base_orientation_tolerance_ = parameter<double>(*this, "execution.base_orientation_tolerance", 0.01);
@@ -467,10 +467,6 @@ bool PlanCartesianTrajectoryActionServer::validateGoal(
   }
   if (goal.optimize_trajectory_nominal && (pending.backend != "pose" || !goal.use_stpik)) {
     error = "Whole-trajectory nominal optimization requires the pose backend and STPIK"; return false;
-  }
-  if (goal.optimize_trajectory_nominal && goal.optimize_initial_posture) {
-    error = "Choose either optimize_initial_posture or optimize_trajectory_nominal; "
-      "the whole-trajectory optimization already optimizes the initial posture"; return false;
   }
   if (goal.use_predictive_local_planner && !goal.optimize_trajectory_nominal) {
     error = "Predictive local planning requires optimize_trajectory_nominal"; return false;

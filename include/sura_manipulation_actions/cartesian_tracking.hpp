@@ -4,6 +4,19 @@
 
 namespace sura_manipulation_actions
 {
+// Both Cartesian actions report the controller's aggregate rollout metrics.
+template<class Report, class Summary>
+void copyStpikMetrics(const Report & report, Summary & summary)
+{
+  summary.cost = report.cost;
+  summary.minimum_clearance = report.minimum_clearance;
+  summary.minimum_joint_margin = report.minimum_joint_margin;
+  summary.peak_tilt = report.peak_tilt;
+  summary.set_based_tasks = report.set_based_tasks;
+  summary.set_based_activations = report.set_based_activations;
+  summary.set_based_active_percent = report.set_based_active_percent;
+}
+
 // Task activation selects world-frame axes. Project there before expressing
 // the error in the (possibly rotated) tolerance frame.
 inline Eigen::Matrix<double, 6, 1> cartesianTrackingError(

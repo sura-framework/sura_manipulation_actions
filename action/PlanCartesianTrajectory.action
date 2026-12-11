@@ -23,8 +23,8 @@ bool use_stpik true
 # Pose + STPIK only. Score starting configurations over the entire timed path.
 bool optimize_initial_posture false
 # Pose + STPIK only. Optimize a whole-body nominal trajectory (base pose and both arms)
-# over the timed path, including its initial posture, and stream it to robot_nominal while
-# executing. Exclusive with optimize_initial_posture. The result fills
+# from the initial posture proposal and stream it to robot_nominal while executing.
+# The result fills
 # joint_trajectory/base_trajectory/base_path.
 bool optimize_trajectory_nominal false
 # Opt in for this goal. Requires pose, STPIK and optimize_trajectory_nominal.
@@ -40,7 +40,7 @@ trajectory_msgs/MultiDOFJointTrajectory base_trajectory
 float64[] nominal_progress
 nav_msgs/Path base_path
 nav_msgs/Path path
-# In pose mode only desired_path is populated; optional STPIK runs on Execute.
+# In pose mode this is the geometric path validated by STPIK when enabled.
 nav_msgs/Path desired_path
 ---
 float32 progress

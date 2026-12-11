@@ -91,14 +91,16 @@ private:
     bool optimized{false};
     bool use_predictive_local_planner{false};
     bool optimize_initial_posture{false};
-    bool stpik_validated{false};
     uint64_t validation_id{0};
-    uint64_t preparation_id{0};
     CartesianViews simulated_views;
     std::shared_ptr<moveit::core::RobotState> transition_start;
-    std::optional<bimanual_cartesian::PlannedTrajectory> transition_plan;
+    std::optional<bimanual_cartesian::PlannedTrajectory> fallback_plan;
+    msg::PosturePreparationSummary proposal, fallback_proposal;
+    msg::FacingReference transition_hold;
+    trajectory_msgs::msg::JointTrajectory transition_joints;
+    trajectory_msgs::msg::MultiDOFJointTrajectory transition_base;
+    double transition_task_tolerance = 0.0;
     std::vector<std::array<bool, 2>> facing_offset_flags;
-    std::string initial_posture_summary;
     trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
     bimanual_cartesian::PlannedTrajectory plan;
     CartesianViews views;
@@ -161,15 +163,6 @@ private:
     std::size_t task_index = 0) const;
   bool facingOffsetsReady(const PendingPlan & pending, std::string & error);
   bool facingTasksReady(const PendingPlan & pending, std::string & error);
-  // Base point carried by the arms-only nominal, in the model frame.
-  trajectory_msgs::msg::MultiDOFJointTrajectoryPoint facingNominalBasePoint(
-    const bimanual_cartesian::PlannedTrajectory & plan,
-    const builtin_interfaces::msg::Duration & time) const;
-  // Planned joints plus the constant measured base, as streamed to robot_nominal.
-  bool wholeBodyNominal(
-    const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-    trajectory_msgs::msg::JointTrajectory & joints,
-    trajectory_msgs::msg::MultiDOFJointTrajectory & base, std::string & error) const;
   action::CheckCartesianTrajectory::Goal facingCheckGoal(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     bool simulate_tasks_enabled) const;
@@ -177,7 +170,8 @@ private:
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     bool & retryable, std::string & error,
     std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt,
-    bool simulate_tasks_enabled = false, uint64_t validation_id = 0, bool * stale = nullptr);
+    bool simulate_tasks_enabled = false, uint64_t validation_id = 0, bool * stale = nullptr,
+    bool include_transition = false);
   bool backendReady(const PendingPlan & pending, std::string & error);
   bool validatePending(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
@@ -201,7 +195,7 @@ private:
   std::string relative_reference_frame_;
   double state_timeout_{2.0}, state_max_age_{2.0}, planning_time_{5.0}, cartesian_step_{0.005};
   double facing_start_joint_tolerance_ = 0.02;
-  double start_joint_tolerance_{0.001}, start_prismatic_tolerance_{0.0001};
+  double start_joint_tolerance_{0.005}, start_prismatic_tolerance_{0.0001};
   double base_position_tolerance_{0.005}, base_orientation_tolerance_{0.01};
   // STPIK tolerances per facing row: left pointing (2), right pointing (2), roll, distance.
   std::vector<double> facing_path_tolerance_{0.1, 0.1, 0.1, 0.1, 0.15, 0.02};

@@ -124,8 +124,7 @@ El planificador articular conserva la configuración medida en el primer
 punto y valida colisiones, límites articulares y tolerancias. Con una
 fracción positiva puede omitir la división en dos fases si el cambio angular
 es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que
-2 mm, salvo cuando se pide una distancia de fase explícita. El mismo planner
-se usa en la búsqueda opcional de postura inicial.
+2 mm, salvo cuando se pide una distancia de fase explícita.
 
 **Primera fase en espacio articular** (`planning.facing_joint_orientation_phase: true`). La primera fase no sigue una referencia impuesta: se busca una postura en `s = a` que cumpla el objetivo de orientación a esa distancia y desde la que la fase de distancia sea completable, y se une con la postura inicial en articulaciones (recta o RRT-Connect). En todo ese tramo se respetan límites articulares, colisiones y: distancia dentro de `facing_phase_distance_margin` de [inicial, fase] y nunca por encima de `facing_phase_max_distance` (0 = sin máximo); cada apuntado y el roll dentro de `facing_phase_pointing_margin` / `facing_phase_roll_margin` de su recorrido de inicio a objetivo. `facing_path` se calcula en ese tramo por cinemática directa sobre la trayectoria temporizada, así que facing, STPIK y la ejecución lo siguen igual que antes. El objeto que une las herramientas no se modela: estos límites son su única protección.
 
@@ -133,15 +132,12 @@ se usa en la búsqueda opcional de postura inicial.
 
 ## Optimización de toda la trayectoria (`optimize_trajectory_nominal`)
 
-Las tareas separadas rechazan este campo antes de planificar. En una jerarquía
-con un único plugin `EndEffectorsFacingTask`, esta opción (casilla **Optimize whole trajectory (robot_nominal)** en RQT), el servidor usa el planificador local como semilla del optimizador global del controlador (`task_priority/prepare_cartesian_posture`).
-
-1. El servidor envía el camino de facing del plan local, sus fases y las posiciones articulares en función del progreso. Usa la mayor duración entre la del plan local y la estimada con `facing.max_linear_velocity` y `facing.max_angular_velocity` multiplicadas por `velocity_scaling`. Si falla el plan local, avisa por feedback y el controlador proyecta la semilla sobre la referencia por tramos.
-2. El controlador interpola la semilla por progreso con un perfil quíntico de reposo a reposo y optimiza la trayectoria completa con SQP. Si falla, recurre a la búsqueda por capas con programación dinámica. El coste secundario `posture.nominal.phase_weight` penaliza los excesos sobre los límites de la primera fase y sobre las tolerancias de orientación durante la fase de distancia.
-3. La base no se planifica: la máscara de `robot_nominal` anula sus filas y el optimizador congela esas coordenadas. La postura inicial es siempre la medida.
-4. En la primera fase articular, el optimizador impone sus límites en los nudos y reconstruye ese tramo de `facing_path` por cinemática directa. STPIK valida la misma referencia que se usa al ejecutar. Si el plan se rechaza por velocidad, el servidor reintenta con el doble de duración, hasta tres intentos en total.
-
-Requisitos: backend `facing` y `use_stpik` activo (el goal se rechaza sin él). El optimizador usa una copia de la jerarquía con facing y `robot_nominal` habilitadas, `robot_nominal` por debajo de facing y las tareas de `pairs.<nombre>.disabled_tasks` deshabilitadas. La jerarquía del backend `facing` (abajo) sigue siendo obligatoria para ejecutar. Las tolerancias del goal se aplican al plan local. El optimizador usa las de ejecución (`execution.facing_path_tolerance` y `execution.facing_goal_tolerance`) y mantiene cada fila en un cuarto de la tolerancia de camino en los tramos que siguen la referencia. La revalidación antes de ejecutar comprueba el estado inicial y repite STPIK. `facing.prepare_timeout` (180 s) limita la espera por intento del controlador.
+El backend `facing` con `use_stpik: true` comprueba el camino geométrico,
+evalúa la postura inicial y refina el rollout validado desde la postura
+seleccionada. La base queda fija para el SQP y la referencia de `robot_nominal`
+activa solo articulaciones. Se conserva el rollout geométrico si el refinamiento
+agota el presupuesto, no mejora el coste o falla la validación STPIK.
+`facing.prepare_timeout` (180 s) limita la espera por acción del controlador.
 
 ## Límites de seguridad de Task Priority
 
@@ -151,16 +147,22 @@ En `controller` y `both`, el servidor lee la geometría y los límites del nodo 
 
 ## Optimización de la postura inicial (`optimize_initial_posture`)
 
-Selecciona el backend `facing` y marca **Optimize initial posture** en RQT o **Optimizar postura inicial** en la web. La casilla activa y bloquea **Use STPIK** y desmarca la optimización de toda la trayectoria. Para revisar la propuesta en RViz, deja desmarcada **Execute after planning**.
+Selecciona el backend `facing` con STPIK activo. La optimización de toda la
+trayectoria incluye esta etapa. Con `execute: false` se puede revisar el plan
+antes de ejecutar.
 
-El controlador puntúa primero la postura medida y luego busca configuraciones cercanas de los brazos. Cada candidata usa los parámetros de seguimiento de la comprobación STPIK final. Si hay movimiento articular, la simulación arranca en el estado medido, mantiene la base fija durante la transición y aplica `facing.transition_joint_tolerance` y `facing.transition_timeout`. A partir del estado alcanzado, STPIK reconstruye el camino geométrico con los límites de velocidad y aceleración y la rampa de tolerancias del planificador. La base queda libre durante el seguimiento.
+La búsqueda conserva las cuatro filas de apuntamiento y la distancia entre
+herramientas. El roll aporta al coste y conserva su tarea de seguridad
+configurada. El movimiento de preparación mantiene la base fija y sigue la
+secuencia de configuraciones validada, con los seguidores de facing activos.
+`posture.nullspace_tolerance` acota el error de apuntamiento y distancia en
+esa transición. `facing.transition_joint_tolerance` y
+`facing.transition_timeout` rigen el asentamiento.
 
-Para dual Alpha, `posture.radius` fija el radio inicial en 0.25 rad y `posture.budget` permite 60 s de búsqueda. El servidor espera la propuesta del controlador hasta `facing.prepare_timeout` (180 s por defecto) y luego ejecuta la comprobación STPIK final.
-
-- `posture.facing_margin_weight` vale 1.0 por defecto. Se toma el máximo cociente entre el error absoluto y la tolerancia de camino con rampa para las cuatro filas de apuntamiento y la de distancia. Se penaliza cuadráticamente el exceso por encima del 70 % de la tolerancia.
-- `posture.collision_margin_weight` vale 1.0 por defecto. Se integra el cuadrado del déficit de separación respecto a la distancia de liberación de la tarea de autocolisión, normalizado por la diferencia entre las distancias de liberación y seguridad de la tarea.
-
-Un peso de cero desactiva su término de coste. STPIK conserva los umbrales de seguimiento y seguridad. La propuesta muestra el coste de la postura medida y de la seleccionada, el mayor desplazamiento articular y los márgenes mínimos. Al ejecutar se comprueban de nuevo el estado inicial y los offsets de las herramientas.
+Para dual Alpha, `posture.radius` fija el paso inicial en 0.25 rad y
+`posture.budget` permite 60 s de búsqueda. El resumen de la acción indica el
+nivel, coste, margen de separación, activaciones por tarea, porcentaje de
+tiempo con alguna tarea set-based activa y el motivo del fallback.
 
 ## Pesos articulares
 

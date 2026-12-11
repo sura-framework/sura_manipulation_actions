@@ -165,20 +165,6 @@ struct Options
   std::vector<double> base_weights{10.0, 10.0, 10.0, 20.0, 20.0, 10.0};
 };
 
-struct InitialPostureOptions
-{
-  double movement_weight = 0.05;
-  double joint_weight = 1.0;
-  double clearance_weight = 1.0;
-  double joint_buffer = 0.20;
-  double clearance_buffer = 0.06;
-  double budget = 30.0;
-  int candidates = 24;
-  int stpik_candidates = 3;
-
-  bool valid() const;
-};
-
 msg::FacingPhases facingPhases(
   const facing::Reference & from, const facing::Reference & to, double stage,
   double stage_distance, const FacingGoal & goal, const Options & options);
@@ -206,9 +192,7 @@ struct PlannedTrajectory
   // Model-frame preview of the right controlled tip. The left stays at initial_arm_a_pose.
   std::vector<Eigen::Isometry3d> facing_right_poses;
   msg::FacingPhases facing_phases;
-  bool facing_repositioning = false;
-  double repositioning_end_progress = 0.0;
-  msg::FacingPhases repositioning_phases;
+
 };
 
 bool planGeometricFacing(
@@ -216,44 +200,11 @@ bool planGeometricFacing(
   const GoalSpec & goal, const Options & options, facing::MotionLimits limits,
   PlannedTrajectory & output, std::string & error);
 
-struct InitialPostureProposal
-{
-  struct Candidate
-  {
-    PlannedTrajectory facing, repositioning;
-    double cost, largest_joint_move, minimum_joint_margin, minimum_clearance;
-  };
-
-  PlannedTrajectory facing, repositioning;
-  double measured_cost = std::numeric_limits<double>::infinity();
-  double proposed_cost = std::numeric_limits<double>::infinity();
-  double largest_joint_move = 0.0;
-  double minimum_joint_margin = std::numeric_limits<double>::infinity();
-  double minimum_clearance = std::numeric_limits<double>::infinity();
-  std::vector<Candidate> alternatives;
-
-  void select(const Candidate & candidate);
-  std::string summary() const;
-};
-
 class BimanualCartesianPlanner
 {
 public:
   using CancelCheck = std::function<bool()>;
   using Progress = std::function<void(double, const std::string &)>;
-
-  bool optimizeInitialPosture(
-    const planning_scene::PlanningSceneConstPtr & scene, const moveit::core::RobotState & start,
-    const Arm & arm_a, const Arm & arm_b, const Pair & pair, const GoalSpec & goal,
-    const Options & options, const InitialPostureOptions & search,
-    InitialPostureProposal & output, std::string & message,
-    const CancelCheck & canceled = {}, const Progress & progress = {}) const;
-
-  // Validate the measured state during repositioning against the original phase limits.
-  static bool validateRepositioningState(
-    const planning_scene::PlanningSceneConstPtr & scene, const Arm & arm_a, const Arm & arm_b,
-    const FacingGoal & goal, const Options & options, const PlannedTrajectory & plan,
-    std::string & error);
 
   bool plan(
     const planning_scene::PlanningSceneConstPtr & scene,

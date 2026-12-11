@@ -6,3 +6,8 @@ float64 cost
 float64 minimum_joint_margin
 float64 minimum_clearance
 float64 peak_tilt
+string level
+string fallback_reason
+string[] set_based_tasks
+uint32[] set_based_activations
+float64 set_based_active_percent

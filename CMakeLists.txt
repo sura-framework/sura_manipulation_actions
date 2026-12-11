@@ -65,7 +65,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/PlanBimanualJointTrajectory.action"
   "action/PlanBimanualCartesianTrajectory.action"
   "action/PlanCartesianTrajectory.action"
-  DEPENDENCIES builtin_interfaces trajectory_msgs geometry_msgs nav_msgs std_msgs moveit_msgs
+  DEPENDENCIES builtin_interfaces trajectory_msgs geometry_msgs nav_msgs std_msgs
 )
 
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")

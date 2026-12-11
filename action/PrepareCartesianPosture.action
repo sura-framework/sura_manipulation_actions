@@ -18,13 +18,7 @@ float64 distance_settle_time 2.5
 # Room above a set-based roll band (activate_at) before rejecting [rad].
 float64 roll_band_margin 1.0471975511965976
 float64 distance_drift_limit 0.10
-# Frozen MoveIt scene, in the planning frame. APPLY provides a fresh scene.
-moveit_msgs/PlanningScene scene
-string robot_description
-string robot_description_semantic
-# Whole-body nominal trajectory (base + both arms) for robot_nominal. PLAN optimizes the
-# initial posture as its first knot (no separate posture search); APPLY repositions,
-# then replans the nominal from the settled state.
+# Refine the STPIK rollout from the initial posture.
 bool full_trajectory false
 # End-effectors facing (non-empty points, PLAN only). task_id is the geometry
 # reference follower. Tolerances follow [left pointing(2), right pointing(2), roll, distance].
@@ -34,8 +28,6 @@ FacingPath facing_path
 FacingPhaseTiming[] facing_timing
 float64 transition_joint_tolerance 0.02
 float64 transition_timeout 20.0
-# Planner's time-zero base point for the arms-only robot_nominal transition.
-trajectory_msgs/MultiDOFJointTrajectoryPoint facing_transition_base
 # Scaled linear/angular velocity, then linear/angular acceleration.
 float64[4] facing_motion_limits
 float64 facing_orientation_fraction
@@ -52,6 +44,10 @@ string[] facing_disabled_tasks
 bool success
 string message
 PosturePreparationSummary proposal
+# Timed null-space path for an arms-only facing transition.
+trajectory_msgs/JointTrajectory transition_joints
+trajectory_msgs/MultiDOFJointTrajectory transition_base
+float64 transition_task_tolerance
 # Filled only with full_trajectory. Both share time_from_start and use the controller
 # world frame; the joint trajectory contains both arms in controller order.
 trajectory_msgs/JointTrajectory nominal_joints

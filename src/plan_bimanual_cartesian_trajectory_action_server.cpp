@@ -1,5 +1,7 @@
 #include "sura_manipulation_actions/plan_bimanual_cartesian_trajectory_action_server.hpp"
 #include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
+#include "sura_manipulation_actions/cartesian_tracking.hpp"
+#include "controller_action_request.hpp"
 #include "predictive_pose_messages.hpp"
 
 #include <algorithm>
@@ -33,6 +35,21 @@ std::vector<bool> armsOnlyMask(std::size_t joints)
   std::vector<bool> mask(6 + joints, true);
   std::fill(mask.begin(), mask.begin() + 6, false);
   return mask;
+}
+
+std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
+{
+  if (proposal.level.empty()) {return {};}
+  std::ostringstream description;
+  description << std::setprecision(4) << "Level " << proposal.level << ", cost " << proposal.cost
+              << ", baseline cost " << proposal.baseline_cost << ", minimum clearance "
+              << proposal.minimum_clearance << " m, set-based active "
+              << proposal.set_based_active_percent << "%";
+  for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
+    description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
+  }
+  if (!proposal.fallback_reason.empty()) {description << ", fallback: " << proposal.fallback_reason;}
+  return description.str();
 }
 
 template<typename T>
@@ -110,7 +127,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   state_timeout_ = parameter<double>(*this, "current_state_timeout", 2.0);
   state_max_age_ = parameter<double>(*this, "current_state_max_age", 2.0);
   facing_start_joint_tolerance_ = parameter<double>(*this, "facing.start_joint_tolerance", 0.02);
-  start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.001);
+  start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.005);
   start_prismatic_tolerance_ = parameter<double>(*this, "execution.start_prismatic_tolerance", 0.0001);
   base_position_tolerance_ = parameter<double>(*this, "execution.base_position_tolerance", 0.005);
   base_orientation_tolerance_ = parameter<double>(*this, "execution.base_orientation_tolerance", 0.01);
@@ -584,7 +601,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
     error = "Predictive local planning requires the facing backend, use_stpik and optimize_trajectory_nominal";
     return false;
   }
-  pending.optimize_initial_posture = goal.optimize_initial_posture;
+  pending.optimize_initial_posture = goal.optimize_initial_posture || pending.optimized;
   if (pending.optimize_initial_posture && (pending.backend != "facing" || !goal.use_stpik)) {
     error = "Initial posture optimization requires the facing backend and STPIK"; return false;
   }
@@ -714,7 +731,7 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     const bool geometric = pending->backend == "facing";
     feedback(pending->handle, 0.0F, "acquiring_state", "Reading current joint states and planning scene");
     if (!context_->snapshot(names, state_timeout_, state_max_age_, scene, error, canceled) ||
-      ((!geometric || pending->optimized || pending->optimize_initial_posture) && !visualization_->modelTransform(
+      (!geometric && !visualization_->modelTransform(
         context_->model()->getModelFrame(), pending->fixed_from_model, error)))
     {finish(pending, false, error); return;}
     if (!geometric && pending->options.self_collision_model != "moveit" &&
@@ -735,8 +752,7 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     if (geometric) {
       if (!bimanual_cartesian::planGeometricFacing(scene->getCurrentState(),
           pending->arm_a, pending->arm_b, pending->goal, pending->options,
-          facing_motion_limits_, pending->plan, error) ||
-        (pending->optimize_initial_posture && !planInitialPosture(pending, scene, error)))
+          facing_motion_limits_, pending->plan, error))
       {finish(pending, false, canceled() ? "Planning canceled" : error); return;}
     } else if (!planner.plan(scene, scene->getCurrentState(), pending->arm_a, pending->arm_b, pending->pair,
         pending->goal, pending->options, pending->plan, error, canceled,
@@ -744,26 +760,41 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
           feedback(pending->handle, static_cast<float>(0.1 + 0.7 * value), stage, "Planning end-effectors facing trajectory");
         }))
     {finish(pending, false, error); return;}
-    if (pending->optimized && !planOptimized(pending, scene, error)) {
-      finish(pending, false, canceled() ? "Planning canceled" : error); return;
-    }
-    if (canceled()) {finish(pending, false, "Planning canceled"); return;}
-    if (geometric && !pending->optimized && !pending->optimize_initial_posture && pending->use_stpik) {
-      feedback(pending->handle, 0.7F, "stpik_check", "Validating the facing trajectory with STPIK");
+    if (geometric && pending->use_stpik) {
+      feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric facing trajectory");
       bool retryable = false;
       const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(stpik_timeout_));
-      if (!checkFacingStpik(pending, pending->plan, retryable, error, deadline)) {
+      if (!checkFacingStpik(pending, pending->plan, retryable, error, deadline, true)) {
         finish(pending, false, canceled() ? "Planning canceled" : error); return;
       }
+      if (pending->optimize_initial_posture &&
+        (!visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, error) ||
+        !planInitialPosture(pending, scene, error)))
+      {
+        if (canceled()) {finish(pending, false, "Planning canceled"); return;}
+        pending->proposal.fallback_reason = error;
+      }
+      error.clear();
+      if (pending->optimized && (!pending->proposal.preparation_id || !planOptimized(pending, scene, error))) {
+        pending->optimized = false;
+        if (!error.empty()) {
+          if (!pending->proposal.fallback_reason.empty()) {pending->proposal.fallback_reason += " | ";}
+          pending->proposal.fallback_reason += error;
+        }
+      }
+      pending->use_predictive_local_planner &= pending->optimized;
+      const auto summary = postureSummaryText(pending->proposal);
+      RCLCPP_INFO(get_logger(), "%s", summary.c_str());
     }
+    if (canceled()) {finish(pending, false, "Planning canceled"); return;}
     pending->views = visualization_->publish(
       pending->plan, pending->arm_a, pending->arm_b, pending->simulated_views);
     if (pending->plan.trajectory) {context_->display(*pending->plan.trajectory);}
-    retain(pending, pending->initial_posture_summary.empty() ?
-      "Trajectory planned and published; waiting for execute trigger" :
-      pending->initial_posture_summary + ". Proposal published; waiting for execute trigger");
+    const auto summary = postureSummaryText(pending->proposal);
+    retain(pending, summary.empty() ? "Trajectory planned and published; waiting for execute trigger" :
+      summary + ". Proposal published; waiting for execute trigger");
     if (pending->handle->get_goal()->execute && !canceled()) {
       {std::lock_guard<std::mutex> lock(mutex_);
         if (pending_ != pending || stage_ != Stage::Pending || canceled()) {return;}
@@ -822,7 +853,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
 {
   const auto canceled = [this, &pending]() {return stopped_.load() || pending.handle->is_canceling() || !pending.handle->is_active();};
   planning_scene::PlanningScenePtr scene;
-  if (!context_->snapshot(plan.joint_trajectory.joint_names, state_timeout_, state_max_age_, scene, error, canceled)) {return false;}
+  const auto & names = pending.transition_start ? pending.transition_joints.joint_names : plan.joint_trajectory.joint_names;
+  if (!context_->snapshot(names, state_timeout_, state_max_age_, scene, error, canceled)) {return false;}
   const auto & measured = scene->getCurrentState();
   const auto & planned_start = pending.transition_start ? *pending.transition_start :
     plan.trajectory->getFirstWayPoint();
@@ -839,8 +871,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
       return false;
     }
   }
-  for (std::size_t i = 0; i < plan.joint_trajectory.joint_names.size(); ++i) {
-    const auto & name = plan.joint_trajectory.joint_names[i];
+  for (const auto & name : names) {
     const auto * joint = context_->model()->getJointOfVariable(name);
     const double tolerance = pending.backend == "facing" ? facing_start_joint_tolerance_ :
       (joint->getType() == moveit::core::JointModel::PRISMATIC ?
@@ -858,10 +889,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
   // An optimized plan has knot velocities but no quintic boundary accelerations: its
   // revalidation is the start state above and the STPIK simulation before streaming.
   if (pending.optimized || plan.facing_timing) {return true;}
-  if ((plan.facing_repositioning || plan.repositioning_end_progress > 0.0) &&
-    !bimanual_cartesian::BimanualCartesianPlanner::validateRepositioningState(
-      scene, pending.arm_a, pending.arm_b, pending.goal.facing, pending.options, plan, error))
-  {return false;}
   return bimanual_cartesian::BimanualCartesianPlanner().validatePlan(
     scene, pending.arm_a, pending.arm_b, pending.pair, pending.goal,
     pending.options, plan, error, canceled);
@@ -884,12 +911,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   PrepareAction::Goal goal;
   goal.operation = PrepareAction::Goal::PLAN;
   facing::copyCheckSettings(facingCheckGoal(*pending, initial, true), goal);
-  goal.facing_transition_base = facingNominalBasePoint(initial, {});
-  scene->getPlanningSceneMsg(goal.scene);
-  if (!moveit_node_->get_parameter("robot_description", goal.robot_description) ||
-    !moveit_node_->get_parameter("robot_description_semantic", goal.robot_description_semantic))
-  {error = "Initial posture optimization requires the MoveIt URDF and SRDF"; return false;}
-
   feedback(pending->handle, 0.2F, "optimizing_initial_posture", "Evaluating facing postures");
   rclcpp_action::Client<PrepareAction>::SendGoalOptions callbacks;
   callbacks.feedback_callback = [this, pending](
@@ -924,63 +945,57 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   }
 
   const auto & summary = wrapped.result->proposal;
-  if (pending->optimized && summary.preparation_id == 0) {
-    error = "Controller returned no preparation ID for the starting posture"; return false;
+  if (!summary.preparation_id) {error = "Controller returned no posture preparation ID"; return false;}
+  if (summary.level == "stpik") {
+    pending->proposal = summary;
+    return true;
   }
-  const auto & config = summary.configuration;
+  const auto & joints = wrapped.result->transition_joints;
+  const auto & base = wrapped.result->transition_base;
   auto names = pending->arm_a.joint_names;
   names.insert(names.end(), pending->arm_b.joint_names.begin(), pending->arm_b.joint_names.end());
-  if (config.joint_names.size() != names.size() || config.positions.size() != names.size()) {
-    error = "Controller proposal must contain both arms"; return false;
+  WholeBodyNominal transition;
+  if (!transition.init(joints, base, error) || joints.points.size() < 2 ||
+    joints.joint_names.size() != names.size() ||
+    !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()) ||
+    !std::isfinite(wrapped.result->transition_task_tolerance) || wrapped.result->transition_task_tolerance <= 0.0)
+  {error = "Invalid controller null-space transition: " + error; return false;}
+
+  for (size_t i = 0; i < joints.joint_names.size(); ++i) {
+    if (std::abs(measured.getVariablePosition(joints.joint_names[i]) -
+        joints.points.front().positions[i]) > facing_start_joint_tolerance_)
+    {error = "Controller transition and measured joints differ"; return false;}
   }
   auto proposed = measured;
-  double largest_move = 0.0;
-  trajectory_msgs::msg::JointTrajectoryPoint to;
-  for (const auto & name : names) {
-    const auto joint = std::find(config.joint_names.begin(), config.joint_names.end(), name);
-    if (joint == config.joint_names.end()) {
-      error = "Controller proposal is missing joint " + name; return false;
-    }
-    const double position = config.positions[joint - config.joint_names.begin()];
-    if (!std::isfinite(position)) {error = "Nonfinite position for " + name; return false;}
-    const double current = measured.getVariablePosition(name);
-    largest_move = std::max(largest_move, std::abs(position - current));
-    to.positions.push_back(position);
-    proposed.setVariablePosition(name, position);
-  }
-  // Preserve a NaN roll request's original measured goal across the joint transition.
-  pending->goal.facing.roll = initial.facing_target.roll;
+  proposed.setVariablePositions(joints.joint_names, joints.points.back().positions);
+  proposed.update();
+  auto goal_spec = pending->goal;
+  goal_spec.facing.roll = initial.facing_target.roll;
   bimanual_cartesian::PlannedTrajectory plan;
-  if (facing::requiresJointTransition(largest_move)) {
-    proposed.update();
-    if (!bimanual_cartesian::planGeometricFacing(proposed, pending->arm_a, pending->arm_b,
-        pending->goal, options, facing_motion_limits_, plan, error))
-    {return false;}
-    pending->transition_start = std::make_shared<moveit::core::RobotState>(measured);
-    plan.joint_trajectory.joint_names = names;
-    plan.joint_trajectory.header.frame_id = goal.trajectory.header.frame_id;
-    plan.joint_trajectory.points.push_back(std::move(to));
-  } else {
-    plan = initial;
+  if (!bimanual_cartesian::planGeometricFacing(proposed, pending->arm_a, pending->arm_b,
+      goal_spec, options, facing_motion_limits_, plan, error))
+  {return false;}
+  facing::Path hold_path;
+  if (!hold_path.init(initial.facing_path, error)) {return false;}
+  auto hold = facing::referenceMessage(initial.facing_left_goal, initial.facing_right_goal,
+    hold_path, 0.0, 0.0);
+  pending->transition_joints = joints;
+  pending->transition_base = base;
+  pending->transition_task_tolerance = wrapped.result->transition_task_tolerance;
+  bool retryable = false;
+  const auto check_deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(posture_stpik_budget_));
+  if (!checkFacingStpik(pending, plan, retryable, error, check_deadline, true, 0, nullptr, true)) {
+    pending->transition_joints = trajectory_msgs::msg::JointTrajectory();
+    pending->transition_base = trajectory_msgs::msg::MultiDOFJointTrajectory();
+    return false;
   }
-  if (pending->use_stpik) {
-    bool retryable = false;
-    const auto check_deadline = std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(posture_stpik_budget_));
-    feedback(pending->handle, 0.7F, "stpik_initial_posture", "Checking the joint transition and facing path");
-    if (!checkFacingStpik(pending, plan, retryable, error, check_deadline, true)) {return false;}
-  }
-  std::ostringstream description;
-  description << std::setprecision(4) << "Measured cost ";
-  if (summary.baseline_feasible) {description << summary.baseline_cost;}
-  else {description << "infeasible";}
-  description << ", proposed cost " << summary.cost << ", largest joint move " << largest_move
-              << ", minimum joint margin " << summary.minimum_joint_margin
-              << ", minimum clearance " << summary.minimum_clearance;
-  pending->preparation_id = summary.preparation_id;
-  pending->initial_posture_summary = description.str();
-  feedback(pending->handle, 0.75F, "initial_posture_proposed", pending->initial_posture_summary);
+  plan.joint_trajectory = joints;
+  pending->transition_start = std::make_shared<moveit::core::RobotState>(measured);
+  pending->transition_hold = std::move(hold);
+  pending->goal = std::move(goal_spec);
+  pending->proposal = summary;
   pending->plan = std::move(plan);
   return true;
 }
@@ -997,81 +1012,34 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   auto start = scene->getCurrentState();
   const auto & geometric = pending->plan;
   if (pending->transition_start) {
-    start.setVariablePositions(geometric.joint_trajectory.joint_names,
-      geometric.joint_trajectory.points.front().positions);
+    start.setVariablePositions(pending->transition_joints.joint_names,
+      pending->transition_joints.points.back().positions);
     start.update();
   }
   if (!facing_.preparer->wait_for_action_server(std::chrono::seconds(2))) {
     error = "Controller planning action unavailable: " + facing_.prepare_action; return false;
   }
   PrepareAction::Goal goal;
+  facing::copyCheckSettings(facingCheckGoal(*pending, geometric, true), goal);
   goal.operation = PrepareAction::Goal::PLAN;
   goal.full_trajectory = true;
-  goal.preparation_id = pending->preparation_id;
-  goal.task_id = facing_.tasks.front();
-  goal.trajectory.header.frame_id = model->getModelFrame();
-  goal.tolerance_orientation.w = 1.0;
-  std::copy_n(facing_path_tolerance_.begin(), 6, goal.path_tolerance.begin());
-  std::copy_n(facing_goal_tolerance_.begin(), 6, goal.goal_tolerance.begin());
-  goal.goal_time_tolerance = goal_time_tolerance_;
-  facing_tracking_.write(goal);
-  goal.facing_path = facing::toMessage(geometric.facing_left_goal, geometric.facing_right_goal,
-    geometric.facing_path, pending->options.facing_ramp);
-  goal.facing_timing = geometric.facing_timing->phases();
-  goal.facing_tasks = facing_.checkedTasks();
-  goal.facing_guard_tasks = facing_.guard_tasks;
+  goal.preparation_id = pending->proposal.preparation_id;
   goal.nominal_activation = armsOnlyMask(
     pending->arm_a.joint_names.size() + pending->arm_b.joint_names.size());
-  goal.facing_disabled_tasks = facing_.disabled_tasks;
-  scene->getPlanningSceneMsg(goal.scene);
-  if (!moveit_node_->get_parameter("robot_description", goal.robot_description) ||
-    !moveit_node_->get_parameter("robot_description_semantic", goal.robot_description_semantic))
-  {error = "Whole-trajectory optimization requires the MoveIt URDF and SRDF"; return false;}
-  double duration = geometric.facing_timing->duration();
-  PrepareAction::Result::SharedPtr result;
-  // A plan rejected by the joint velocity limits is retried slower.
-  for (int attempt = 0; attempt < 3; ++attempt, duration *= 2.0) {
-    if (attempt > 0) {
-      for (auto & phase : goal.facing_timing) {
-        phase.duration *= 2.0;
-        phase.acceleration_time *= 2.0;
-      }
-    }
-    feedback(pending->handle, 0.3F, "optimizing_nominal",
-      "Optimizing the whole facing trajectory over " + std::to_string(duration) + " s with the Task Priority hierarchy");
-    rclcpp_action::Client<PrepareAction>::SendGoalOptions options;
-    options.feedback_callback = [this, pending](
-      rclcpp_action::ClientGoalHandle<PrepareAction>::SharedPtr,
-      const std::shared_ptr<const PrepareAction::Feedback> message) {
-        feedback(pending->handle, 0.5F, "optimizing_nominal", message->stage);
-      };
-    const auto deadline = std::chrono::steady_clock::now() +
-      std::chrono::duration<double>(facing_prepare_timeout_);
-    auto accepted = facing_.preparer->async_send_goal(goal, options);
-    while (accepted.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
-      if (canceled() || std::chrono::steady_clock::now() >= deadline) {
-        error = "Controller planning request canceled or timed out"; return false;
-      }
-    }
-    const auto handle = accepted.get();
-    if (!handle) {error = "Controller planning request rejected: the controller may be busy"; return false;}
-    auto future = facing_.preparer->async_get_result(handle);
-    while (future.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready) {
-      if (canceled() || std::chrono::steady_clock::now() >= deadline) {
-        facing_.preparer->async_cancel_goal(handle);
-        error = "Controller planning canceled or timed out"; return false;
-      }
-    }
-    const auto wrapped = future.get();
-    if (!wrapped.result) {error = "Controller planning returned no result"; return false;}
-    if (wrapped.code == rclcpp_action::ResultCode::SUCCEEDED && wrapped.result->success) {
-      result = wrapped.result;
-      break;
-    }
-    error = wrapped.result->message;
-    const bool velocity = error.find("velocity") != std::string::npos ||
-      error.find("VELOCITY") != std::string::npos;
-    if (!velocity || attempt == 2) {return false;}
+  feedback(pending->handle, 0.6F, "optimizing_nominal", "Refining the validated STPIK rollout");
+  const auto deadline = std::chrono::steady_clock::now() +
+    std::chrono::duration<double>(facing_prepare_timeout_);
+  rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
+  if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error)) {
+    return false;
+  }
+  const auto & result = wrapped.result;
+  if (!result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !result->success ||
+    result->proposal.level != "wt")
+  {
+    error = result ? (result->success ? result->proposal.fallback_reason : result->message) :
+      "Controller returned no nominal result";
+    return false;
   }
   WholeBodyNominal check;
   if (!check.init(result->nominal_joints, result->nominal_base, error)) {
@@ -1096,7 +1064,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   if (pending->transition_start) {
     const auto & first = result->nominal_joints.points.front().positions;
     for (std::size_t i = 0; i < nominal_joints.size(); ++i) {
-      if (std::abs(start.getVariablePosition(nominal_joints[i]) - first[i]) > 1e-6) {
+      if (std::abs(start.getVariablePosition(nominal_joints[i]) - first[i]) > facing_start_joint_tolerance_) {
         error = "Nominal trajectory does not start at the posture proposal"; return false;
       }
     }
@@ -1124,12 +1092,14 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   auto trajectory = std::make_shared<robot_trajectory::RobotTrajectory>(model, pending->pair.group_name);
   trajectory->setRobotTrajectoryMsg(start, plan.joint_trajectory);
   plan.trajectory = std::move(trajectory);
-  if (pending->transition_start) {pending->transition_plan = std::move(pending->plan);}
+  pending->fallback_plan = std::move(pending->plan);
+  pending->fallback_proposal = pending->proposal;
   pending->plan = std::move(plan);
   pending->nominal_base = result->nominal_base;
+  pending->proposal = result->proposal;
   feedback(pending->handle, 0.75F, "nominal_planned",
     "Whole facing trajectory (" + result->nominal_method + ", cost " + std::to_string(result->nominal_cost) +
-    ", " + std::to_string(plan.joint_trajectory.points.size()) + " knots over " +
+    ", " + std::to_string(pending->plan.joint_trajectory.points.size()) + " knots over " +
     std::to_string(check.duration()) + " s)");
   return true;
 }
@@ -1147,13 +1117,12 @@ void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_
     if (pending->backend == "facing" && !facingOffsetsReady(*pending, error)) {
       finish(pending, false, error); return;
     }
-    if (!pending->plan.facing_timing && !pending->stpik_validated &&
-      !validatePending(*pending, pending->plan, error))
+    if (pending->backend == "facing") {executeFacingPlan(pending); return;}
+    if (!validatePending(*pending, pending->plan, error))
     {
       finish(pending, false, error);
       return;
     }
-    if (pending->backend == "facing") {executeFacingPlan(pending); return;}
     std::vector<ExecutionTarget> targets;
     auto options = execution_options_;
     if (pending->backend == "task") {
@@ -1559,40 +1528,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   return true;
 }
 
-trajectory_msgs::msg::MultiDOFJointTrajectoryPoint
-PlanBimanualCartesianTrajectoryActionServer::facingNominalBasePoint(
-  const bimanual_cartesian::PlannedTrajectory & plan,
-  const builtin_interfaces::msg::Duration & time) const
-{
-  const auto pose = relative_reference_frame_ == context_->model()->getModelFrame() ?
-    Eigen::Isometry3d::Identity() : plan.model_from_reference;
-  return baseTrajectoryPoint(
-    baseCoordinates(pose), BaseCoordinates::Zero(), BaseCoordinates::Zero(), time);
-}
-
-bool PlanBimanualCartesianTrajectoryActionServer::wholeBodyNominal(
-  const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-  trajectory_msgs::msg::JointTrajectory & joints,
-  trajectory_msgs::msg::MultiDOFJointTrajectory & base, std::string & error) const
-{
-  const auto & model = context_->model();
-  joints = plan.joint_trajectory;
-  joints.header.frame_id = model->getModelFrame();
-  if (pending.optimized && !plan.facing_timing) {
-    base = pending.nominal_base;
-    WholeBodyNominal check;
-    return check.init(joints, base, error);
-  }
-  base = trajectory_msgs::msg::MultiDOFJointTrajectory();
-  base.header.frame_id = model->getModelFrame();
-  base.joint_names = {"floating_base"};
-  for (const auto & point : joints.points) {
-    base.points.push_back(facingNominalBasePoint(plan, point.time_from_start));
-  }
-  WholeBodyNominal check;
-  return check.init(joints, base, error);
-}
-
 CheckAction::Goal PlanBimanualCartesianTrajectoryActionServer::facingCheckGoal(
   const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
   bool simulate_tasks_enabled) const
@@ -1604,8 +1539,7 @@ CheckAction::Goal PlanBimanualCartesianTrajectoryActionServer::facingCheckGoal(
   goal.facing_guard_tasks = facing_.guard_tasks;
   goal.simulate_tasks_enabled = simulate_tasks_enabled;
   if (simulate_tasks_enabled) {goal.facing_disabled_tasks = facing_.disabled_tasks;}
-  auto ramp = pending.options.facing_ramp;
-  ramp.start_progress = plan.repositioning_end_progress;
+  const auto & ramp = pending.options.facing_ramp;
   goal.facing_path = facing::toMessage(plan.facing_left_goal,
     plan.facing_right_goal, plan.facing_path, ramp);
   if (plan.facing_timing) {
@@ -1633,7 +1567,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
   bool & retryable, std::string & error,
   std::optional<std::chrono::steady_clock::time_point> planning_deadline,
-  bool simulate_tasks_enabled, uint64_t validation_id, bool * stale)
+  bool simulate_tasks_enabled, uint64_t validation_id, bool * stale, bool include_transition)
 {
   retryable = true;
   if (stale) {*stale = false;}
@@ -1655,9 +1589,14 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   auto goal = facingCheckGoal(*pending, plan, simulate_tasks_enabled);
-  if (!plan.joint_trajectory.points.empty()) {
-    if (!wholeBodyNominal(*pending, plan, goal.nominal_joints, goal.nominal_base, error)) {return false;}
-    if (!plan.facing_timing) {goal.nominal_progress = plan.progress_values;}
+  if (include_transition && !pending->transition_joints.points.empty()) {
+    goal.nominal_joints = pending->transition_joints;
+    goal.nominal_base = pending->transition_base;
+    goal.transition_task_tolerance = pending->transition_task_tolerance;
+  } else if (!plan.facing_timing) {
+    goal.nominal_joints = plan.joint_trajectory;
+    goal.nominal_base = pending->nominal_base;
+    goal.nominal_progress = plan.progress_values;
     goal.nominal_activation = armsOnlyMask(goal.nominal_joints.joint_names.size());
   }
   goal.validation_id = validation_id;
@@ -1683,17 +1622,22 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
     if (wrapped.code == rclcpp_action::ResultCode::SUCCEEDED &&
       report.outcome == CheckAction::Result::SUCCESS)
     {
-      pending->stpik_validated = true;
-      pending->validation_id = report.validation_id;
       if (validation_id == 0) {
         if (report.left_path.poses.empty() ||
           report.left_path.poses.size() != report.right_path.poses.size() ||
           report.left_path.header.frame_id != goal.trajectory.header.frame_id ||
           report.right_path.header.frame_id != goal.trajectory.header.frame_id)
         {error = "STPIK returned incomplete facing paths"; return false;}
+        if (pending->proposal.level.empty()) {
+          copyStpikMetrics(report, pending->proposal);
+          pending->proposal.level = "stpik";
+          pending->proposal.baseline_feasible = true;
+          pending->proposal.baseline_cost = report.cost;
+        }
         pending->simulated_views.arm_a_path = report.left_path;
         pending->simulated_views.arm_b_path = report.right_path;
       }
+      pending->validation_id = report.validation_id;
       return true;
     }
     if (stale) {*stale = report.code == "STALE_SNAPSHOT";}
@@ -1718,6 +1662,22 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
       return stopped_.load() || !execution_active_.load() ||
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
+  const auto fallback = [&](const bimanual_cartesian::PlannedTrajectory * reached) {
+      if (!pending->optimized || !pending->fallback_plan || canceled()) {return false;}
+      const auto why = error;
+      bool retryable = false;
+      const auto & geometric = reached ? *reached : *pending->fallback_plan;
+      if (!checkFacingStpik(pending, geometric, retryable, error)) {return false;}
+      pending->plan = std::move(*pending->fallback_plan);
+      pending->fallback_plan.reset();
+      pending->optimized = false;
+      pending->use_predictive_local_planner = false;
+      pending->proposal = std::move(pending->fallback_proposal);
+      pending->proposal.fallback_reason = why;
+      pending->views = visualization_->publish(pending->plan,
+        pending->arm_a, pending->arm_b, pending->simulated_views);
+      return true;
+    };
   const auto & plan = pending->plan;
   if (!facingTasksReady(*pending, error)) {
     if (canceled()) {finish(pending, false, "Facing execution canceled");}
@@ -1729,17 +1689,19 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
   }
   if (pending->use_stpik) {
     bool retryable = false, stale = false;
-    const auto & preflight = pending->transition_plan ? *pending->transition_plan : plan;
+    const auto & preflight = pending->transition_start && pending->fallback_plan ?
+      *pending->fallback_plan : plan;
     const auto token = pending->optimize_initial_posture ? 0 : pending->validation_id;
-    bool valid = token && checkFacingStpik(pending, preflight, retryable, error, std::nullopt, false, token, &stale);
+    bool valid = token && checkFacingStpik(pending, preflight, retryable, error, std::nullopt, true, token, &stale);
     if (!token || stale) {
       feedback(pending->handle, 0.8F, "stpik_check", "Validating the facing trajectory with STPIK");
-      valid = checkFacingStpik(pending, preflight, retryable, error);
+      valid = checkFacingStpik(pending, preflight, retryable, error, std::nullopt, false, 0,
+        nullptr, bool(pending->transition_start));
       if (valid) {
         pending->views = visualization_->publish(plan, pending->arm_a, pending->arm_b, pending->simulated_views);
       }
     }
-    if (!valid) {
+    if (!valid && (pending->transition_start || !fallback(nullptr))) {
       finish(pending, false, canceled() ? "Facing execution canceled during STPIK" : error);
       return;
     }
@@ -1750,12 +1712,10 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
   if (canceled()) {finish(pending, false, "Facing execution canceled"); return;}
   bimanual_cartesian::PlannedTrajectory reached;
   bool ready = !pending->transition_start || transitionFacing(pending, reached, error);
-  if (ready && pending->transition_plan) {
+  if (ready && pending->transition_start) {
     bool retryable = false;
-    ready = checkFacingStpik(pending, plan, retryable, error, std::nullopt, true);
-    if (ready && !canceled()) {
-      ready = setFacingFollowersEnabled(true, error);
-    }
+    ready = checkFacingStpik(pending, pending->optimized ? plan : reached, retryable, error) ||
+      fallback(&reached);
   }
   const auto & stream = pending->transition_start && !pending->optimized ? reached : plan;
   const bool success = ready && streamFacing(pending, stream, error);
@@ -1808,71 +1768,72 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
       return stopped_.load() || !execution_active_.load() ||
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
-  const auto & plan = pending->plan;
-  trajectory_msgs::msg::JointTrajectory joints;
-  trajectory_msgs::msg::MultiDOFJointTrajectory base;
+  const auto & joints = pending->transition_joints;
   WholeBodyNominal nominal;
   msg::RobotNominalReference reference;
-  if (!wholeBodyNominal(*pending, plan, joints, base, error) ||
-    !nominal.init(joints, base, error) || !nominal.reference(0.0, now(), reference, error))
-  {return false;}
-  reference.activation = armsOnlyMask(joints.joint_names.size());
+  if (!nominal.init(joints, pending->transition_base, error)) {return false;}
+  auto hold = pending->transition_hold;
+  hold.header.frame_id = context_->model()->getModelFrame();
+  facing::Reference hold_geometry;
+  hold_geometry.left_axis = facing::fromMessage(hold.left_pointing_axis);
+  hold_geometry.right_axis = facing::fromMessage(hold.right_pointing_axis);
+  hold_geometry.roll = hold.roll_angle;
+  hold_geometry.distance = hold.distance;
+  auto state = *pending->transition_start;
+  auto left = pending->arm_a, right = pending->arm_b;
+  std::vector<double> positions;
   bool streamed = false, settled = false;
   try {
-    if (!canceled() && setFacingFollowersEnabled(false, error)) {
-      feedback(pending->handle, 0.8F, "transitioning_nominal", "Streaming the proposed robot_nominal posture");
-      const auto start = std::chrono::steady_clock::now();
-      facing::TransitionProgress watchdog;
-      while (!canceled()) {
-        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        std::vector<double> positions;
-        if (!context_->jointPositions(joints.joint_names, state_max_age_, positions, error)) {break;}
-        double deviation = 0.0;
-        for (std::size_t i = 0; i < positions.size(); ++i) {
-          deviation = std::max(deviation, std::abs(positions[i] - reference.positions[i]));
-        }
-        if (streamed && deviation <= transition_joint_tolerance_) {
-          auto measured = *pending->transition_start;
-          measured.setVariablePositions(joints.joint_names, positions);
-          measured.update();
-          settled = facingOffsetsReady(*pending, error) &&
-            (pending->optimized || bimanual_cartesian::planGeometricFacing(measured, pending->arm_a, pending->arm_b,
-              pending->goal, pending->options, facing_motion_limits_, reached, error));
-          break;
-        }
-        if (elapsed >= transition_timeout_) {
-          error = "Joint transition timed out before reaching the proposed posture"; break;
-        }
-        if (watchdog.stalled(deviation, elapsed)) {
-          error = "Joint transition stalled before reaching the proposed posture"; break;
-        }
-        reference.header.stamp = now();
-        facing_.nominal->publish(reference);
-        streamed = true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    feedback(pending->handle, 0.8F, "transitioning_nominal", "Following the null-space posture path");
+    const auto start = now();
+    auto previous = start;
+    facing::TransitionProgress watchdog;
+    while (!canceled()) {
+      const auto stamp = now();
+      if (stamp < previous) {error = "ROS clock moved backwards during posture transition"; break;}
+      previous = stamp;
+      const double elapsed = (stamp - start).seconds();
+      if (!context_->jointPositions(joints.joint_names, state_max_age_, positions, error) ||
+        (left.tip_offset && !readFacingOffset(0, left.tip_offset, error)) ||
+        (right.tip_offset && !readFacingOffset(1, right.tip_offset, error))) {break;}
+      state.setVariablePositions(joints.joint_names, positions);
+      state.update();
+      const auto rows = facing::evaluate(left.controlledPose(state), right.controlledPose(state), {}, {},
+        pending->plan.facing_left_goal, pending->plan.facing_right_goal, hold_geometry,
+        pending->options.facing_min_distance);
+      if (!rows.valid || rows.error.head<4>().cwiseAbs().maxCoeff() > pending->transition_task_tolerance ||
+        std::abs(rows.error(5)) > pending->transition_task_tolerance)
+      {error = "Pointing or distance departed from the transition reference"; break;}
+      if (!nominal.reference(elapsed, stamp, reference, error)) {break;}
+      const bool at_end = elapsed >= nominal.duration();
+      double deviation = 0.0;
+      for (size_t i = 0; i < positions.size(); ++i) {
+        deviation = std::max(deviation, std::abs(positions[i] - reference.positions[i]));
       }
+      if (streamed && at_end && deviation <= transition_joint_tolerance_) {
+        settled = bimanual_cartesian::planGeometricFacing(state, left, right, pending->goal,
+          pending->options, facing_motion_limits_, reached, error);
+        break;
+      }
+      if (elapsed >= transition_timeout_ || (at_end && watchdog.stalled(deviation, elapsed))) {
+        error = "Null-space transition failed to settle within the joint tolerance"; break;
+      }
+      hold.header.stamp = stamp;
+      for (const auto & publisher : facing_.references) {publisher->publish(hold);}
+      reference.activation = armsOnlyMask(joints.joint_names.size());
+      facing_.nominal->publish(reference);
+      streamed = true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   } catch (const std::exception & exception) {error = exception.what();}
-  if (canceled()) {settled = false; error = "Facing execution canceled during joint transition";}
   if (streamed) {
-    try {
-      std::fill(reference.activation.begin(), reference.activation.end(), false);
-      reference.header.stamp = now();
-      facing_.nominal->publish(reference);
-    } catch (const std::exception & exception) {settled = false; error = exception.what();}
+    // Sampling the final reference replaces the message and clears its mask.
+    reference.activation.assign(6 + joints.joint_names.size(), false);
+    reference.header.stamp = now();
+    try {facing_.nominal->publish(reference);}
+    catch (const std::exception & exception) {error = exception.what(); return false;}
   }
-  if (!settled || canceled()) {return false;}
-  if (pending->optimized) {return true;}
-  const auto restore = [this](std::string & reason) {
-      try {return setFacingFollowersEnabled(true, reason);}
-      catch (const std::exception & exception) {reason = exception.what(); return false;}
-    };
-  std::string restore_error;
-  if (!restore(restore_error) && !restore(restore_error)) {
-    if (!error.empty()) {error += "; ";}
-    error += restore_error; return false;
-  }
-  if (canceled()) {error = "Facing execution canceled during joint transition"; return false;}
+  if (canceled()) {error = "Facing execution canceled during the posture transition"; return false;}
   return settled;
 }
 
@@ -1901,8 +1862,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
   trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
   WholeBodyNominal nominal;
   const bool has_nominal = !plan.joint_trajectory.points.empty();
-  if (has_nominal && (!wholeBodyNominal(*pending, plan, nominal_joints, nominal_base, error) ||
-    !nominal.init(nominal_joints, nominal_base, error))) {return false;}
+  if (has_nominal) {
+    nominal_joints = plan.joint_trajectory;
+    nominal_base = pending->nominal_base;
+    if (!nominal.init(nominal_joints, nominal_base, error)) {return false;}
+  }
   const auto mask = armsOnlyMask(nominal_joints.joint_names.size());
   const auto & model = context_->model();
   auto names = plan.joint_trajectory.joint_names;
@@ -1915,8 +1879,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       return plan.facing_timing ? plan.facing_timing->progress(elapsed, rate) :
              facing::progressAtTime(times, plan.progress_values, elapsed, rate);
     };
-  auto ramp = pending->options.facing_ramp;
-  ramp.start_progress = plan.repositioning_end_progress;
+  const auto & ramp = pending->options.facing_ramp;
 
   facing::FacingTracking checker(facing_tracking_, ramp,
     Eigen::Map<const facing::Vector6>(facing_path_tolerance_.data()),
@@ -1930,22 +1893,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::streamFacing(
       if ((left.tip_offset && !readFacingOffset(0, left.tip_offset, error)) ||
         (right.tip_offset && !readFacingOffset(1, right.tip_offset, error))) {return false;}
       moveit::core::RobotState state(model);
-      if (!pending->use_predictive_local_planner && !plan.facing_timing &&
-        s < plan.repositioning_end_progress)
-      {
-        planning_scene::PlanningScenePtr measured_scene;
-        if (!context_->snapshot(names, 0.0, state_max_age_, measured_scene, error, canceled) ||
-          !bimanual_cartesian::BimanualCartesianPlanner::validateRepositioningState(
-            measured_scene, left, right, pending->goal.facing, pending->options, plan, error))
-        {return false;}
-        state = measured_scene->getCurrentState();
-      } else {
-        std::vector<double> positions;
-        if (!context_->jointPositions(names, state_max_age_, positions, error)) {return false;}
-        state.setToDefaultValues();
-        state.setVariablePositions(names, positions);
-        state.update();
-      }
+      std::vector<double> positions;
+      if (!context_->jointPositions(names, state_max_age_, positions, error)) {return false;}
+      state.setToDefaultValues();
+      state.setVariablePositions(names, positions);
+      state.update();
       const auto task_poses = [&](std::size_t task, Eigen::Isometry3d & a, Eigen::Isometry3d & b) {
           std::array<std::optional<Eigen::Isometry3d>, 2> offsets;
           for (std::size_t side = 0; side < offsets.size(); ++side) {
@@ -2246,13 +2198,13 @@ void PlanBimanualCartesianTrajectoryActionServer::finish(
   }
   auto result = std::make_shared<Action::Result>();
   result->success = success;
-  result->message = pending->initial_posture_summary.empty() ?
-    outcome : outcome + ". " + pending->initial_posture_summary;
+  result->proposal = pending->proposal;
+  const auto summary = postureSummaryText(pending->proposal);
+  result->message = summary.empty() ? outcome : outcome + ". " + summary;
   result->joint_trajectory = pending->plan.joint_trajectory;
   result->nominal_progress = pending->plan.progress_values;
   if (!pending->plan.facing_path.empty()) {
-    auto ramp = pending->options.facing_ramp;
-    ramp.start_progress = pending->plan.repositioning_end_progress;
+    const auto & ramp = pending->options.facing_ramp;
     result->facing_path = facing::toMessage(pending->plan.facing_left_goal,
       pending->plan.facing_right_goal, pending->plan.facing_path, ramp);
   }
