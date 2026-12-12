@@ -204,6 +204,12 @@ struct Rows
   Eigen::MatrixXd jacobian;
 };
 
+inline bool withinTransition(const Rows & rows, double tolerance)
+{
+  return rows.valid && rows.error.head<4>().cwiseAbs().maxCoeff() <= tolerance &&
+         std::abs(rows.error(5)) <= tolerance;
+}
+
 // Jacobians are 6 x n [linear; angular] in the frame of the poses; pass empty matrices to
 // evaluate the error only.
 inline Rows evaluate(

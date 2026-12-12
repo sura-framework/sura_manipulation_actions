@@ -132,12 +132,15 @@ es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que
 
 ## Optimización de toda la trayectoria (`optimize_trajectory_nominal`)
 
-El backend `facing` con `use_stpik: true` comprueba el camino geométrico,
-evalúa la postura inicial y refina el rollout validado desde la postura
-seleccionada. La base queda fija para el SQP y la referencia de `robot_nominal`
-activa solo articulaciones. Se conserva el rollout geométrico si el refinamiento
-agota el presupuesto, no mejora el coste o falla la validación STPIK.
-`facing.prepare_timeout` (180 s) limita la espera por acción del controlador.
+El backend `facing` con `use_stpik: true` valida primero el camino geométrico
+de STPIK. Una postura inicial o trayectoria nominal solo pasa a ser el plan
+seleccionado cuando reduce el coste y STPIK valida la secuencia completa.
+`planning.budget` (30 s) cubre el objetivo completo. Cuando se solicita WT,
+`planning.ip_fraction` (0.5) acota la fracción del tiempo restante para IP.
+
+Antes del primer movimiento se comprueban los planes retenidos por orden de
+coste. Se ejecuta el primero que sigue siendo válido con el estado medido.
+El resumen registra el nivel seleccionado y `kept_reason`.
 
 ## Límites de seguridad de Task Priority
 
@@ -153,16 +156,19 @@ antes de ejecutar.
 
 La búsqueda conserva las cuatro filas de apuntamiento y la distancia entre
 herramientas. El roll aporta al coste y conserva su tarea de seguridad
-configurada. El movimiento de preparación mantiene la base fija y sigue la
-secuencia de configuraciones validada, con los seguidores de facing activos.
+configurada. El movimiento de preparación activa solo las filas articulares de
+`robot_nominal` y sigue la secuencia validada con los seguidores de facing
+activos. La trayectoria conserva su referencia original al terminar la
+transición.
 `posture.nullspace_tolerance` acota el error de apuntamiento y distancia en
 esa transición. `facing.transition_joint_tolerance` y
 `facing.transition_timeout` rigen el asentamiento.
 
-Para dual Alpha, `posture.radius` fija el paso inicial en 0.25 rad y
-`posture.budget` permite 60 s de búsqueda. El resumen de la acción indica el
-nivel, coste, margen de separación, activaciones por tarea, porcentaje de
-tiempo con alguna tarea set-based activa y el motivo del fallback.
+Para dual Alpha, `posture.radius` fija el paso inicial en 0.25 rad.
+`posture.screening_stride` y `posture.max_candidates` (3 y 5) fijan la
+frecuencia y el máximo de simulaciones de cribado. El resumen incluye el
+coste, la separación mínima, las activaciones por tarea y la fracción de
+tiempo con alguna tarea set-based activa.
 
 ## Pesos articulares
 

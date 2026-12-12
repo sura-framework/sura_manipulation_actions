@@ -78,7 +78,20 @@ private:
     rclcpp::Client<sura_manipulation_actions::srv::CheckFacingExecution>::SharedPtr ready;
     rclcpp_action::Client<sura_manipulation_actions::action::CheckCartesianTrajectory>::SharedPtr checker;
   };
-  struct PendingPlan
+  struct FacingCandidate
+  {
+    bimanual_cartesian::PlannedTrajectory plan;
+    msg::PosturePreparationSummary proposal;
+    CartesianViews simulated_views;
+    std::shared_ptr<moveit::core::RobotState> transition_start;
+    msg::FacingReference transition_hold;
+    trajectory_msgs::msg::JointTrajectory transition_joints;
+    trajectory_msgs::msg::MultiDOFJointTrajectory transition_base, nominal_base;
+    double transition_task_tolerance = 0.0;
+  };
+  using PlanningDeadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>;
+
+  struct PendingPlan : FacingCandidate
   {
     std::shared_ptr<Handle> handle;
     bimanual_cartesian::Arm arm_a, arm_b;
@@ -92,17 +105,8 @@ private:
     bool use_predictive_local_planner{false};
     bool optimize_initial_posture{false};
     uint64_t validation_id{0};
-    CartesianViews simulated_views;
-    std::shared_ptr<moveit::core::RobotState> transition_start;
-    std::optional<bimanual_cartesian::PlannedTrajectory> fallback_plan;
-    msg::PosturePreparationSummary proposal, fallback_proposal;
-    msg::FacingReference transition_hold;
-    trajectory_msgs::msg::JointTrajectory transition_joints;
-    trajectory_msgs::msg::MultiDOFJointTrajectory transition_base;
-    double transition_task_tolerance = 0.0;
+    std::vector<FacingCandidate> earlier_plans;
     std::vector<std::array<bool, 2>> facing_offset_flags;
-    trajectory_msgs::msg::MultiDOFJointTrajectory nominal_base;
-    bimanual_cartesian::PlannedTrajectory plan;
     CartesianViews views;
     Eigen::Isometry3d fixed_from_model = Eigen::Isometry3d::Identity();
     std::atomic_bool facing_execution_started{false};
@@ -123,19 +127,17 @@ private:
   void planGoal(const std::shared_ptr<PendingPlan> & pending);
   bool planInitialPosture(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-    std::string & error);
+    const PlanningDeadline & deadline, std::string & error);
   bool planOptimized(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-    std::string & error);
+    const PlanningDeadline & deadline, std::string & error);
   void executePlan(const std::shared_ptr<PendingPlan> & pending);
   void executeFacingPlan(const std::shared_ptr<PendingPlan> & pending);
   bool streamFacing(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
     std::string & error);
   bool setFacingFollowersEnabled(bool enabled, std::string & error);
-  bool transitionFacing(
-    const std::shared_ptr<PendingPlan> & pending, bimanual_cartesian::PlannedTrajectory & reached,
-    std::string & error);
+  bool transitionFacing(const std::shared_ptr<PendingPlan> &, std::string &);
   bool readFacingParameters(
     const PendingPlan & pending, const std::vector<std::string> & names,
     std::vector<rcl_interfaces::msg::ParameterValue> & values, std::string & error,
@@ -168,10 +170,9 @@ private:
     bool simulate_tasks_enabled) const;
   bool checkFacingStpik(
     const std::shared_ptr<PendingPlan> & pending, const bimanual_cartesian::PlannedTrajectory & plan,
-    bool & retryable, std::string & error,
-    std::optional<std::chrono::steady_clock::time_point> planning_deadline = std::nullopt,
-    bool simulate_tasks_enabled = false, uint64_t validation_id = 0, bool * stale = nullptr,
-    bool include_transition = false);
+    std::string & error,
+    std::optional<PlanningDeadline> planning_deadline = std::nullopt,
+    bool simulate_tasks_enabled = false, uint64_t validation_id = 0, bool * stale = nullptr);
   bool backendReady(const PendingPlan & pending, std::string & error);
   bool validatePending(
     const PendingPlan & pending, const bimanual_cartesian::PlannedTrajectory & plan,
@@ -203,10 +204,9 @@ private:
   double goal_time_tolerance_{0.5};
   facing::TrackingParameters facing_tracking_;
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
-  double facing_prepare_timeout_{180.0}, facing_offset_max_age_{0.5};
+  double planning_budget_{30.0}, ip_budget_fraction_{0.5}, facing_offset_max_age_{0.5};
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
-  double posture_stpik_budget_{60.0};
   double transition_joint_tolerance_{0.02}, transition_timeout_{20.0};
   std::string active_pair_;
   bimanual_cartesian::Options planner_options_;

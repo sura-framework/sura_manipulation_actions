@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "sura_manipulation_actions/predictive_execution.hpp"
 
 #include <atomic>
@@ -86,7 +88,8 @@ private:
     CartesianViews views;
     CartesianPosePath pose_path;
     msg::PosturePreparationSummary proposal;
-    bool posture_applied = false;
+    uint64_t baseline_validation_id = 0;
+    msg::PosturePreparationSummary baseline, initial_posture;
     // Whole-body nominal streamed to robot_nominal (optimize_trajectory_nominal).
     bool wants_nominal = false;
     WholeBodyNominal nominal;
@@ -122,9 +125,11 @@ private:
   bool executePredictive(const PendingPlan &, msg::RobotNominalReference &, std::string &);
   void executePosePlan(const std::shared_ptr<PendingPlan> & pending);
   bool poseBackendReady(PendingPlan & pending, bool & auto_update, std::string & error);
-  bool preparePosture(PendingPlan & pending, bool apply, std::string & error);
+  using PlanningDeadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>;
+  bool preparePosture(PendingPlan & pending, uint8_t operation, const PlanningDeadline & deadline,
+    std::string & error, bool * preflight_rejected = nullptr);
   bool checkPoseTrajectory(PendingPlan &, uint64_t & validation_id,
-    bool & retryable, std::string & error, bool planning = false);
+    bool & retryable, std::string & error, std::optional<PlanningDeadline> planning_deadline = std::nullopt);
   bool validatePosePending(const PendingPlan & pending, std::string & error) const;
   bool readTipPose(const PendingPlan & pending, Eigen::Isometry3d & pose, std::string & error) const;
   // Reads the pose task's use_offset parameter from the controller (false if it is not declared).
@@ -163,6 +168,7 @@ private:
   double pose_linear_acceleration_{0.4}, pose_angular_acceleration_{0.2};
   bool require_tip_offset_{false};
   double stpik_timeout_{35.0};
+  double planning_budget_{30.0}, ip_budget_fraction_{0.5};
   double pose_offset_max_age_{0.5};
   bimanual_cartesian::Options planner_options_;
   sura_manipulation_actions::msg::TrajectoryTrackingTolerances default_tracking_tolerances_;

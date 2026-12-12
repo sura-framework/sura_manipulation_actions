@@ -117,9 +117,16 @@ public:
   bool reference(double elapsed, const builtin_interfaces::msg::Time & stamp,
     msg::RobotNominalReference & out, std::string & error, bool zero_velocity = false) const
   {
-    WholeBodyNominalSample value;
+    WholeBodyNominalSample workspace;
+    return reference(elapsed, stamp, out, error, workspace, zero_velocity);
+  }
+
+  bool reference(double elapsed, const builtin_interfaces::msg::Time & stamp,
+    msg::RobotNominalReference & out, std::string & error, WholeBodyNominalSample & value,
+    bool zero_velocity = false) const
+  {
     if (!sample(elapsed, value, error)) {return false;}
-    out = msg::RobotNominalReference();
+    out.activation.clear();
     out.header.frame_id = frame_; out.header.stamp = stamp;
     out.base_pose.position.x = value.pose.translation().x();
     out.base_pose.position.y = value.pose.translation().y();
@@ -127,11 +134,11 @@ public:
     const Eigen::Quaterniond q(value.pose.rotation());
     out.base_pose.orientation.x = q.x(); out.base_pose.orientation.y = q.y();
     out.base_pose.orientation.z = q.z(); out.base_pose.orientation.w = q.w();
-    if (!zero_velocity) {out.base_twist = value.twist;}
+    out.base_twist = zero_velocity ? geometry_msgs::msg::Twist() : value.twist;
     out.joint_names = names_;
     out.positions.assign(value.joints.data(), value.joints.data() + value.joints.size());
-    out.velocities.assign(static_cast<size_t>(value.joints.size()), 0.0);
-    if (!zero_velocity) {
+    if (zero_velocity) {out.velocities.assign(static_cast<size_t>(value.joints.size()), 0.0);}
+    else {
       out.velocities.assign(value.joint_velocities.data(),
         value.joint_velocities.data() + value.joint_velocities.size());
     }

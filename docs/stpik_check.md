@@ -51,7 +51,8 @@ cada check. Ambos ejemplos están en `task_priority_kinematic_control/config/`.
 
 | Parámetro | Valor inicial | Significado |
 | --- | --- | --- |
-| `stpik.dt` | `0.01` s | Paso de integración; incluye exactamente el final y la convergencia. |
+| `stpik.dt` | `0.05` s | Paso de integración de la validación. |
+| `stpik.screening_dt` | `0.2` s | Paso de integración para cribar candidatos IP y WT. |
 | `stpik.stall_window` | `1.0` s | Ventana de detección de atasco. |
 | `stpik.min_position_progress` | `0.0001` m | Avance medido o reducción de error mínima. |
 | `stpik.min_orientation_progress` | `0.001` rad | Avance angular o reducción de error mínima. |
@@ -89,8 +90,9 @@ bringup remapea también sus cinco endpoints internos en Humble.
 
 ## Resultados y frescura
 
-`SUCCESS` devuelve un identificador de validación. Al terminar, el host verifica
-estado real, backend y configuración frente al snapshot. Para la ejecución
+`SUCCESS` devuelve un identificador de validación. Durante la planificación,
+`planning_only` valida el snapshot congelado. La comprobación de frescura frente
+al estado real se realiza al revalidar el plan antes de ejecutar. Para la ejecución
 predictiva de facing con base bloqueada se omite la comparación de posición y
 orientación de la base. Se siguen comprobando la validez del estado y los
 límites de seguridad. El planificador vuelve

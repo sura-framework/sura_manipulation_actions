@@ -1,32 +1,10 @@
 #pragma once
 
-#include <limits>
-
 #include "sura_manipulation_actions/facing_geometry.hpp"
 #include "sura_manipulation_actions/msg/facing_phase_timing.hpp"
 
 namespace sura_manipulation_actions::facing
 {
-
-// A geometric facing plan only streams a joint transition for a changed posture.
-// Shared progress watchdog for a streamed nominal target. Time is elapsed seconds.
-class TransitionProgress
-{
-public:
-  bool stalled(double error, double elapsed)
-  {
-    const double progress = std::clamp(0.01 * best_error_, 1e-6, 0.001);
-    if (error < best_error_ - progress) {
-      best_error_ = error;
-      last_progress_ = elapsed;
-    }
-    return elapsed - last_progress_ >= 3.0;
-  }
-
-private:
-  double best_error_ = std::numeric_limits<double>::infinity();
-  double last_progress_ = 0.0;
-};
 
 struct MotionLimits
 {

@@ -111,16 +111,18 @@ reciente) y envía el goal de siempre. Reglas de seguridad:
 ## Preparación de la postura inicial
 
 En el backend **Pose**, `optimize_initial_posture: true` requiere `use_stpik: true`.
-El controlador valida primero el recorrido desde la postura medida. Después busca
+El planificador valida primero el recorrido desde la postura medida. El controlador busca
 incrementos en el espacio nulo de la pose del efector y de las igualdades de
 prioridad superior. `posture.move_base` permite incluir la base en esa búsqueda
 y su valor por defecto es `false`. Con una tarea de pose de rango completo y
 seis articulaciones, se conserva la postura medida.
 
-`APPLY` revalida el estado y ejecuta la secuencia de configuraciones aprobada.
-`posture.budget` limita la búsqueda (30 s), `posture.radius` fija el paso inicial
-(0,15 en coordenadas generalizadas) y `posture.duration` y `posture.settle`
-fijan los tiempos de movimiento y asentamiento (6 y 4 s).
+`RECHECK` valida la transición y el recorrido desde el estado medido.
+`APPLY` ejecuta la transición del plan seleccionado. `planning.budget` (30 s)
+cubre todas las etapas. `planning.ip_fraction` (0.5) acota la fracción del
+tiempo restante para IP cuando se solicita WT. `posture.radius` fija el paso
+inicial (0,15 en coordenadas generalizadas). `posture.duration` y
+`posture.settle` fijan los tiempos de movimiento y asentamiento (6 y 4 s).
 
 ## Trayectoria nominal de cuerpo completo (`robot_nominal`)
 

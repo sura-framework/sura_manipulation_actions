@@ -52,6 +52,8 @@
     current_state_timeout: 2.0
     current_state_max_age: 2.0
     planning.default_planning_time: 5.0
+    planning.budget: 30.0  # total planning wall time per goal [s]
+    planning.ip_fraction: 0.5  # share of remaining time for IP when WT is requested
     planning.cartesian_step: 0.02
     planning.angular_step: 0.05
     planning.max_iterations: 100

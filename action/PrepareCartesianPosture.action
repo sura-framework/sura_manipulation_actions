@@ -1,8 +1,14 @@
 uint8 PLAN=0
 uint8 APPLY=1
+uint8 RECHECK=2
 uint8 operation
 # For a full facing PLAN, optionally start at a previous facing posture proposal.
 uint64 preparation_id
+# Frozen baseline returned by CheckCartesianTrajectory for this same path.
+uint64 baseline_validation_id
+# Remaining wall seconds in the Cartesian planning budget.
+float64 budget 0.0
+float64 initial_posture_fraction 0.5
 CartesianPoseTrajectory trajectory
 string task_id
 string tip_frame
@@ -28,11 +34,6 @@ FacingPath facing_path
 FacingPhaseTiming[] facing_timing
 float64 transition_joint_tolerance 0.02
 float64 transition_timeout 20.0
-# Scaled linear/angular velocity, then linear/angular acceleration.
-float64[4] facing_motion_limits
-float64 facing_orientation_fraction
-float64 facing_orientation_phase_distance -1.0
-float64 facing_angular_step 0.05
 string[] facing_tasks
 string[] facing_guard_tasks
 bool[] nominal_activation
@@ -42,8 +43,12 @@ bool[] nominal_activation
 string[] facing_disabled_tasks
 ---
 bool success
+# APPLY rejected the candidate before reserving tasks or issuing any commands.
+bool preflight_rejected
 string message
 PosturePreparationSummary proposal
+# Pose candidate retained alongside a whole-trajectory result.
+PosturePreparationSummary initial_posture
 # Timed null-space path for an arms-only facing transition.
 trajectory_msgs/JointTrajectory transition_joints
 trajectory_msgs/MultiDOFJointTrajectory transition_base

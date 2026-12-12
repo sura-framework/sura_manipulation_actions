@@ -89,10 +89,6 @@ void copyCheckSettings(const Source & source, Destination & destination)
   destination.facing_disabled_tasks = source.facing_disabled_tasks;
   destination.transition_joint_tolerance = source.transition_joint_tolerance;
   destination.transition_timeout = source.transition_timeout;
-  destination.facing_motion_limits = source.facing_motion_limits;
-  destination.facing_orientation_fraction = source.facing_orientation_fraction;
-  destination.facing_orientation_phase_distance = source.facing_orientation_phase_distance;
-  destination.facing_angular_step = source.facing_angular_step;
 }
 
 // Reference at a progress value; progress_rate (ds/dt) turns path derivatives into feedforward.

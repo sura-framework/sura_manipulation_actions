@@ -246,6 +246,7 @@ protected:
         handle = std::move(check_handle_);}
       auto result = std::make_shared<CheckAction::Result>();
       result->outcome = check_outcome_.load();
+      result->cost = 10.0;
       if (handle->get_goal()->validation_id != 0 && stale_check_.load()) {
         result->outcome = CheckAction::Result::UNAVAILABLE;
       }
@@ -823,11 +824,11 @@ TEST_F(SingleCartesianActionServerTest, StpikDefaultsToEnabledAndReceivesTheGoal
   EXPECT_DOUBLE_EQ(checked_goal_.goal_tolerance[2], 0.22);
 }
 
-TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedAndAppliedOnceBeforeStpik)
+TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedRecheckedAndAppliedOnce)
 {
   using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;
   using PrepareHandle = rclcpp_action::ServerGoalHandle<Prepare>;
-  std::atomic_int plans{0}, applies{0};
+  std::atomic_int plans{0}, rechecks{0}, applies{0};
   auto server = rclcpp_action::create_server<Prepare>(fake_, ns_ + "/task_priority/prepare_cartesian_posture",
     [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Prepare::Goal>) {
       return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
@@ -841,7 +842,8 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedAndAppliedOnce
       } else {
         EXPECT_EQ(request.preparation_id, 71u);
         EXPECT_EQ(check_requests_.load(), 1);
-        ++applies;
+        if (request.operation == request.RECHECK) {++rechecks;}
+        else {++applies;}
       }
       auto response = std::make_shared<Prepare::Result>();
       response->success = true;
@@ -869,14 +871,56 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedAndAppliedOnce
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_EQ(finished.result->proposal.preparation_id, 71u);
   EXPECT_EQ(applies.load(), 1);
-  EXPECT_EQ(check_requests_.load(), 3);
+  EXPECT_EQ(rechecks.load(), 1);
+  EXPECT_EQ(check_requests_.load(), 1);
+}
+
+TEST_F(SingleCartesianActionServerTest, APostureRejectedBeforeMotionKeepsStpik)
+{
+  using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;
+  using PrepareHandle = rclcpp_action::ServerGoalHandle<Prepare>;
+  std::atomic_int rechecks{0}, applies{0};
+  auto server = rclcpp_action::create_server<Prepare>(fake_, ns_ + "/task_priority/prepare_cartesian_posture",
+    [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Prepare::Goal>) {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }, [](std::shared_ptr<PrepareHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+    [&](std::shared_ptr<PrepareHandle> handle) {
+      const auto & request = *handle->get_goal();
+      auto response = std::make_shared<Prepare::Result>();
+      if (request.operation == request.APPLY) {
+        ++applies;
+        response->preflight_rejected = true;
+        response->message = "State changed after RECHECK";
+        handle->abort(response);
+        return;
+      }
+      if (request.operation == request.RECHECK) {++rechecks;}
+      response->success = true;
+      response->proposal.preparation_id = 71;
+      response->proposal.level = "ip";
+      response->proposal.cost = 1.0;
+      handle->succeed(response);
+    });
+  backend_active_ = true;
+  auto request = poseGoal(true);
+  request.optimize_initial_posture = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto finished = result.get().result;
+  ASSERT_TRUE(finished && finished->success) << (finished ? finished->message : "");
+  EXPECT_EQ(rechecks.load(), 1);
+  EXPECT_EQ(applies.load(), 1);
+  EXPECT_EQ(finished->proposal.level, "stpik");
+  EXPECT_EQ(finished->proposal.cost, finished->proposal.baseline_cost);
 }
 
 TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStreamed)
 {
   using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;
   using PrepareHandle = rclcpp_action::ServerGoalHandle<Prepare>;
-  std::atomic_int plans{0}, applies{0}, full{0};
+  std::atomic_int plans{0}, rechecks{0}, applies{0}, full{0};
   const auto nominal = [](double shift) {
       std::vector<double> times{0.0, 0.5, 1.0};
       std::vector<sura_manipulation_actions::BaseCoordinates> base(3, sura_manipulation_actions::BaseCoordinates::Zero());
@@ -896,12 +940,14 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStrea
     [&](std::shared_ptr<PrepareHandle> handle) {
       const auto & request = *handle->get_goal();
       full += request.full_trajectory ? 1 : 0;
-      (request.operation == request.PLAN ? plans : applies)++;
+      if (request.operation == request.PLAN) {++plans;}
+      else if (request.operation == request.RECHECK) {++rechecks;}
+      else {++applies;}
       auto response = std::make_shared<Prepare::Result>();
       response->success = true;
       response->proposal.preparation_id = 72;
       response->proposal.level = "wt";
-      const auto trajectory = nominal(request.operation == request.PLAN ? 0.0 : 0.002);
+      const auto trajectory = nominal(0.002);
       response->nominal_joints = trajectory.first;
       response->nominal_base = trajectory.second;
       response->nominal_method = "stpik_rollout+sqp";
@@ -930,13 +976,14 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStrea
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_EQ(applies.load(), 1);
-  EXPECT_EQ(full.load(), 2);
-  // The applied (replanned) nominal is reported, checked and streamed.
+  EXPECT_EQ(rechecks.load(), 1);
+  EXPECT_EQ(full.load(), 3);
+  // The same nominal is approved at preflight and streamed after APPLY.
   ASSERT_EQ(finished.result->base_trajectory.points.size(), 3u);
   EXPECT_NEAR(finished.result->base_trajectory.points.front().transforms.front().translation.x, 0.002, 1e-12);
   {std::lock_guard<std::mutex> lock(observation_mutex_);
-    ASSERT_EQ(checked_goal_.nominal_joints.points.size(), 3u);
-    EXPECT_NEAR(checked_goal_.nominal_base.points.front().transforms.front().translation.x, 0.002, 1e-12);}
+    EXPECT_TRUE(checked_goal_.nominal_joints.points.empty());
+    EXPECT_TRUE(checked_goal_.planning_only);}
   ASSERT_TRUE(waitUntil([&]() {std::lock_guard<std::mutex> lock(nominal_mutex); return references.size() >= 3;}));
   std::lock_guard<std::mutex> lock(nominal_mutex);
   EXPECT_EQ(references.front().header.frame_id, "base");
@@ -1063,7 +1110,8 @@ TEST_F(SingleCartesianActionServerTest, FailedPosturePreparationKeepsTheStpikPla
   ASSERT_TRUE(response);
   EXPECT_TRUE(response->success) << response->message;
   EXPECT_EQ(response->proposal.level, "stpik");
-  EXPECT_EQ(response->proposal.fallback_reason, "Posture budget exhausted");
+  EXPECT_EQ(response->proposal.kept_reason, "No lower-cost posture or nominal passed validation within the budget");
+  EXPECT_EQ(response->proposal.cost, response->proposal.baseline_cost);
   EXPECT_TRUE(response->joint_trajectory.points.empty());
 }
 

@@ -17,6 +17,9 @@ float64 roll_band_margin 1.0471975511965976
 float64 distance_drift_limit 0.10
 # Zero runs a simulation; nonzero revalidates a previous successful snapshot.
 uint64 validation_id
+# Planning runs on its captured state. A token must pass a live freshness check before motion.
+bool planning_only false
+float64 budget 0.0
 # Optional sampled trajectory. When non-empty it replaces the rest-to-rest profile in
 # `trajectory`; the reference frame is still trajectory.header.frame_id.
 CartesianPoseSample[] samples
@@ -26,20 +29,16 @@ trajectory_msgs/JointTrajectory nominal_joints
 trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
 # Non-empty points select facing and task_id identifies the geometry follower.
-# With facing_timing, optional nominal messages describe the timed transition
-# before geometric tracking. Without facing_timing they describe the full nominal
-# and nominal_progress supplies one geometric progress value per point.
+# The transition holds the first facing reference with the followers active.
+# Without facing_timing, nominal_progress supplies one progress value per nominal knot.
 # Path and goal tolerances follow [left pointing(2), right pointing(2), roll, distance].
 FacingPath facing_path
 FacingPhaseTiming[] facing_timing
+trajectory_msgs/JointTrajectory transition_joints
+trajectory_msgs/MultiDOFJointTrajectory transition_base
 float64 transition_task_tolerance 0.005
 float64 transition_joint_tolerance 0.02
 float64 transition_timeout 20.0
-# Scaled linear/angular velocity and linear/angular acceleration for rebuilding after the transition.
-float64[4] facing_motion_limits [0.02, 0.2, 0.02, 0.2]
-float64 facing_orientation_fraction 0.5
-float64 facing_orientation_phase_distance 0.0
-float64 facing_angular_step 0.02
 float64[] nominal_progress
 bool[] nominal_activation
 # Enable the listed facing tasks and robot_nominal in the isolated simulation only.
