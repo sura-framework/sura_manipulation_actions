@@ -1086,6 +1086,44 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalRequiresPoseAndStpik)
   EXPECT_FALSE(handle);
 }
 
+TEST_F(SingleCartesianActionServerTest, AValidatedPostureCanReplaceARejectedPoseBaseline)
+{
+  using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;
+  using Handle = rclcpp_action::ServerGoalHandle<Prepare>;
+  auto server = rclcpp_action::create_server<Prepare>(fake_, ns_ + "/task_priority/prepare_cartesian_posture",
+    [](const rclcpp_action::GoalUUID &, std::shared_ptr<const Prepare::Goal>) {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    }, [](std::shared_ptr<Handle>) {return rclcpp_action::CancelResponse::ACCEPT;},
+    [](std::shared_ptr<Handle> handle) {
+      const auto & goal = *handle->get_goal();
+      if (goal.operation == goal.PLAN) {
+        EXPECT_TRUE(goal.baseline_failed);
+        EXPECT_EQ(goal.baseline_validation_id, 0u);
+      }
+      auto response = std::make_shared<Prepare::Result>();
+      response->success = true;
+      response->proposal.preparation_id = 71;
+      response->proposal.level = "ip";
+      response->proposal.cost = 1.0;
+      response->proposal.baseline_cost = std::numeric_limits<double>::infinity();
+      handle->succeed(response);
+    });
+  backend_active_ = true;
+  check_outcome_ = CheckAction::Result::FAIL;
+  auto request = poseGoal(true);
+  request.optimize_initial_posture = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  const auto finished = result.get().result;
+  ASSERT_TRUE(finished && finished->success) << (finished ? finished->message : "");
+  EXPECT_EQ(finished->proposal.level, "ip");
+  EXPECT_FALSE(finished->proposal.baseline_feasible);
+  EXPECT_TRUE(std::isinf(finished->proposal.baseline_cost));
+  EXPECT_EQ(check_requests_.load(), 1);
+}
+
 TEST_F(SingleCartesianActionServerTest, FailedPosturePreparationKeepsTheStpikPlan)
 {
   using Prepare = sura_manipulation_actions::action::PrepareCartesianPosture;

@@ -88,6 +88,20 @@ En el planificador, `pose.stpik_timeout` vale 35 s y debe cubrir worker y transp
 de la tarea. El perfil usa `/cirtesub/alpha/controller/task_priority/check_cartesian_trajectory`;
 bringup remapea también sus cinco endpoints internos en Humble.
 
+## Coste compartido de IP y WT
+
+`posture.preferred_margin_weight` (0.1) añade un coste por déficit normalizado
+al cuadrado a partir del margen de liberación. Se conserva la penalización
+existente a partir del umbral de activación. `posture.activation_time_weight`
+(0.01 por fila-segundo) pondera la integral del indicador suave de cada fila.
+El indicador usa una curva cúbica centrada en el umbral de activación, con una
+anchura igual a la separación entre los márgenes de activación y liberación.
+
+`smooth_activation_seconds` suma las filas activas de forma suave a lo largo
+de la simulación, incluida la transición. Puede exceder la duración del plan
+si coinciden varias filas. `set_based_active_percent` mide el tiempo con al
+menos una tarea activa según los estados de la jerarquía.
+
 ## Resultados y frescura
 
 `SUCCESS` devuelve un identificador de validación. Durante la planificación,

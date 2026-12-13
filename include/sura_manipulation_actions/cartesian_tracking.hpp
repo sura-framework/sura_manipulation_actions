@@ -15,6 +15,7 @@ void copyStpikMetrics(const Report & report, Summary & summary)
   summary.set_based_tasks = report.set_based_tasks;
   summary.set_based_activations = report.set_based_activations;
   summary.set_based_active_percent = report.set_based_active_percent;
+  summary.smooth_activation_seconds = report.smooth_activation_seconds;
 }
 
 // Task activation selects world-frame axes. Project there before expressing

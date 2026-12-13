@@ -111,7 +111,8 @@ reciente) y envía el goal de siempre. Reglas de seguridad:
 ## Preparación de la postura inicial
 
 En el backend **Pose**, `optimize_initial_posture: true` requiere `use_stpik: true`.
-El planificador valida primero el recorrido desde la postura medida. El controlador busca
+El planificador comprueba primero el recorrido desde la postura medida.
+Si falla, IP aún puede proponer un recorrido válido. El controlador busca
 incrementos en el espacio nulo de la pose del efector y de las igualdades de
 prioridad superior. `posture.move_base` permite incluir la base en esa búsqueda
 y su valor por defecto es `false`. Con una tarea de pose de rango completo y
@@ -128,13 +129,13 @@ inicial (0,15 en coordenadas generalizadas). `posture.duration` y
 
 `optimize_trajectory_nominal: true` incluye la preparación de la postura inicial.
 El controlador toma como semilla la simulación STPIK desde esa postura. El SQP
-mantiene fijo el primer nudo y propone cambios en el resto del recorrido. Solo
-se publica una nominal si mejora el coste compartido y supera la validación
-STPIK al emitirla a `robot_nominal`. Con STPIK activo se comprueba el camino
-base al planificar y se revalida el estado antes de ejecutar.
+mantiene fijo el primer nudo y propone cambios en el resto del recorrido. Sin
+un plan válido, puede partir de un prefijo muestreado del rollout fallido.
+La nominal debe superar la validación STPIK completa y reducir el coste si
+ya hay un plan válido. Se revalida el estado antes de ejecutar.
 
 El resultado `proposal` incluye el nivel elegido (`stpik`, `ip` o `wt`), el
-coste, el motivo del fallback y las métricas de seguridad. Cuando se elige
+coste, `kept_reason` y las métricas de seguridad. Cuando se elige
 `wt`, el planificador publica la nominal en
 `<controller>/task_priority/tasks/robot_nominal/reference` sincronizada con el
 perfil de la herramienta y rellena `joint_trajectory`, `base_trajectory` y

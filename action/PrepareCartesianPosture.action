@@ -6,6 +6,8 @@ uint8 operation
 uint64 preparation_id
 # Frozen baseline returned by CheckCartesianTrajectory for this same path.
 uint64 baseline_validation_id
+# The geometric baseline was checked and could not be admitted. Plan from the measured state.
+bool baseline_failed
 # Remaining wall seconds in the Cartesian planning budget.
 float64 budget 0.0
 float64 initial_posture_fraction 0.5

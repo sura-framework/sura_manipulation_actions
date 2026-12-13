@@ -133,14 +133,19 @@ es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que
 ## Optimización de toda la trayectoria (`optimize_trajectory_nominal`)
 
 El backend `facing` con `use_stpik: true` valida primero el camino geométrico
-de STPIK. Una postura inicial o trayectoria nominal solo pasa a ser el plan
-seleccionado cuando reduce el coste y STPIK valida la secuencia completa.
+de STPIK. Si la comprobación falla, IP aún busca desde el estado medido. WT
+usa el mejor plan validado o un prefijo muestreado del rollout fallido cuando
+hay suficientes muestras. Cualquier candidato necesita una validación de la
+secuencia completa. Si ya hay un plan válido, el candidato debe reducir su
+coste. Cuando ningún plan pasa, se conserva el diagnóstico de STPIK junto
+con `kept_reason`.
 `planning.budget` (30 s) cubre el objetivo completo. Cuando se solicita WT,
 `planning.ip_fraction` (0.5) acota la fracción del tiempo restante para IP.
 
 Antes del primer movimiento se comprueban los planes retenidos por orden de
 coste. Se ejecuta el primero que sigue siendo válido con el estado medido.
-El resumen registra el nivel seleccionado y `kept_reason`.
+El resumen registra el nivel seleccionado y `kept_reason`. Si se registran
+motivos de ambas etapas, aparecen en orden IP y WT, separados por ` | `.
 
 ## Límites de seguridad de Task Priority
 
@@ -403,7 +408,7 @@ Con `use_stpik: true`, `check_cartesian_trajectory` recibe `facing_path`,
 antes del primer envío. Las tareas de seguridad conservan sus propios
 límites y participan en la simulación sin recibir la referencia. STPIK
 trata cualquier distancia euclídea en modo `set_based` como límite físico.
-Si la simulación falla, la acción devuelve el código y mensaje de STPIK. Con
+Si ningún plan se valida, la acción devuelve el código y mensaje de STPIK. Con
 `use_stpik: false`, el servidor empieza directamente después de comprobar
 la disponibilidad de la jerarquía.
 

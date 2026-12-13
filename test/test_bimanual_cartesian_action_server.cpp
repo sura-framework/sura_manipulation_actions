@@ -335,15 +335,19 @@ protected:
         if (!goal->full_trajectory) {
           auto & proposal = result->proposal;
           proposal.preparation_id = 42;
-          proposal.baseline_feasible = true;
-          proposal.baseline_cost = 10.0;
-          proposal.cost = 1.0;
+          proposal.baseline_feasible = !goal->baseline_failed;
+          proposal.baseline_cost = goal->baseline_failed ? std::numeric_limits<double>::infinity() : 10.0;
+          proposal.cost = posture_cost_.load();
           proposal.minimum_joint_margin = 0.1;
           proposal.minimum_clearance = 0.05;
           proposal.configuration.joint_names = {"right_joint", "left_joint"};
           proposal.configuration.positions = {
             right_position_.load() + posture_joint_delta_, left_position_.load() + posture_joint_delta_};
-          proposal.level = posture_joint_delta_ == 0.0 ? "stpik" : "ip";
+          proposal.level = posture_joint_delta_ == 0.0 ? (goal->baseline_failed ? "" : "stpik") : "ip";
+          if (proposal.level.empty()) {
+            proposal.cost = proposal.baseline_cost;
+            proposal.kept_reason = "No initial posture passed validation";
+          }
           if (posture_joint_delta_ != 0.0) {
             std::string error;
             const Eigen::Vector2d start(left_position_.load(), right_position_.load());
@@ -358,6 +362,9 @@ protected:
         }
         result->proposal.preparation_id = goal->preparation_id;
         result->proposal.level = reject_nominal_ ? "ip" : "wt";
+        result->proposal.cost = nominal_cost_.load();
+        result->proposal.baseline_feasible = !goal->baseline_failed;
+        result->proposal.baseline_cost = goal->baseline_failed ? std::numeric_limits<double>::infinity() : 10.0;
         if (reject_nominal_) {
           result->proposal.kept_reason = "Nominal budget exhausted";
           handle->succeed(result);
@@ -657,6 +664,7 @@ protected:
   std::atomic_int guard_references_{0};
   double posture_joint_delta_ = 0.0;
   bool posture_settled_ = false;
+  std::atomic<double> posture_cost_{1.0}, nominal_cost_{0.0};
   std::atomic_bool reject_nominal_{false}, reject_posture_{false}, reject_transition_{false};
   std::atomic_bool follow_nominal_{true};
   std::atomic_bool follow_facing_{false};
@@ -1603,21 +1611,54 @@ TEST_F(InitialPostureActionServerTest, RejectsAChangedOffsetBeforeStreaming)
   EXPECT_TRUE(references_.empty());
 }
 
-TEST_F(InitialPostureActionServerTest, StpikRejectionPreventsPublishingTheProposal)
+TEST_F(InitialPostureActionServerTest, AValidatedInitialPostureCanReplaceARejectedBaseline)
 {
-  rejected_stpik_checks_.store(1);
-  auto handle = sendGoal(initialPostureGoal());
+  rejected_stpik_checks_ = 1;
+  measured_facing_distance_ = 2.34;
+  follow_facing_ = true;
+  auto handle = sendGoal(initialPostureGoal(true));
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   const auto finished = result.get();
-  ASSERT_TRUE(finished.result);
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
-  EXPECT_NE(finished.result->message.find("STPIK FIXTURE_REJECTED"), std::string::npos);
-  EXPECT_EQ(stpik_checks_.load(), 1);
+  ASSERT_TRUE(finished.result && finished.result->success)
+    << (finished.result ? finished.result->message : "");
+  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::SUCCEEDED);
+  EXPECT_EQ(finished.result->proposal.level, "ip");
+  EXPECT_FALSE(finished.result->proposal.baseline_feasible);
+  EXPECT_TRUE(std::isinf(finished.result->proposal.baseline_cost));
+
   std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_TRUE(published_.points.empty());
+  ASSERT_EQ(prepared_.size(), 1u);
+  EXPECT_TRUE(prepared_.front().baseline_failed);
+  EXPECT_EQ(prepared_.front().baseline_validation_id, 0u);
+  ASSERT_EQ(checked_.size(), 2u);
+  EXPECT_FALSE(checked_.back().transition_joints.points.empty());
+  EXPECT_FALSE(nominals_.empty());
+}
+
+TEST_F(InitialPostureActionServerTest, ACostlierNominalLeavesTheValidatedInitialPosture)
+{
+  nominal_cost_ = 2.0;
+  measured_facing_distance_ = 2.34;
+  follow_facing_ = true;
+  auto request = initialPostureGoal(true);
+  request.optimize_trajectory_nominal = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get().result;
+  ASSERT_TRUE(finished && finished->success) << (finished ? finished->message : "");
+  EXPECT_EQ(finished->proposal.level, "ip");
+  EXPECT_EQ(finished->proposal.cost, posture_cost_.load());
+  EXPECT_LT(finished->proposal.cost, finished->proposal.baseline_cost);
+
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(prepared_.size(), 2u);
+  ASSERT_EQ(checked_.size(), 2u);
+  EXPECT_TRUE(checked_.back().nominal_joints.points.empty());
+  EXPECT_FALSE(checked_.back().transition_joints.points.empty());
 }
 
 TEST_F(CartesianActionServerTest, MissingControllerSafetyConfigurationFailsPlanning)
@@ -2014,10 +2055,38 @@ TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointS
   EXPECT_EQ(guard_references_.load(), 0);
 }
 
-TEST_F(CartesianActionServerTest, OptimizedFacingStopsWhenTheBaselineStpikCheckFails)
+TEST_F(CartesianActionServerTest, AValidatedNominalCanBeTheFirstIncumbent)
+{
+  facing_ready_ = true;
+  rejected_stpik_checks_ = 1;
+  reject_posture_ = true;
+  auto request = goal(true);
+  request.execution_backend = "facing";
+  request.optimize_trajectory_nominal = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get().result;
+  ASSERT_TRUE(finished && finished->success) << (finished ? finished->message : "");
+  EXPECT_EQ(finished->proposal.level, "wt");
+  EXPECT_FALSE(finished->proposal.baseline_feasible);
+  EXPECT_TRUE(std::isinf(finished->proposal.baseline_cost));
+
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(prepared_.size(), 2u);
+  EXPECT_TRUE(prepared_[1].full_trajectory);
+  EXPECT_TRUE(prepared_[1].baseline_failed);
+  ASSERT_EQ(checked_.size(), 2u);
+  EXPECT_TRUE(checked_.back().transition_joints.points.empty());
+  EXPECT_FALSE(checked_.back().nominal_joints.points.empty());
+}
+
+TEST_F(CartesianActionServerTest, NoValidFacingPlanReportsTheBaselineAndRefinementFailures)
 {
   facing_ready_.store(true);
-  rejected_stpik_checks_.store(1);
+  rejected_stpik_checks_ = 1;
+  reject_posture_ = reject_nominal_ = true;
   auto request = goal(true);
   request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
@@ -2029,7 +2098,15 @@ TEST_F(CartesianActionServerTest, OptimizedFacingStopsWhenTheBaselineStpikCheckF
   ASSERT_TRUE(finished.result);
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
   EXPECT_NE(finished.result->message.find("STPIK FIXTURE_REJECTED"), std::string::npos);
+  EXPECT_NE(finished.result->message.find("Fixture rejected the candidate"), std::string::npos);
+  EXPECT_NE(finished.result->message.find("Nominal budget exhausted"), std::string::npos);
+  EXPECT_TRUE(finished.result->proposal.level.empty());
+  EXPECT_FALSE(finished.result->proposal.baseline_feasible);
+  EXPECT_TRUE(std::isinf(finished.result->proposal.cost));
   std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(prepared_.size(), 2u);
+  EXPECT_TRUE(prepared_[0].baseline_failed);
+  EXPECT_TRUE(prepared_[1].baseline_failed);
   EXPECT_TRUE(followers_enabled_);
   EXPECT_TRUE(references_.empty());
   EXPECT_TRUE(nominals_.empty());
@@ -2095,7 +2172,9 @@ TEST_F(CartesianActionServerTest, NominalBudgetExhaustionKeepsTheValidatedFacing
   ASSERT_TRUE(response);
   EXPECT_TRUE(response->success) << response->message;
   EXPECT_EQ(response->proposal.level, "stpik");
-  EXPECT_EQ(response->proposal.kept_reason, "No lower-cost nominal passed validation within the budget");
+  EXPECT_EQ(response->proposal.kept_reason,
+    "No lower-cost initial posture passed validation within the budget | "
+    "No lower-cost nominal passed validation within the budget");
   EXPECT_EQ(response->proposal.cost, response->proposal.baseline_cost);
   EXPECT_TRUE(response->joint_trajectory.points.empty());
 }

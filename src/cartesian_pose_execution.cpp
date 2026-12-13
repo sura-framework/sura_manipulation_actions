@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <thread>
 #include <sstream>
@@ -225,17 +226,25 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
       uint64_t validation_id = 0;
       bool retryable = false;
       feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric pose trajectory");
-      if (!checkPoseTrajectory(*pending, validation_id, retryable, error, planning_deadline)) {
-        finish(pending, false, canceled() ? "Pose planning canceled" : error); return;
+      const bool refine = pending->handle->get_goal()->optimize_initial_posture || pending->wants_nominal;
+      std::string baseline_error;
+      if (!checkPoseTrajectory(*pending, validation_id, retryable, baseline_error, planning_deadline)) {
+        pending->proposal.cost = pending->proposal.baseline_cost = std::numeric_limits<double>::infinity();
+        if (canceled() || !refine) {
+          finish(pending, false, canceled() ? "Pose planning canceled" : baseline_error); return;
+        }
       }
       pending->baseline = pending->proposal;
       pending->baseline_validation_id = validation_id;
-      if ((pending->handle->get_goal()->optimize_initial_posture || pending->wants_nominal) &&
-        !preparePosture(*pending, PrepareAction::Goal::PLAN, planning_deadline, error))
-      {
-        if (canceled()) {finish(pending, false, "Pose planning canceled"); return;}
-        pending->proposal.kept_reason = "No lower-cost posture or nominal passed validation within the budget";
+      if (refine && !preparePosture(*pending, PrepareAction::Goal::PLAN, planning_deadline, error)) {
+        pending->proposal.kept_reason = pending->proposal.level.empty() ? error :
+          "No lower-cost posture or nominal passed validation within the budget";
         pending->wants_nominal = false;
+      }
+      if (canceled() || pending->proposal.level.empty()) {
+        finish(pending, false, canceled() ? "Pose planning canceled" :
+          baseline_error + " | " + pending->proposal.kept_reason);
+        return;
       }
       pending->use_predictive_local_planner &= pending->wants_nominal;
     }
@@ -359,6 +368,7 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
   goal.operation = operation;
   goal.preparation_id = planning ? 0 : pending.proposal.preparation_id;
   goal.baseline_validation_id = planning ? pending.baseline_validation_id : 0;
+  goal.baseline_failed = planning && !pending.baseline.baseline_feasible;
   goal.full_trajectory = pending.wants_nominal;
   goal.budget = std::max(0.0, std::chrono::duration<double>(
     deadline - std::chrono::steady_clock::now()).count());
@@ -372,10 +382,12 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
   }
   if (!planning) {return true;}
   if (wrapped.result->initial_posture.level == "ip" &&
-    wrapped.result->initial_posture.cost < pending.baseline.cost)
+    std::isfinite(wrapped.result->initial_posture.cost) && wrapped.result->initial_posture.cost < pending.baseline.cost)
   {pending.initial_posture = wrapped.result->initial_posture;}
   const auto & proposal = wrapped.result->proposal;
-  const bool improved = proposal.cost < pending.baseline.cost;
+  const double incumbent_cost = pending.initial_posture.level == "ip" ?
+    pending.initial_posture.cost : pending.baseline.cost;
+  const bool improved = std::isfinite(proposal.cost) && proposal.cost < incumbent_cost;
   WholeBodyNominal nominal;
   const bool whole_trajectory = proposal.level == "wt" && improved &&
     nominal.init(wrapped.result->nominal_joints, wrapped.result->nominal_base, error) &&
@@ -394,11 +406,14 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
       std::to_string(wrapped.result->nominal_cost) + ", " + std::to_string(pending.nominal_joints.points.size()) +
       " knots over " + std::to_string(pending.nominal.duration()) + " s)", &wrapped.result->proposal);
   }
-  if (whole_trajectory || (proposal.level == "ip" && improved)) {
+  if (whole_trajectory || (proposal.level == "ip" && std::isfinite(proposal.cost) &&
+      proposal.cost <= incumbent_cost && proposal.cost < pending.baseline.cost))
+  {
     pending.proposal = proposal;
   } else {
     if (pending.initial_posture.level == "ip") {pending.proposal = pending.initial_posture;}
-    pending.proposal.kept_reason = "No lower-cost posture or nominal passed validation";
+    pending.proposal.kept_reason = proposal.kept_reason.empty() ?
+      "No lower-cost posture or nominal passed validation" : proposal.kept_reason;
   }
   return true;
 }
@@ -584,8 +599,10 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
     const auto select_earlier_plan = [&] {
         if (pending->wants_nominal && pending->initial_posture.level == "ip") {
           pending->proposal = pending->initial_posture;
-        } else {
+        } else if (pending->baseline.baseline_feasible) {
           pending->proposal = pending->baseline;
+        } else {
+          return false;
         }
         pending->proposal.kept_reason = "Selected at preflight from the validated plans";
         pending->wants_nominal = false;
@@ -596,12 +613,16 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         pending->nominal_progress.clear();
         pending->plan.joint_trajectory = pending->nominal_joints;
         pending->plan.base_trajectory = pending->nominal_base;
+        return true;
       };
     bool prepared = false;
     while (!canceled()) {
       const bool refined = pending->proposal.level == "ip" || pending->wants_nominal;
       if (!poseBackendReady(*pending, auto_update, error)) {
-        if (refined) {select_earlier_plan(); continue;}
+        if (refined) {
+          if (select_earlier_plan()) {continue;}
+          finish(pending, false, error); return;
+        }
         if (canceled()) {finish(pending, false, "Pose execution canceled");}
         else {retain(pending, error + "; plan retained. Check the pose task and retry execution");}
         return;
@@ -619,7 +640,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         }
         if (!preflight_rejected) {finish(pending, false, error); return;}
       }
-      select_earlier_plan();
+      if (!select_earlier_plan()) {finish(pending, false, error); return;}
     }
     if (canceled()) {finish(pending, false, "Pose execution canceled"); return;}
     predictive = pending->use_predictive_local_planner;

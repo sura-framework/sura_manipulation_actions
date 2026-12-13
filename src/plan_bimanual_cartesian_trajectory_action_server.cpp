@@ -44,7 +44,8 @@ std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
   description << std::setprecision(4) << "Level " << proposal.level << ", cost " << proposal.cost
               << ", baseline cost " << proposal.baseline_cost << ", minimum clearance "
               << proposal.minimum_clearance << " m, set-based active "
-              << proposal.set_based_active_percent << "%";
+              << proposal.set_based_active_percent << "%, smooth activation "
+              << proposal.smooth_activation_seconds << " row-s";
   for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
     description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
   }
@@ -762,23 +763,39 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     {finish(pending, false, error); return;}
     if (geometric && pending->use_stpik) {
       feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric facing trajectory");
-      if (!checkFacingStpik(pending, pending->plan, error, deadline, true)) {
-        finish(pending, false, canceled() ? "Planning canceled" : error); return;
-      }
       const bool wants_nominal = pending->optimized;
       pending->optimized = false;
+      std::string baseline_error, posture_reason;
+      if (!checkFacingStpik(pending, pending->plan, baseline_error, deadline, true)) {
+        pending->proposal.cost = pending->proposal.baseline_cost = std::numeric_limits<double>::infinity();
+        if (canceled() || !pending->optimize_initial_posture) {
+          finish(pending, false, canceled() ? "Planning canceled" : baseline_error); return;
+        }
+      }
       if (pending->optimize_initial_posture) {
         const auto now = std::chrono::steady_clock::now();
         const auto ip_deadline = wants_nominal ?
           now + (deadline - now) * ip_budget_fraction_ : deadline;
-        if (!visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, error) ||
-          !planInitialPosture(pending, scene, ip_deadline, error))
+        if (!visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, posture_reason) ||
+          !planInitialPosture(pending, scene, ip_deadline, posture_reason))
         {
-          pending->proposal.kept_reason = "No lower-cost initial posture passed validation within the budget";
+          pending->proposal.kept_reason = pending->proposal.level.empty() ? posture_reason :
+            "No lower-cost initial posture passed validation within the budget";
         }
       }
-      if (wants_nominal && !canceled() && !planOptimized(pending, scene, deadline, error)) {
-        pending->proposal.kept_reason = "No lower-cost nominal passed validation within the budget";
+      if (wants_nominal && !canceled()) {
+        std::string nominal_reason;
+        if (!planOptimized(pending, scene, deadline, nominal_reason)) {
+          auto & reason = pending->proposal.kept_reason;
+          if (!reason.empty()) {reason += " | ";}
+          reason += pending->proposal.level.empty() ? nominal_reason :
+            "No lower-cost nominal passed validation within the budget";
+        }
+      }
+      if (pending->proposal.level.empty()) {
+        finish(pending, false, canceled() ? "Planning canceled" :
+          baseline_error + " | " + pending->proposal.kept_reason);
+        return;
       }
       pending->use_predictive_local_planner &= pending->optimized;
       const auto summary = postureSummaryText(pending->proposal);
@@ -903,23 +920,30 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   PrepareAction::Goal goal;
   facing::copyCheckSettings(facingCheckGoal(*pending, initial, true), goal);
   const auto remaining = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now());
-  if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {return false;}
+  if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {
+    error = remaining.count() <= 0.0 ? "Initial posture budget exhausted" : "Initial posture action unavailable";
+    return false;
+  }
   goal.budget = remaining.count();
   goal.baseline_validation_id = pending->validation_id;
+  goal.baseline_failed = !pending->proposal.baseline_feasible;
   feedback(pending->handle, 0.4F, "optimizing_initial_posture", "Screening facing postures");
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
-  if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error) ||
-    !wrapped.result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result->success)
-  {return false;}
+  if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error)) {return false;}
+  if (!wrapped.result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result->success) {
+    error = wrapped.result ? wrapped.result->message : "Controller returned no posture result";
+    return false;
+  }
   const auto & result = *wrapped.result;
   const auto & summary = result.proposal;
-  if (!summary.preparation_id) {return false;}
-  if (summary.level == "stpik") {
+  if (!summary.preparation_id) {error = "Controller returned no posture ID"; return false;}
+  if (summary.level == pending->proposal.level) {
     pending->proposal.preparation_id = summary.preparation_id;
-    pending->proposal.kept_reason = summary.kept_reason;
-    return true;
   }
-  if (summary.level != "ip" || !(summary.cost < pending->proposal.cost)) {return false;}
+  if (summary.level != "ip" || !std::isfinite(summary.cost) || !(summary.cost < pending->proposal.cost)) {
+    error = summary.kept_reason.empty() ? "No lower-cost initial posture passed validation" : summary.kept_reason;
+    return false;
+  }
   const auto & joints = result.transition_joints;
   auto names = pending->arm_a.joint_names;
   names.insert(names.end(), pending->arm_b.joint_names.begin(), pending->arm_b.joint_names.end());
@@ -927,15 +951,15 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   if (!transition.init(joints, result.transition_base, error) || joints.points.size() < 2 ||
     joints.joint_names.size() != names.size() ||
     !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()))
-  {return false;}
+  {error = "Controller returned an invalid posture transition"; return false;}
   for (size_t i = 0; i < joints.joint_names.size(); ++i) {
     if (std::abs(measured.getVariablePosition(joints.joint_names[i]) -
         joints.points.front().positions[i]) > facing_start_joint_tolerance_)
-    {return false;}
+    {error = "Initial posture transition does not start at the measured joints"; return false;}
   }
   facing::Path hold_path;
   if (!hold_path.init(initial.facing_path, error)) {return false;}
-  pending->earlier_plans.push_back(*pending);
+  if (!pending->proposal.level.empty()) {pending->earlier_plans.push_back(*pending);}
   pending->transition_joints = joints;
   pending->transition_base = result.transition_base;
   pending->transition_start = std::make_shared<moveit::core::RobotState>(measured);
@@ -963,7 +987,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
     start.update();
   }
   const auto remaining = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now());
-  if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {return false;}
+  if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {
+    error = remaining.count() <= 0.0 ? "Nominal planning budget exhausted" : "Nominal planning action unavailable";
+    return false;
+  }
   PrepareAction::Goal goal;
   facing::copyCheckSettings(facingCheckGoal(*pending, geometric, true), goal);
   goal.operation = PrepareAction::Goal::PLAN;
@@ -972,19 +999,22 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   goal.initial_posture_fraction = 0.0;
   goal.preparation_id = pending->proposal.preparation_id;
   goal.baseline_validation_id = pending->validation_id;
+  goal.baseline_failed = !pending->proposal.baseline_feasible;
   goal.nominal_activation = armsOnlyMask(
     pending->arm_a.joint_names.size() + pending->arm_b.joint_names.size());
-  feedback(pending->handle, 0.6F, "optimizing_nominal", "Refining the validated STPIK rollout");
+  feedback(pending->handle, 0.6F, "optimizing_nominal", "Refining the STPIK rollout");
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
   if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error)) {
     return false;
   }
   const auto & result = wrapped.result;
   if (!result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !result->success ||
-    result->proposal.level != "wt" || !(result->proposal.cost < pending->proposal.cost))
+    result->proposal.level != "wt" || !std::isfinite(result->proposal.cost) ||
+    !(result->proposal.cost < pending->proposal.cost))
   {
     error = result ? (result->success ? result->proposal.kept_reason : result->message) :
       "Controller returned no nominal result";
+    if (error.empty()) {error = "No lower-cost nominal passed validation";}
     return false;
   }
   WholeBodyNominal check;
@@ -1038,7 +1068,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   auto trajectory = std::make_shared<robot_trajectory::RobotTrajectory>(model, pending->pair.group_name);
   trajectory->setRobotTrajectoryMsg(start, plan.joint_trajectory);
   plan.trajectory = std::move(trajectory);
-  pending->earlier_plans.push_back(*pending);
+  if (!pending->proposal.level.empty()) {pending->earlier_plans.push_back(*pending);}
   pending->optimized = true;
   pending->plan = std::move(plan);
   pending->nominal_base = result->nominal_base;
