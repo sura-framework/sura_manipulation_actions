@@ -30,13 +30,13 @@ trajectory_msgs/MultiDOFJointTrajectory nominal_base
 LocalPrediction prediction
 # Non-empty points select facing and task_id identifies the geometry follower.
 # The transition holds the first facing reference with the followers active.
+# It uses the pointing and distance rows of path_tolerance.
 # Without facing_timing, nominal_progress supplies one progress value per nominal knot.
 # Path and goal tolerances follow [left pointing(2), right pointing(2), roll, distance].
 FacingPath facing_path
 FacingPhaseTiming[] facing_timing
 trajectory_msgs/JointTrajectory transition_joints
 trajectory_msgs/MultiDOFJointTrajectory transition_base
-float64 transition_task_tolerance 0.005
 float64 transition_joint_tolerance 0.02
 float64 transition_timeout 20.0
 float64[] nominal_progress

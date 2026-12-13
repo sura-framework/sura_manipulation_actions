@@ -156,13 +156,17 @@ antes de ejecutar.
 
 La búsqueda conserva las cuatro filas de apuntamiento y la distancia entre
 herramientas. El roll aporta al coste y conserva su tarea de seguridad
-configurada. El movimiento de preparación activa solo las filas articulares de
-`robot_nominal` y sigue la secuencia validada con los seguidores de facing
-activos. La trayectoria conserva su referencia original al terminar la
-transición.
-`posture.nullspace_tolerance` acota el error de apuntamiento y distancia en
-esa transición. `facing.transition_joint_tolerance` y
-`facing.transition_timeout` rigen el asentamiento.
+configurada. Cada comando de transición incluye la referencia fija de facing
+y la muestra articular. El controlador aplica ambas en el mismo ciclo. Las
+igualdades de apuntamiento y distancia deben estar activas por encima de
+`robot_nominal`, que actúa sobre los brazos en el espacio nulo. La trayectoria
+conserva su referencia original al terminar la transición.
+
+`posture.nullspace_tolerance` se usa durante la búsqueda IP. Durante la
+transición, el controlador y STPIK usan las filas de apuntamiento y distancia de
+`execution.facing_path_tolerance`. La tarea de roll sigue su configuración
+habitual. `facing.transition_joint_tolerance` y `facing.transition_timeout`
+rigen el asentamiento.
 
 Para dual Alpha, `posture.radius` fija el paso inicial en 0.25 rad.
 `posture.screening_stride` y `posture.max_candidates` (3 y 5) fijan la

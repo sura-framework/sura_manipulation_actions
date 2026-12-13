@@ -12,3 +12,8 @@ float64[] velocities
 # a row while the reference is live (it never enables a disabled one). With all six base
 # rows false the base hold tasks are not retargeted either.
 bool[] activation
+# During a facing posture transition, apply the hold and the arms-only nominal
+# together. The hold stays active even if a separate facing reference arrives.
+# An all-false activation releases the transition without retargeting joint holds.
+string[] transition_facing_tasks
+FacingReference transition_facing_hold

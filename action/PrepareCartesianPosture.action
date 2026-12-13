@@ -52,7 +52,6 @@ PosturePreparationSummary initial_posture
 # Timed null-space path for an arms-only facing transition.
 trajectory_msgs/JointTrajectory transition_joints
 trajectory_msgs/MultiDOFJointTrajectory transition_base
-float64 transition_task_tolerance
 # Filled only with full_trajectory. Both share time_from_start and use the controller
 # world frame; the joint trajectory contains both arms in controller order.
 trajectory_msgs/JointTrajectory nominal_joints

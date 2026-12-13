@@ -87,7 +87,6 @@ private:
     msg::FacingReference transition_hold;
     trajectory_msgs::msg::JointTrajectory transition_joints;
     trajectory_msgs::msg::MultiDOFJointTrajectory transition_base, nominal_base;
-    double transition_task_tolerance = 0.0;
   };
   using PlanningDeadline = std::chrono::time_point<std::chrono::steady_clock, std::chrono::duration<double>>;
 

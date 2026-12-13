@@ -344,7 +344,6 @@ protected:
           proposal.configuration.positions = {
             right_position_.load() + posture_joint_delta_, left_position_.load() + posture_joint_delta_};
           proposal.level = posture_joint_delta_ == 0.0 ? "stpik" : "ip";
-          result->transition_task_tolerance = 0.008;
           if (posture_joint_delta_ != 0.0) {
             std::string error;
             const Eigen::Vector2d start(left_position_.load(), right_position_.load());
@@ -485,8 +484,16 @@ protected:
       tasks + "/tasks/robot_nominal/reference", rclcpp::QoS(10).reliable(),
       [this](msg::RobotNominalReference::ConstSharedPtr message) {
         std::lock_guard<std::mutex> lock(observation_mutex_);
-        if (posture_joint_delta_ != 0.0 && !message->activation.empty()) {
-          if (message->activation.back() && nominals_.empty()) {transition_events_.push_back("nominal");}
+        if (!message->transition_facing_tasks.empty()) {
+          EXPECT_EQ(message->transition_facing_tasks, facing_ids_);
+          EXPECT_EQ(message->transition_facing_hold.header.stamp, message->header.stamp);
+          EXPECT_DOUBLE_EQ(message->transition_facing_hold.distance_rate, 0.0);
+          ASSERT_FALSE(message->activation.empty());
+          if (message->activation.back() && nominals_.empty()) {
+            EXPECT_TRUE(followers_enabled_);
+            EXPECT_TRUE(references_.empty());
+            transition_events_.push_back("transition");
+          }
           if (!message->activation.back()) {posture_settled_ = true;}
         }
         nominals_.push_back(*message);
@@ -1457,6 +1464,7 @@ TEST_F(InitialPostureActionServerTest, PreparesAndStreamsATimedTransitionWithAct
   EXPECT_NEAR(references_.front().distance, 1.97, 1e-9);
   ASSERT_GT(nominals_.size(), 2u);
   EXPECT_NEAR(nominals_.front().positions.front(), 0.35, 1e-6);
+  EXPECT_NEAR(nominals_.front().transition_facing_hold.distance, 1.97, 1e-9);
   EXPECT_NEAR(nominals_.back().positions.front(), 0.34, 1e-6);
   EXPECT_EQ(nominals_.back().activation, std::vector<bool>(8, false));
   EXPECT_EQ(guard_references_.load(), 0);
@@ -1667,7 +1675,9 @@ TEST_F(InitialPostureActionServerTest, CancelingTheNominalTransitionLeavesFollow
   EXPECT_NE(finished.result->message.find("Facing execution canceled"), std::string::npos);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_FALSE(followers_enabled_);
-  EXPECT_FALSE(references_.empty());
+  EXPECT_TRUE(references_.empty());
+  ASSERT_FALSE(nominals_.empty());
+  EXPECT_EQ(nominals_.front().transition_facing_tasks, facing_ids_);
   EXPECT_EQ(transition_events_.back(), "disable");
 }
 
@@ -1684,7 +1694,9 @@ TEST_F(InitialPostureActionServerTest, NominalTransitionTimeoutLeavesFollowersDi
   EXPECT_NE(finished.result->message.find("Null-space transition failed to settle"), std::string::npos);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_FALSE(followers_enabled_);
-  EXPECT_FALSE(references_.empty());
+  EXPECT_TRUE(references_.empty());
+  ASSERT_FALSE(nominals_.empty());
+  EXPECT_EQ(nominals_.front().transition_facing_tasks, facing_ids_);
   EXPECT_EQ(transition_events_.back(), "disable");
 }
 
@@ -2063,7 +2075,7 @@ TEST_F(InitialPostureActionServerTest, OptimizedFacingStartsAtThePostureProposal
   EXPECT_FALSE(checked_.front().facing_timing.empty());
   EXPECT_TRUE(checked_.back().facing_timing.empty());
   EXPECT_EQ(checked_.back().nominal_progress, finished.result->nominal_progress);
-  EXPECT_EQ(transition_events_, (std::vector<std::string>{"facing", "nominal"}));
+  EXPECT_EQ(transition_events_, (std::vector<std::string>{"transition", "facing"}));
   EXPECT_TRUE(followers_enabled_);
 }
 

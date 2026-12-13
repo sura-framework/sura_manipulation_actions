@@ -926,8 +926,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   WholeBodyNominal transition;
   if (!transition.init(joints, result.transition_base, error) || joints.points.size() < 2 ||
     joints.joint_names.size() != names.size() ||
-    !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()) ||
-    !std::isfinite(result.transition_task_tolerance) || result.transition_task_tolerance <= 0.0)
+    !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()))
   {return false;}
   for (size_t i = 0; i < joints.joint_names.size(); ++i) {
     if (std::abs(measured.getVariablePosition(joints.joint_names[i]) -
@@ -939,7 +938,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   pending->earlier_plans.push_back(*pending);
   pending->transition_joints = joints;
   pending->transition_base = result.transition_base;
-  pending->transition_task_tolerance = result.transition_task_tolerance;
   pending->transition_start = std::make_shared<moveit::core::RobotState>(measured);
   pending->transition_hold = facing::referenceMessage(initial.facing_left_goal,
     initial.facing_right_goal, hold_path, 0.0, 0.0);
@@ -1533,7 +1531,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   if (!pending->transition_joints.points.empty()) {
     goal.transition_joints = pending->transition_joints;
     goal.transition_base = pending->transition_base;
-    goal.transition_task_tolerance = pending->transition_task_tolerance;
   }
   if (!plan.facing_timing) {
     goal.nominal_joints = plan.joint_trajectory;
@@ -1669,8 +1666,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
   msg::RobotNominalReference reference;
   WholeBodyNominalSample sample;
   if (!nominal.init(joints, pending->transition_base, error)) {return false;}
-  auto hold = pending->transition_hold;
+  auto & hold = reference.transition_facing_hold;
+  hold = pending->transition_hold;
   hold.header.frame_id = context_->model()->getModelFrame();
+  reference.transition_facing_tasks = facing_.tasks;
   facing::Reference hold_geometry;
   hold_geometry.left_axis = facing::fromMessage(hold.left_pointing_axis);
   hold_geometry.right_axis = facing::fromMessage(hold.right_pointing_axis);
@@ -1681,6 +1680,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
   std::vector<double> positions;
   positions.reserve(joints.joint_names.size());
   const auto activation = armsOnlyMask(joints.joint_names.size());
+  const Eigen::Map<const facing::Vector6> path_tolerance(facing_path_tolerance_.data());
   bool streamed = false, settled = false;
   try {
     feedback(pending->handle, 0.8F, "transitioning_nominal", "Following the null-space posture path");
@@ -1699,7 +1699,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
       const auto rows = facing::evaluate(left.controlledPose(state), right.controlledPose(state), {}, {},
         pending->plan.facing_left_goal, pending->plan.facing_right_goal, hold_geometry,
         pending->options.facing_min_distance);
-      if (!facing::withinTransition(rows, pending->transition_task_tolerance))
+      if (!facing::withinTransition(rows, path_tolerance))
       {error = "Pointing or distance departed from the transition reference"; break;}
       if (!nominal.reference(elapsed, stamp, reference, error, sample)) {break;}
       const bool at_end = elapsed >= nominal.duration();
@@ -1715,7 +1715,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
         error = "Null-space transition failed to settle within the joint tolerance"; break;
       }
       hold.header.stamp = stamp;
-      for (const auto & publisher : facing_.references) {publisher->publish(hold);}
       reference.activation = activation;
       facing_.nominal->publish(reference);
       streamed = true;
@@ -1723,9 +1722,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
     }
   } catch (const std::exception & exception) {error = exception.what();}
   if (streamed) {
-    // Sampling the final reference replaces the message and clears its mask.
-    reference.activation.assign(6 + joints.joint_names.size(), false);
-    reference.header.stamp = now();
+    reference.activation.assign(activation.size(), false);
+    reference.header.stamp = hold.header.stamp = now();
     try {facing_.nominal->publish(reference);}
     catch (const std::exception & exception) {error = exception.what(); return false;}
   }

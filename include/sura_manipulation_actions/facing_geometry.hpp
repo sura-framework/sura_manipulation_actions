@@ -204,10 +204,11 @@ struct Rows
   Eigen::MatrixXd jacobian;
 };
 
-inline bool withinTransition(const Rows & rows, double tolerance)
+inline bool withinTransition(const Rows & rows, const Vector6 & path_tolerance)
 {
-  return rows.valid && rows.error.head<4>().cwiseAbs().maxCoeff() <= tolerance &&
-         std::abs(rows.error(5)) <= tolerance;
+  return rows.valid &&
+         (rows.error.head<4>().cwiseAbs().array() <= path_tolerance.head<4>().array()).all() &&
+         std::abs(rows.error(5)) <= path_tolerance(5);
 }
 
 // Jacobians are 6 x n [linear; angular] in the frame of the poses; pass empty matrices to
