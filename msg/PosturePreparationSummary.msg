@@ -7,6 +7,9 @@ float64 minimum_joint_margin
 float64 minimum_clearance
 float64 peak_tilt
 string level
+string start_posture_source "measured"
+float64 transition_movement_cost
+uint32 samples_evaluated
 string kept_reason
 string[] set_based_tasks
 uint32[] set_based_activations

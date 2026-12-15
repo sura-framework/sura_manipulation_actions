@@ -37,6 +37,25 @@ std::vector<bool> armsOnlyMask(std::size_t joints)
   return mask;
 }
 
+bool validateFacingTransition(const moveit::core::RobotState & measured,
+  const trajectory_msgs::msg::JointTrajectory & joints,
+  const trajectory_msgs::msg::MultiDOFJointTrajectory & base,
+  const std::vector<std::string> & names, double tolerance, std::string & error)
+{
+  WholeBodyNominal transition;
+  if (!transition.init(joints, base, error) || joints.points.size() < 2 ||
+    joints.joint_names.size() != names.size() ||
+    !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()) ||
+    transition.frame() != measured.getRobotModel()->getModelFrame())
+  {error = "Controller returned an invalid posture transition"; return false;}
+  for (size_t i = 0; i < joints.joint_names.size(); ++i) {
+    if (std::abs(measured.getVariablePosition(joints.joint_names[i]) -
+        joints.points.front().positions[i]) > tolerance)
+    {error = "Posture transition does not start at the measured joints"; return false;}
+  }
+  return true;
+}
+
 std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
 {
   if (proposal.level.empty()) {return {};}
@@ -45,7 +64,9 @@ std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
               << ", baseline cost " << proposal.baseline_cost << ", minimum clearance "
               << proposal.minimum_clearance << " m, set-based active "
               << proposal.set_based_active_percent << "%, smooth activation "
-              << proposal.smooth_activation_seconds << " row-s";
+              << proposal.smooth_activation_seconds << " row-s"
+              << ", start " << proposal.start_posture_source << ", transition movement cost "
+              << proposal.transition_movement_cost << ", samples " << proposal.samples_evaluated;
   for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
     description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
   }
@@ -939,6 +960,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   if (!summary.preparation_id) {error = "Controller returned no posture ID"; return false;}
   if (summary.level == pending->proposal.level) {
     pending->proposal.preparation_id = summary.preparation_id;
+    pending->proposal.samples_evaluated = summary.samples_evaluated;
   }
   if (summary.level != "ip" || !std::isfinite(summary.cost) || !(summary.cost < pending->proposal.cost)) {
     error = summary.kept_reason.empty() ? "No lower-cost initial posture passed validation" : summary.kept_reason;
@@ -947,16 +969,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const auto & joints = result.transition_joints;
   auto names = pending->arm_a.joint_names;
   names.insert(names.end(), pending->arm_b.joint_names.begin(), pending->arm_b.joint_names.end());
-  WholeBodyNominal transition;
-  if (!transition.init(joints, result.transition_base, error) || joints.points.size() < 2 ||
-    joints.joint_names.size() != names.size() ||
-    !std::is_permutation(names.begin(), names.end(), joints.joint_names.begin()))
-  {error = "Controller returned an invalid posture transition"; return false;}
-  for (size_t i = 0; i < joints.joint_names.size(); ++i) {
-    if (std::abs(measured.getVariablePosition(joints.joint_names[i]) -
-        joints.points.front().positions[i]) > facing_start_joint_tolerance_)
-    {error = "Initial posture transition does not start at the measured joints"; return false;}
-  }
+  if (!validateFacingTransition(measured, joints, result.transition_base, names,
+      facing_start_joint_tolerance_, error)) {return false;}
   facing::Path hold_path;
   if (!hold_path.init(initial.facing_path, error)) {return false;}
   if (!pending->proposal.level.empty()) {pending->earlier_plans.push_back(*pending);}
@@ -981,11 +995,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   const auto & model = context_->model();
   auto start = scene->getCurrentState();
   const auto & geometric = pending->plan;
-  if (pending->transition_start) {
-    start.setVariablePositions(pending->transition_joints.joint_names,
-      pending->transition_joints.points.back().positions);
-    start.update();
-  }
   const auto remaining = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now());
   if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {
     error = remaining.count() <= 0.0 ? "Nominal planning budget exhausted" : "Nominal planning action unavailable";
@@ -1012,6 +1021,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
     result->proposal.level != "wt" || !std::isfinite(result->proposal.cost) ||
     !(result->proposal.cost < pending->proposal.cost))
   {
+    if (result && result->success) {pending->proposal.samples_evaluated = result->proposal.samples_evaluated;}
     error = result ? (result->success ? result->proposal.kept_reason : result->message) :
       "Controller returned no nominal result";
     if (error.empty()) {error = "No lower-cost nominal passed validation";}
@@ -1037,12 +1047,18 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   if (nominal_joints.size() != arm_joints.size() ||
     !std::is_permutation(arm_joints.begin(), arm_joints.end(), nominal_joints.begin()))
   {error = "Nominal trajectory must name every joint of both arms"; return false;}
-  if (pending->transition_start) {
-    const auto & first = result->nominal_joints.points.front().positions;
-    for (std::size_t i = 0; i < nominal_joints.size(); ++i) {
-      if (std::abs(start.getVariablePosition(nominal_joints[i]) - first[i]) > facing_start_joint_tolerance_) {
-        error = "Nominal trajectory does not start at the posture proposal"; return false;
-      }
+  const auto & transition_joints = result->transition_joints;
+  const bool moves_start = !transition_joints.points.empty();
+  if (moves_start) {
+    if (!validateFacingTransition(start, transition_joints, result->transition_base, arm_joints,
+        facing_start_joint_tolerance_, error)) {return false;}
+    start.setVariablePositions(transition_joints.joint_names, transition_joints.points.back().positions);
+    start.update();
+  }
+  const auto & first = result->nominal_joints.points.front().positions;
+  for (size_t i = 0; i < nominal_joints.size(); ++i) {
+    if (std::abs(start.getVariablePosition(nominal_joints[i]) - first[i]) > facing_start_joint_tolerance_) {
+      error = "Nominal trajectory does not start at the end of posture preparation"; return false;
     }
   }
   const auto & reference = result->facing_path.points.empty() ? goal.facing_path : result->facing_path;
@@ -1069,6 +1085,13 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   trajectory->setRobotTrajectoryMsg(start, plan.joint_trajectory);
   plan.trajectory = std::move(trajectory);
   if (!pending->proposal.level.empty()) {pending->earlier_plans.push_back(*pending);}
+  pending->transition_joints = transition_joints;
+  pending->transition_base = result->transition_base;
+  pending->transition_start.reset();
+  if (moves_start) {
+    pending->transition_start = std::make_shared<moveit::core::RobotState>(scene->getCurrentState());
+    pending->transition_hold = facing::referenceMessage(left_goal, right_goal, path, 0.0, 0.0);
+  }
   pending->optimized = true;
   pending->plan = std::move(plan);
   pending->nominal_base = result->nominal_base;

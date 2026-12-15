@@ -332,6 +332,15 @@ protected:
           handle->abort(result);
           return;
         }
+        const auto make_transition = [&](double delta) {
+            std::string error;
+            const Eigen::Vector2d start(left_position_.load(), right_position_.load());
+            const Eigen::Vector2d end = start.array() + delta;
+            EXPECT_TRUE(buildWholeBodyNominal({0.0, 0.25},
+              {BaseCoordinates::Zero(), BaseCoordinates::Zero()}, {start, end},
+              {"left_joint", "right_joint"}, "base",
+              result->transition_joints, result->transition_base, error)) << error;
+          };
         if (!goal->full_trajectory) {
           auto & proposal = result->proposal;
           proposal.preparation_id = 42;
@@ -348,15 +357,7 @@ protected:
             proposal.cost = proposal.baseline_cost;
             proposal.kept_reason = "No initial posture passed validation";
           }
-          if (posture_joint_delta_ != 0.0) {
-            std::string error;
-            const Eigen::Vector2d start(left_position_.load(), right_position_.load());
-            const Eigen::Vector2d end = start.array() + posture_joint_delta_;
-            EXPECT_TRUE(buildWholeBodyNominal({0.0, 0.25},
-              {BaseCoordinates::Zero(), BaseCoordinates::Zero()}, {start, end},
-              {"left_joint", "right_joint"}, "base",
-              result->transition_joints, result->transition_base, error)) << error;
-          }
+          if (posture_joint_delta_ != 0.0) {make_transition(posture_joint_delta_);}
           handle->succeed(result);
           return;
         }
@@ -376,14 +377,17 @@ protected:
         result->nominal_joints.joint_names = {"left_joint", "right_joint"};
         result->nominal_base.header.frame_id = "base";
         result->nominal_base.joint_names = {"floating_base"};
-        const double left = left_position_.load() + (goal->preparation_id ? posture_joint_delta_ : 0.0);
+        const double delta = nominal_posture_joint_delta_.value_or(goal->preparation_id ? posture_joint_delta_ : 0.0);
+        if (delta != 0.0) {make_transition(delta);}
+        if (nominal_posture_joint_delta_) {result->proposal.start_posture_source = "wt_free_start";}
+        const double left = left_position_.load() + delta;
         const double move = goal->facing_path.points.back().distance - goal->facing_path.points.front().distance;
         // The returned joint schedule is deliberately different from the geometric timing.
         const double duration = nominalDuration();
         for (int k = 0; k <= 4; ++k) {
           const double u = k / 4.0;
           trajectory_msgs::msg::JointTrajectoryPoint point;
-          point.positions = {left - move * u, right_position_.load() + posture_joint_delta_};
+          point.positions = {left - move * u, right_position_.load() + delta};
           point.velocities = {k == 0 || k == 4 ? 0.0 : -move / duration, 0.0};
           point.time_from_start = rclcpp::Duration::from_seconds(u * duration);
           result->nominal_joints.points.push_back(point);
@@ -663,6 +667,7 @@ protected:
   std::atomic_bool guard_ready_{true};
   std::atomic_int guard_references_{0};
   double posture_joint_delta_ = 0.0;
+  std::optional<double> nominal_posture_joint_delta_;
   bool posture_settled_ = false;
   std::atomic<double> posture_cost_{1.0}, nominal_cost_{0.0};
   std::atomic_bool reject_nominal_{false}, reject_posture_{false}, reject_transition_{false};
@@ -2129,8 +2134,9 @@ TEST_F(LegacyFacingActionServerTest, OptimizedFacingAcceptsTheCombinedFollower)
   ASSERT_TRUE(stopped && stopped->success);
 }
 
-TEST_F(InitialPostureActionServerTest, OptimizedFacingStartsAtThePostureProposal)
+TEST_F(InitialPostureActionServerTest, OptimizedFacingValidatesAndExecutesItsOwnStartTransition)
 {
+  nominal_posture_joint_delta_ = -0.02;
   auto request = initialPostureGoal(true);
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
@@ -2146,9 +2152,11 @@ TEST_F(InitialPostureActionServerTest, OptimizedFacingStartsAtThePostureProposal
   EXPECT_TRUE(prepared_[1].full_trajectory);
   EXPECT_EQ(prepared_[1].preparation_id, 42u);
   ASSERT_FALSE(finished.result->joint_trajectory.points.empty());
-  EXPECT_NEAR(finished.result->joint_trajectory.points.front().positions.front(), 0.34, 1e-8);
+  EXPECT_EQ(finished.result->proposal.start_posture_source, "wt_free_start");
+  EXPECT_NEAR(finished.result->joint_trajectory.points.front().positions.front(), 0.33, 1e-8);
   ASSERT_EQ(checked_.size(), 2u);
-  EXPECT_FALSE(checked_.back().transition_joints.points.empty());
+  ASSERT_FALSE(checked_.back().transition_joints.points.empty());
+  EXPECT_NEAR(checked_.back().transition_joints.points.back().positions.front(), 0.33, 1e-8);
   EXPECT_FALSE(checked_.front().facing_timing.empty());
   EXPECT_TRUE(checked_.back().facing_timing.empty());
   EXPECT_EQ(checked_.back().nominal_progress, finished.result->nominal_progress);

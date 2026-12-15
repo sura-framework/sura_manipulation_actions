@@ -412,6 +412,7 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
     pending.proposal = proposal;
   } else {
     if (pending.initial_posture.level == "ip") {pending.proposal = pending.initial_posture;}
+    pending.proposal.samples_evaluated = proposal.samples_evaluated;
     pending.proposal.kept_reason = proposal.kept_reason.empty() ?
       "No lower-cost posture or nominal passed validation" : proposal.kept_reason;
   }
