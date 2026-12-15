@@ -849,6 +849,10 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedRecheckedAndAp
       response->success = true;
       response->proposal.preparation_id = 71;
       response->proposal.level = "ip";
+      if (request.operation == request.APPLY) {
+        response->proposal.transition_motion_seconds = 0.15;
+        response->proposal.transition_settle_seconds = 0.025;
+      }
       handle->succeed(response);
     });
   backend_active_.store(true);
@@ -870,6 +874,9 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedRecheckedAndAp
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_EQ(finished.result->proposal.preparation_id, 71u);
+  EXPECT_GT(finished.result->proposal.pre_execution_stpik_seconds, 0.0);
+  EXPECT_DOUBLE_EQ(finished.result->proposal.transition_motion_seconds, 0.15);
+  EXPECT_DOUBLE_EQ(finished.result->proposal.transition_settle_seconds, 0.025);
   EXPECT_EQ(applies.load(), 1);
   EXPECT_EQ(rechecks.load(), 1);
   EXPECT_EQ(check_requests_.load(), 1);

@@ -126,7 +126,7 @@ private:
   void planGoal(const std::shared_ptr<PendingPlan> & pending);
   bool planInitialPosture(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-    const PlanningDeadline & deadline, std::string & error);
+    const PlanningDeadline & deadline, double budget_fraction, std::string & error);
   bool planOptimized(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
     const PlanningDeadline & deadline, std::string & error);

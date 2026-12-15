@@ -66,7 +66,10 @@ std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
               << proposal.set_based_active_percent << "%, smooth activation "
               << proposal.smooth_activation_seconds << " row-s"
               << ", start " << proposal.start_posture_source << ", transition movement cost "
-              << proposal.transition_movement_cost << ", samples " << proposal.samples_evaluated;
+              << proposal.transition_movement_cost << ", samples " << proposal.samples_evaluated
+              << ", ip wall seconds (sampling/refinement/validation) " << proposal.ip_sampling_seconds
+              << "/" << proposal.ip_refinement_seconds << "/" << proposal.ip_validation_seconds
+              << ", relaxed knot/task pairs " << proposal.relaxed_knot_indices.size();
   for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
     description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
   }
@@ -794,11 +797,9 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
         }
       }
       if (pending->optimize_initial_posture) {
-        const auto now = std::chrono::steady_clock::now();
-        const auto ip_deadline = wants_nominal ?
-          now + (deadline - now) * ip_budget_fraction_ : deadline;
+        const double budget_fraction = wants_nominal ? ip_budget_fraction_ : 1.0;
         if (!visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, posture_reason) ||
-          !planInitialPosture(pending, scene, ip_deadline, posture_reason))
+          !planInitialPosture(pending, scene, deadline, budget_fraction, posture_reason))
         {
           pending->proposal.kept_reason = pending->proposal.level.empty() ? posture_reason :
             "No lower-cost initial posture passed validation within the budget";
@@ -930,7 +931,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
 
 bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-  const PlanningDeadline & deadline, std::string & error)
+  const PlanningDeadline & deadline, double budget_fraction, std::string & error)
 {
   using PrepareAction = action::PrepareCartesianPosture;
   const auto canceled = [this, pending]() {
@@ -945,7 +946,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
     error = remaining.count() <= 0.0 ? "Initial posture budget exhausted" : "Initial posture action unavailable";
     return false;
   }
-  goal.budget = remaining.count();
+  // Let the controller enforce the ip slice and allow its reply to arrive afterwards.
+  goal.budget = remaining.count() * budget_fraction;
+  if (goal.budget <= 0.0) {error = "Initial posture budget exhausted"; return false;}
   goal.baseline_validation_id = pending->validation_id;
   goal.baseline_failed = !pending->proposal.baseline_feasible;
   feedback(pending->handle, 0.4F, "optimizing_initial_posture", "Screening facing postures");
@@ -958,9 +961,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const auto & result = *wrapped.result;
   const auto & summary = result.proposal;
   if (!summary.preparation_id) {error = "Controller returned no posture ID"; return false;}
+  copyIpSearchMetrics(summary, pending->proposal);
   if (summary.level == pending->proposal.level) {
     pending->proposal.preparation_id = summary.preparation_id;
-    pending->proposal.samples_evaluated = summary.samples_evaluated;
   }
   if (summary.level != "ip" || !std::isfinite(summary.cost) || !(summary.cost < pending->proposal.cost)) {
     error = summary.kept_reason.empty() ? "No lower-cost initial posture passed validation" : summary.kept_reason;
@@ -1021,7 +1024,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
     result->proposal.level != "wt" || !std::isfinite(result->proposal.cost) ||
     !(result->proposal.cost < pending->proposal.cost))
   {
-    if (result && result->success) {pending->proposal.samples_evaluated = result->proposal.samples_evaluated;}
     error = result ? (result->success ? result->proposal.kept_reason : result->message) :
       "Controller returned no nominal result";
     if (error.empty()) {error = "No lower-cost nominal passed validation";}
@@ -1049,6 +1051,10 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   {error = "Nominal trajectory must name every joint of both arms"; return false;}
   const auto & transition_joints = result->transition_joints;
   const bool moves_start = !transition_joints.points.empty();
+  if (pending->proposal.level == "ip" && (!moves_start || result->proposal.start_posture_source == "measured")) {
+    error = "Nominal lost the validated initial posture";
+    return false;
+  }
   if (moves_start) {
     if (!validateFacingTransition(start, transition_joints, result->transition_base, arm_joints,
         facing_start_joint_tolerance_, error)) {return false;}
@@ -1095,7 +1101,9 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   pending->optimized = true;
   pending->plan = std::move(plan);
   pending->nominal_base = result->nominal_base;
-  pending->proposal = result->proposal;
+  auto proposal = result->proposal;
+  if (pending->proposal.preparation_id) {copyIpSearchMetrics(pending->proposal, proposal);}
+  pending->proposal = std::move(proposal);
   feedback(pending->handle, 0.75F, "nominal_planned",
     "Whole facing trajectory (" + result->nominal_method + ", cost " + std::to_string(result->nominal_cost) +
     ", " + std::to_string(pending->plan.joint_trajectory.points.size()) + " knots over " +
@@ -1635,6 +1643,7 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
       return stopped_.load() || !execution_active_.load() ||
         pending->handle->is_canceling() || !pending->handle->is_active();
     };
+  double recheck_seconds = 0.0;
   while (!canceled()) {
     const auto & plan = pending->plan;
     const bool refined = pending->transition_start || pending->optimized;
@@ -1646,13 +1655,16 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
     if (valid && refined) {valid = validatePending(*pending, plan, error);}
     if (valid && pending->use_stpik) {
       feedback(pending->handle, 0.8F, "stpik_check", "Checking the selected plan before motion");
+      const auto recheck_start = std::chrono::steady_clock::now();
       bool stale = false;
       const auto token = !refined ? pending->validation_id : 0;
       valid = token && checkFacingStpik(pending, plan, error, std::nullopt, true, token, &stale);
       if (!token || stale) {
         valid = checkFacingStpik(pending, plan, error);
       }
+      recheck_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - recheck_start).count();
     }
+    pending->proposal.pre_execution_stpik_seconds = recheck_seconds;
     if (valid && !canceled()) {
       pending->views = visualization_->publish(plan, pending->arm_a, pending->arm_b, pending->simulated_views);
       const bool success = streamFacing(pending, plan, error);
@@ -1665,6 +1677,7 @@ void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
     pending->optimized = pending->proposal.level == "wt";
     pending->use_predictive_local_planner &= pending->optimized;
     pending->validation_id = 0;
+    pending->proposal.pre_execution_stpik_seconds = recheck_seconds;
     pending->proposal.kept_reason = "Selected at preflight from the validated plans";
   }
   finish(pending, false, canceled() ? "Facing execution canceled" : error);
@@ -1736,6 +1749,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
   const auto activation = armsOnlyMask(joints.joint_names.size());
   const Eigen::Map<const facing::Vector6> path_tolerance(facing_path_tolerance_.data());
   bool streamed = false, settled = false;
+  const auto wall_start = std::chrono::steady_clock::now();
+  std::optional<std::chrono::steady_clock::time_point> settle_start;
   try {
     feedback(pending->handle, 0.8F, "transitioning_nominal", "Following the null-space posture path");
     const auto start = now();
@@ -1757,6 +1772,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
       {error = "Pointing or distance departed from the transition reference"; break;}
       if (!nominal.reference(elapsed, stamp, reference, error, sample)) {break;}
       const bool at_end = elapsed >= nominal.duration();
+      if (at_end && !settle_start) {settle_start = std::chrono::steady_clock::now();}
       double deviation = 0.0;
       for (size_t i = 0; i < positions.size(); ++i) {
         deviation = std::max(deviation, std::abs(positions[i] - reference.positions[i]));
@@ -1775,6 +1791,12 @@ bool PlanBimanualCartesianTrajectoryActionServer::transitionFacing(
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   } catch (const std::exception & exception) {error = exception.what();}
+  const auto wall_end = std::chrono::steady_clock::now();
+  pending->proposal.transition_motion_seconds =
+    std::chrono::duration<double>(settle_start.value_or(wall_end) - wall_start).count();
+  if (settle_start) {
+    pending->proposal.transition_settle_seconds = std::chrono::duration<double>(wall_end - *settle_start).count();
+  }
   if (streamed) {
     reference.activation.assign(activation.size(), false);
     reference.header.stamp = hold.header.stamp = now();

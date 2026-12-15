@@ -376,6 +376,10 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
   if (!controllerRequest<PrepareAction>(endpoint.preparer, goal, deadline, canceled, wrapped, error)) {return false;}
   if (preflight_rejected && wrapped.result) {*preflight_rejected = wrapped.result->preflight_rejected;}
+  if (operation == PrepareAction::Goal::APPLY && wrapped.result) {
+    pending.proposal.transition_motion_seconds = wrapped.result->proposal.transition_motion_seconds;
+    pending.proposal.transition_settle_seconds = wrapped.result->proposal.transition_settle_seconds;
+  }
   if (wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result || !wrapped.result->success ||
       !wrapped.result->proposal.preparation_id) {
     error = wrapped.result ? wrapped.result->message : "Missing posture result"; return false;
@@ -412,7 +416,7 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
     pending.proposal = proposal;
   } else {
     if (pending.initial_posture.level == "ip") {pending.proposal = pending.initial_posture;}
-    pending.proposal.samples_evaluated = proposal.samples_evaluated;
+    copyIpSearchMetrics(proposal, pending.proposal);
     pending.proposal.kept_reason = proposal.kept_reason.empty() ?
       "No lower-cost posture or nominal passed validation" : proposal.kept_reason;
   }
@@ -598,6 +602,14 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
       endpoint.feedforward->publish(zero);
     };
   try {
+    double recheck_seconds = 0.0;
+    const auto measure_recheck = [&](const auto & check) {
+        const auto start = std::chrono::steady_clock::now();
+        const bool passed = check();
+        recheck_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        pending->proposal.pre_execution_stpik_seconds = recheck_seconds;
+        return passed;
+      };
     const auto select_earlier_plan = [&] {
         if (pending->wants_nominal && pending->initial_posture.level == "ip") {
           pending->proposal = pending->initial_posture;
@@ -607,6 +619,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
           return false;
         }
         pending->proposal.kept_reason = "Selected at preflight from the validated plans";
+        pending->proposal.pre_execution_stpik_seconds = recheck_seconds;
         pending->wants_nominal = false;
         pending->use_predictive_local_planner = false;
         pending->nominal = {};
@@ -634,7 +647,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
       const auto deadline = [&] {
           return std::chrono::steady_clock::now() + std::chrono::duration<double>(stpik_timeout_);
         };
-      if (preparePosture(*pending, PrepareAction::Goal::RECHECK, deadline(), error)) {
+      if (measure_recheck([&] {return preparePosture(*pending, PrepareAction::Goal::RECHECK, deadline(), error);})) {
         bool preflight_rejected = false;
         if (preparePosture(*pending, PrepareAction::Goal::APPLY, deadline(), error, &preflight_rejected)) {
           prepared = true;
@@ -651,7 +664,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
       uint64_t validation_id = 0;
       bool retryable = false;
       feedback(pending->handle, 0.8F, "stpik_check", "Validating the trajectory with isolated Task Priority simulation");
-      if (!checkPoseTrajectory(*pending, validation_id, retryable, error)) {
+      if (!measure_recheck([&] {return checkPoseTrajectory(*pending, validation_id, retryable, error);})) {
         if (canceled()) {finish(pending, false, "Pose execution canceled during STPIK");}
         else if (retryable) {retain(pending, error + "; plan retained; retry execution");}
         else {finish(pending, false, error);}
@@ -664,7 +677,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         return;
       }
       if (!validatePosePending(*pending, error)) {finish(pending, false, error); return;}
-      if (!checkPoseTrajectory(*pending, validation_id, retryable, error)) {
+      if (!measure_recheck([&] {return checkPoseTrajectory(*pending, validation_id, retryable, error);})) {
         if (canceled()) {finish(pending, false, "Pose execution canceled during STPIK revalidation");}
         else if (retryable) {retain(pending, error + "; plan retained; retry execution");}
         else {finish(pending, false, error);}

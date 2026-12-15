@@ -10,6 +10,17 @@ string level
 string start_posture_source "measured"
 float64 transition_movement_cost
 uint32 samples_evaluated
+uint32 ip_candidates_validated
+float64 ip_sampling_seconds
+float64 ip_refinement_seconds
+float64 ip_validation_seconds
+# Parallel arrays. Knot indices are zero-based in the returned nominal.
+uint32[] relaxed_knot_indices
+string[] relaxed_task_ids
+# Wall time across pre-execution STPIK checks, motion and settling.
+float64 pre_execution_stpik_seconds
+float64 transition_motion_seconds
+float64 transition_settle_seconds
 string kept_reason
 string[] set_based_tasks
 uint32[] set_based_activations

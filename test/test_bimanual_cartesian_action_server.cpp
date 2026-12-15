@@ -133,6 +133,7 @@ protected:
       rclcpp::Parameter("visualization.fixed_frame", "base"),
       rclcpp::Parameter("relative_reference_frame", "base"),
       rclcpp::Parameter("planning.default_planning_time", 3.0),
+      rclcpp::Parameter("planning.budget", planningBudget()),
       rclcpp::Parameter("planning.optimize_trajectory", false),
       rclcpp::Parameter("facing.transition_joint_tolerance", 0.002),
       rclcpp::Parameter("facing.transition_timeout", 0.6),
@@ -357,8 +358,16 @@ protected:
             proposal.cost = proposal.baseline_cost;
             proposal.kept_reason = "No initial posture passed validation";
           }
-          if (posture_joint_delta_ != 0.0) {make_transition(posture_joint_delta_);}
-          handle->succeed(result);
+          if (posture_joint_delta_ != 0.0) {
+            proposal.start_posture_source = "ip_sampled";
+            proposal.samples_evaluated = 35;
+            make_transition(posture_joint_delta_);
+          }
+          if (delay_initial_posture_result_) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(goal->budget) + std::chrono::milliseconds(80));
+          }
+          if (handle->is_canceling()) {handle->canceled(result);}
+          else {handle->succeed(result);}
           return;
         }
         result->proposal.preparation_id = goal->preparation_id;
@@ -380,6 +389,7 @@ protected:
         const double delta = nominal_posture_joint_delta_.value_or(goal->preparation_id ? posture_joint_delta_ : 0.0);
         if (delta != 0.0) {make_transition(delta);}
         if (nominal_posture_joint_delta_) {result->proposal.start_posture_source = "wt_free_start";}
+        else if (delta != 0.0) {result->proposal.start_posture_source = "ip_sampled";}
         const double left = left_position_.load() + delta;
         const double move = goal->facing_path.points.back().distance - goal->facing_path.points.front().distance;
         // The returned joint schedule is deliberately different from the geometric timing.
@@ -626,6 +636,8 @@ protected:
     return response.get();
   }
 
+  virtual double planningBudget() const {return 30.0;}
+
   std::string suffix_, ns_, server_name_;
   std::vector<std::string> checkedFacingIds() const
   {
@@ -668,6 +680,7 @@ protected:
   std::atomic_int guard_references_{0};
   double posture_joint_delta_ = 0.0;
   std::optional<double> nominal_posture_joint_delta_;
+  std::atomic_bool delay_initial_posture_result_{false};
   bool posture_settled_ = false;
   std::atomic<double> posture_cost_{1.0}, nominal_cost_{0.0};
   std::atomic_bool reject_nominal_{false}, reject_posture_{false}, reject_transition_{false};
@@ -2162,6 +2175,34 @@ TEST_F(InitialPostureActionServerTest, OptimizedFacingValidatesAndExecutesItsOwn
   EXPECT_EQ(checked_.back().nominal_progress, finished.result->nominal_progress);
   EXPECT_EQ(transition_events_, (std::vector<std::string>{"transition", "facing"}));
   EXPECT_TRUE(followers_enabled_);
+}
+
+class LateInitialPostureActionServerTest : public InitialPostureActionServerTest
+{
+protected:
+  double planningBudget() const override {return 4.0;}
+};
+
+TEST_F(LateInitialPostureActionServerTest, WholeTrajectoryInheritsIpAfterItsComputeSlice)
+{
+  delay_initial_posture_result_ = true;
+  auto request = initialPostureGoal(true);
+  request.optimize_trajectory_nominal = true;
+  auto handle = sendGoal(request);
+  ASSERT_TRUE(handle);
+  auto result = client_->async_get_result(handle);
+  ASSERT_EQ(result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+  const auto finished = result.get().result;
+  ASSERT_TRUE(finished && finished->success) << (finished ? finished->message : "");
+  EXPECT_EQ(finished->proposal.level, "wt");
+  EXPECT_LE(finished->proposal.cost, posture_cost_.load());
+  EXPECT_EQ(finished->proposal.start_posture_source, "ip_sampled");
+  EXPECT_EQ(finished->proposal.samples_evaluated, 35u);
+  EXPECT_GT(finished->proposal.pre_execution_stpik_seconds, 0.0);
+  EXPECT_GT(finished->proposal.transition_motion_seconds, 0.0);
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  ASSERT_EQ(prepared_.size(), 2u);
+  EXPECT_EQ(prepared_[1].preparation_id, 42u);
 }
 
 TEST_F(CartesianActionServerTest, NominalBudgetExhaustionKeepsTheValidatedFacingPlan)

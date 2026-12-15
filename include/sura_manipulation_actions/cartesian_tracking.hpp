@@ -19,6 +19,16 @@ void copyStpikMetrics(const Report & report, Summary & summary)
   summary.task_costs = report.task_costs;
 }
 
+template<class Summary>
+void copyIpSearchMetrics(const Summary & from, Summary & to)
+{
+  to.samples_evaluated = from.samples_evaluated;
+  to.ip_candidates_validated = from.ip_candidates_validated;
+  to.ip_sampling_seconds = from.ip_sampling_seconds;
+  to.ip_refinement_seconds = from.ip_refinement_seconds;
+  to.ip_validation_seconds = from.ip_validation_seconds;
+}
+
 // Task activation selects world-frame axes. Project there before expressing
 // the error in the (possibly rotated) tolerance frame.
 inline Eigen::Matrix<double, 6, 1> cartesianTrackingError(
