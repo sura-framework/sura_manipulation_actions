@@ -14,6 +14,14 @@ uint32 ip_candidates_validated
 float64 ip_sampling_seconds
 float64 ip_refinement_seconds
 float64 ip_validation_seconds
+# wt comparison over the set-based tasks included in the preventive SQP.
+string[] prevention_task_ids
+float64 prevention_before
+float64 prevention_after
+float64 planned_stage1_activation
+float64 incumbent_stage1_activation
+float64 activation_tie_tolerance 0.01
+string nominal_selection_reason
 # Parallel arrays. Knot indices are zero-based in the returned nominal.
 uint32[] relaxed_knot_indices
 string[] relaxed_task_ids

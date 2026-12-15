@@ -2223,7 +2223,7 @@ TEST_F(CartesianActionServerTest, NominalBudgetExhaustionKeepsTheValidatedFacing
   EXPECT_EQ(response->proposal.level, "stpik");
   EXPECT_EQ(response->proposal.kept_reason,
     "No lower-cost initial posture passed validation within the budget | "
-    "No lower-cost nominal passed validation within the budget");
+    "No validated nominal improved the activation and cost comparison");
   EXPECT_EQ(response->proposal.cost, response->proposal.baseline_cost);
   EXPECT_TRUE(response->joint_trajectory.points.empty());
 }

@@ -73,6 +73,10 @@ std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
   for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
     description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
   }
+  if (!proposal.nominal_selection_reason.empty()) {
+    description << ", stage-1 activation " << proposal.incumbent_stage1_activation << " -> "
+                << proposal.planned_stage1_activation << " row-s, " << proposal.nominal_selection_reason;
+  }
   if (!proposal.kept_reason.empty()) {description << ", kept: " << proposal.kept_reason;}
   return description.str();
 }
@@ -811,7 +815,7 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
           auto & reason = pending->proposal.kept_reason;
           if (!reason.empty()) {reason += " | ";}
           reason += pending->proposal.level.empty() ? nominal_reason :
-            "No lower-cost nominal passed validation within the budget";
+            "No validated nominal improved the activation and cost comparison";
         }
       }
       if (pending->proposal.level.empty()) {
@@ -1021,12 +1025,14 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   }
   const auto & result = wrapped.result;
   if (!result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !result->success ||
-    result->proposal.level != "wt" || !std::isfinite(result->proposal.cost) ||
-    !(result->proposal.cost < pending->proposal.cost))
+    result->proposal.level != "wt" || !nominalImproves(result->proposal, pending->proposal))
   {
+    if (result && result->success && result->proposal.level != "wt") {
+      copyNominalMetrics(result->proposal, pending->proposal);
+    }
     error = result ? (result->success ? result->proposal.kept_reason : result->message) :
       "Controller returned no nominal result";
-    if (error.empty()) {error = "No lower-cost nominal passed validation";}
+    if (error.empty()) {error = "No validated nominal improved the activation and cost comparison";}
     return false;
   }
   WholeBodyNominal check;

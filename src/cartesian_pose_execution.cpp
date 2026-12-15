@@ -389,11 +389,9 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
     std::isfinite(wrapped.result->initial_posture.cost) && wrapped.result->initial_posture.cost < pending.baseline.cost)
   {pending.initial_posture = wrapped.result->initial_posture;}
   const auto & proposal = wrapped.result->proposal;
-  const double incumbent_cost = pending.initial_posture.level == "ip" ?
-    pending.initial_posture.cost : pending.baseline.cost;
-  const bool improved = std::isfinite(proposal.cost) && proposal.cost < incumbent_cost;
+  const auto & incumbent = pending.initial_posture.level == "ip" ? pending.initial_posture : pending.baseline;
   WholeBodyNominal nominal;
-  const bool whole_trajectory = proposal.level == "wt" && improved &&
+  const bool whole_trajectory = proposal.level == "wt" && nominalImproves(proposal, incumbent) &&
     nominal.init(wrapped.result->nominal_joints, wrapped.result->nominal_base, error) &&
     nominal.frame() == reference_frame_;
   pending.wants_nominal = whole_trajectory;
@@ -411,12 +409,13 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
       " knots over " + std::to_string(pending.nominal.duration()) + " s)", &wrapped.result->proposal);
   }
   if (whole_trajectory || (proposal.level == "ip" && std::isfinite(proposal.cost) &&
-      proposal.cost <= incumbent_cost && proposal.cost < pending.baseline.cost))
+      proposal.cost <= incumbent.cost && proposal.cost < pending.baseline.cost))
   {
     pending.proposal = proposal;
   } else {
     if (pending.initial_posture.level == "ip") {pending.proposal = pending.initial_posture;}
     copyIpSearchMetrics(proposal, pending.proposal);
+    if (proposal.level != "wt") {copyNominalMetrics(proposal, pending.proposal);}
     pending.proposal.kept_reason = proposal.kept_reason.empty() ?
       "No lower-cost posture or nominal passed validation" : proposal.kept_reason;
   }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <Eigen/Geometry>
+#include <algorithm>
+#include <cmath>
 
 namespace sura_manipulation_actions
 {
@@ -27,6 +29,55 @@ void copyIpSearchMetrics(const Summary & from, Summary & to)
   to.ip_sampling_seconds = from.ip_sampling_seconds;
   to.ip_refinement_seconds = from.ip_refinement_seconds;
   to.ip_validation_seconds = from.ip_validation_seconds;
+}
+
+// A positive result indicates why the candidate wins the nominal comparison.
+enum class NominalPreference {Keep, Activation, Cost};
+inline NominalPreference preferNominal(
+  double activation, double cost, double incumbent_activation,
+  double incumbent_cost, double activation_tolerance)
+{
+  if (!std::isfinite(cost) || !std::isfinite(activation)) {return NominalPreference::Keep;}
+  if (!std::isfinite(incumbent_cost) || activation < incumbent_activation - activation_tolerance) {
+    return NominalPreference::Activation;
+  }
+  if (activation <= incumbent_activation + activation_tolerance && cost < incumbent_cost) {
+    return NominalPreference::Cost;
+  }
+  return NominalPreference::Keep;
+}
+
+template<class Costs, class Ids>
+double stage1Activation(const Costs & costs, const Ids & ids)
+{
+  double seconds = 0.0;
+  for (const auto & task : costs) {
+    if (std::find(ids.begin(), ids.end(), task.task_id) != ids.end()) {
+      seconds += task.smooth_activation_seconds;
+    }
+  }
+  return seconds;
+}
+
+template<class Summary>
+bool nominalImproves(const Summary & proposal, const Summary & incumbent)
+{
+  return preferNominal(
+    stage1Activation(proposal.task_costs, proposal.prevention_task_ids),
+    proposal.cost, stage1Activation(incumbent.task_costs, proposal.prevention_task_ids),
+    incumbent.cost, proposal.activation_tie_tolerance) != NominalPreference::Keep;
+}
+
+template<class Summary>
+void copyNominalMetrics(const Summary & from, Summary & to)
+{
+  to.prevention_task_ids = from.prevention_task_ids;
+  to.prevention_before = from.prevention_before;
+  to.prevention_after = from.prevention_after;
+  to.planned_stage1_activation = from.planned_stage1_activation;
+  to.incumbent_stage1_activation = from.incumbent_stage1_activation;
+  to.activation_tie_tolerance = from.activation_tie_tolerance;
+  to.nominal_selection_reason = from.nominal_selection_reason;
 }
 
 // Task activation selects world-frame axes. Project there before expressing
