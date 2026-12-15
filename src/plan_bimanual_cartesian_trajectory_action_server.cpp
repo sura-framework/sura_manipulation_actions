@@ -1587,6 +1587,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
         pending->proposal.level = "stpik";
         pending->proposal.baseline_feasible = true;
         pending->proposal.baseline_cost = report.cost;
+        pending->proposal.incumbent_task_costs = report.task_costs;
       }
       pending->simulated_views.arm_a_path = report.left_path;
       pending->simulated_views.arm_b_path = report.right_path;

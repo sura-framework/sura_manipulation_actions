@@ -459,6 +459,7 @@ bool PlanCartesianTrajectoryActionServer::checkPoseTrajectory(
       pending.proposal.level = "stpik";
       pending.proposal.baseline_feasible = true;
       pending.proposal.baseline_cost = report.cost;
+      pending.proposal.incumbent_task_costs = report.task_costs;
     }
     validation_id = report.validation_id;
     return true;

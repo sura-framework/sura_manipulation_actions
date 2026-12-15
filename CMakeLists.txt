@@ -47,6 +47,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/LocalPredictionVisualization.msg"
   "action/CheckCartesianTrajectory.action"
   "msg/RobotConfiguration.msg"
+  "msg/PostureTaskCost.msg"
   "msg/PosturePreparationSummary.msg"
   "action/PrepareCartesianPosture.action"
   "msg/BaseMotionLimits.msg"

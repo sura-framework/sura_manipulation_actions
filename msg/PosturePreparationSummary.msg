@@ -13,3 +13,6 @@ uint32[] set_based_activations
 float64 set_based_active_percent
 # Integral of the smooth activation indicators, in row-seconds.
 float64 smooth_activation_seconds
+# Validated plan used for the last accepted refinement's cost comparison.
+PostureTaskCost[] incumbent_task_costs
+PostureTaskCost[] task_costs
