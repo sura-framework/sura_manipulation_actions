@@ -68,14 +68,21 @@ std::string postureSummaryText(const msg::PosturePreparationSummary & proposal)
               << ", start " << proposal.start_posture_source << ", transition movement cost "
               << proposal.transition_movement_cost << ", samples " << proposal.samples_evaluated
               << ", ip wall seconds (sampling/refinement/validation) " << proposal.ip_sampling_seconds
-              << "/" << proposal.ip_refinement_seconds << "/" << proposal.ip_validation_seconds
-              << ", relaxed knot/task pairs " << proposal.relaxed_knot_indices.size();
+              << "/" << proposal.ip_refinement_seconds << "/" << proposal.ip_validation_seconds;
   for (size_t i = 0; i < std::min(proposal.set_based_tasks.size(), proposal.set_based_activations.size()); ++i) {
     description << ", " << proposal.set_based_tasks[i] << " activations " << proposal.set_based_activations[i];
   }
   if (!proposal.nominal_selection_reason.empty()) {
-    description << ", stage-1 activation " << proposal.incumbent_stage1_activation << " -> "
+    description << ", wt wall seconds (seeds/SQP/validation) " << proposal.nominal_seed_seconds
+                << "/" << proposal.nominal_sqp_seconds << "/" << proposal.nominal_validation_seconds
+                << ", prevention " << proposal.prevention_before << " -> " << proposal.prevention_after
+                << ", stage-1 activation " << proposal.incumbent_stage1_activation << " -> "
                 << proposal.planned_stage1_activation << " row-s, " << proposal.nominal_selection_reason;
+  }
+  if (!proposal.nominal_seed.empty()) {
+    description << ", seed " << proposal.nominal_seed << ", relaxation step "
+                << proposal.nominal_relaxation_step << ", path band fraction "
+                << proposal.nominal_path_band_fraction << ", hold band " << proposal.nominal_hold_band;
   }
   if (!proposal.kept_reason.empty()) {description << ", kept: " << proposal.kept_reason;}
   return description.str();
@@ -1018,7 +1025,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   goal.baseline_failed = !pending->proposal.baseline_feasible;
   goal.nominal_activation = armsOnlyMask(
     pending->arm_a.joint_names.size() + pending->arm_b.joint_names.size());
-  feedback(pending->handle, 0.6F, "optimizing_nominal", "Refining the STPIK rollout");
+  feedback(pending->handle, 0.6F, "optimizing_nominal", "Optimizing a whole-body nominal by direct transcription");
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
   if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error)) {
     return false;

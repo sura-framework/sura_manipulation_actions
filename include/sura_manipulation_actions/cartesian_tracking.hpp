@@ -78,6 +78,13 @@ void copyNominalMetrics(const Summary & from, Summary & to)
   to.incumbent_stage1_activation = from.incumbent_stage1_activation;
   to.activation_tie_tolerance = from.activation_tie_tolerance;
   to.nominal_selection_reason = from.nominal_selection_reason;
+  to.nominal_seed = from.nominal_seed;
+  to.nominal_relaxation_step = from.nominal_relaxation_step;
+  to.nominal_path_band_fraction = from.nominal_path_band_fraction;
+  to.nominal_hold_band = from.nominal_hold_band;
+  to.nominal_seed_seconds = from.nominal_seed_seconds;
+  to.nominal_sqp_seconds = from.nominal_sqp_seconds;
+  to.nominal_validation_seconds = from.nominal_validation_seconds;
 }
 
 // Task activation selects world-frame axes. Project there before expressing

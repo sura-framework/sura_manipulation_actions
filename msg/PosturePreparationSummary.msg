@@ -22,9 +22,14 @@ float64 planned_stage1_activation
 float64 incumbent_stage1_activation
 float64 activation_tie_tolerance 0.01
 string nominal_selection_reason
-# Parallel arrays. Knot indices are zero-based in the returned nominal.
-uint32[] relaxed_knot_indices
-string[] relaxed_task_ids
+string nominal_seed
+# Zero is the configured band, positive numbers are whole-trajectory relaxations.
+int32 nominal_relaxation_step -1
+float64 nominal_path_band_fraction
+float64 nominal_hold_band
+float64 nominal_seed_seconds
+float64 nominal_sqp_seconds
+float64 nominal_validation_seconds
 # Wall time across pre-execution STPIK checks, motion and settling.
 float64 pre_execution_stpik_seconds
 float64 transition_motion_seconds
