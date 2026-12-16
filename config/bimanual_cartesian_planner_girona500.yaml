@@ -126,8 +126,8 @@
     # Reserve above the controller activation thresholds [m for clearance, joint units for limits].
     planning.tp_activation_buffer: 0.005
     # Arms-only initial posture search (separate from whole-trajectory optimization).
-    planning.budget: 30.0  # total planning wall time per goal [s]
-    planning.ip_fraction: 0.5  # share of remaining time for IP when WT is requested
+    planning.budget: 30.0  # geometric validation and IP wall time per goal [s], in both IP and WT modes
+    planning.wt_budget: 30.0  # additional wall seconds for WT after IP
     # Check this many feasible candidates in cost order before publishing.
     # Total time for the candidate STPIK checks [s].
     # Goal tolerance_ramp: pointing and roll tolerances are multiplied by up to 1 + 99 * ramp

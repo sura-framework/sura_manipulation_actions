@@ -139,10 +139,10 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
   if (!local_planner_.load(*this, error)) {return false;}
   stpik_timeout_ = parameter<double>(*this, "pose.stpik_timeout", 35.0);
   planning_budget_ = parameter<double>(*this, "planning.budget", 30.0);
-  ip_budget_fraction_ = parameter<double>(*this, "planning.ip_fraction", 0.5);
+  nominal_budget_ = parameter<double>(*this, "planning.wt_budget", 30.0);
   if (!std::isfinite(planning_budget_) || planning_budget_ <= 0.0 ||
-    !std::isfinite(ip_budget_fraction_) || ip_budget_fraction_ <= 0.0 || ip_budget_fraction_ >= 1.0)
-  {error = "Invalid Cartesian planning budget or IP fraction"; return false;}
+    !std::isfinite(nominal_budget_) || nominal_budget_ < 0.0 || !std::isfinite(planning_budget_ + nominal_budget_))
+  {error = "Invalid Cartesian or WT planning budget"; return false;}
   pose_offset_max_age_ = parameter<double>(*this, "pose.offset_max_age", 0.5);
   const std::vector<double> positive{local_planner_.period, pose_offset_max_age_, planning_time_, cartesian_step_, state_timeout_, state_max_age_,
     start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_,

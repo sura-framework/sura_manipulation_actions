@@ -234,16 +234,16 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     }
   }
   planning_budget_ = parameter<double>(*this, "planning.budget", 30.0);
-  ip_budget_fraction_ = parameter<double>(*this, "planning.ip_fraction", 0.5);
+  nominal_budget_ = parameter<double>(*this, "planning.wt_budget", 30.0);
   transition_joint_tolerance_ = parameter<double>(*this, "facing.transition_joint_tolerance", 0.02);
   transition_timeout_ = parameter<double>(*this, "facing.transition_timeout", 20.0);
   const double max_budget = std::chrono::duration<double>(
     std::chrono::steady_clock::duration::max() / 2).count();
   if (!std::isfinite(planning_budget_) || planning_budget_ <= 0.0 || planning_budget_ >= max_budget ||
-    !std::isfinite(ip_budget_fraction_) || ip_budget_fraction_ <= 0.0 || ip_budget_fraction_ >= 1.0 || !std::isfinite(transition_joint_tolerance_) ||
+    !std::isfinite(nominal_budget_) || nominal_budget_ < 0.0 || !std::isfinite(planning_budget_ + nominal_budget_) || !std::isfinite(transition_joint_tolerance_) ||
     transition_joint_tolerance_ <= 0.0 || !std::isfinite(transition_timeout_) ||
     transition_timeout_ <= 0.0 || transition_timeout_ >= max_budget)
-  {error = "Invalid Cartesian planning budget, IP fraction or facing transition settings"; return false;}
+  {error = "Invalid Cartesian or WT planning budget or facing transition settings"; return false;}
   auto & ramp = p.facing_ramp;
   ramp.near_distance = parameter<double>(*this, "planning.facing_ramp_near_distance", 0.03);
   ramp.far_distance = parameter<double>(*this, "planning.facing_ramp_far_distance", 0.3);
@@ -799,6 +799,8 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     if (geometric && pending->use_stpik) {
       feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric facing trajectory");
       const bool wants_nominal = pending->optimized;
+      const auto refinement_deadline = deadline +
+        std::chrono::duration<double>(wants_nominal ? nominal_budget_ : 0.0);
       pending->optimized = false;
       std::string baseline_error, posture_reason;
       if (!checkFacingStpik(pending, pending->plan, baseline_error, deadline, true)) {
@@ -808,9 +810,8 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
         }
       }
       if (pending->optimize_initial_posture) {
-        const double budget_fraction = wants_nominal ? ip_budget_fraction_ : 1.0;
         if (!visualization_->modelTransform(context_->model()->getModelFrame(), pending->fixed_from_model, posture_reason) ||
-          !planInitialPosture(pending, scene, deadline, budget_fraction, posture_reason))
+          !planInitialPosture(pending, scene, deadline, refinement_deadline, posture_reason))
         {
           pending->proposal.kept_reason = pending->proposal.level.empty() ? posture_reason :
             "No lower-cost initial posture passed validation within the budget";
@@ -818,7 +819,7 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
       }
       if (wants_nominal && !canceled()) {
         std::string nominal_reason;
-        if (!planOptimized(pending, scene, deadline, nominal_reason)) {
+        if (!planOptimized(pending, scene, refinement_deadline, nominal_reason)) {
           auto & reason = pending->proposal.kept_reason;
           if (!reason.empty()) {reason += " | ";}
           reason += pending->proposal.level.empty() ? nominal_reason :
@@ -942,7 +943,8 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
 
 bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-  const PlanningDeadline & deadline, double budget_fraction, std::string & error)
+  const PlanningDeadline & compute_deadline, const PlanningDeadline & reply_deadline,
+  std::string & error)
 {
   using PrepareAction = action::PrepareCartesianPosture;
   const auto canceled = [this, pending]() {
@@ -952,19 +954,20 @@ bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
   const auto & initial = pending->plan;
   PrepareAction::Goal goal;
   facing::copyCheckSettings(facingCheckGoal(*pending, initial, true), goal);
-  const auto remaining = std::chrono::duration<double>(deadline - std::chrono::steady_clock::now());
+  const auto remaining = std::chrono::duration<double>(compute_deadline - std::chrono::steady_clock::now());
   if (remaining.count() <= 0.0 || !facing_.preparer->action_server_is_ready()) {
     error = remaining.count() <= 0.0 ? "Initial posture budget exhausted" : "Initial posture action unavailable";
     return false;
   }
-  // Let the controller enforce the ip slice and allow its reply to arrive afterwards.
-  goal.budget = remaining.count() * budget_fraction;
-  if (goal.budget <= 0.0) {error = "Initial posture budget exhausted"; return false;}
+  goal.budget = remaining.count();
   goal.baseline_validation_id = pending->validation_id;
   goal.baseline_failed = !pending->proposal.baseline_feasible;
   feedback(pending->handle, 0.4F, "optimizing_initial_posture", "Screening facing postures");
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
-  if (!controllerRequest<PrepareAction>(facing_.preparer, goal, deadline, canceled, wrapped, error)) {return false;}
+  // A reply delivered after the IP compute window can still seed WT.
+  if (!controllerRequest<PrepareAction>(facing_.preparer, goal, reply_deadline, canceled, wrapped, error)) {
+    return false;
+  }
   if (!wrapped.result || wrapped.code != rclcpp_action::ResultCode::SUCCEEDED || !wrapped.result->success) {
     error = wrapped.result ? wrapped.result->message : "Controller returned no posture result";
     return false;
@@ -1018,8 +1021,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
   facing::copyCheckSettings(facingCheckGoal(*pending, geometric, true), goal);
   goal.operation = PrepareAction::Goal::PLAN;
   goal.full_trajectory = true;
-  goal.budget = remaining.count();
-  goal.initial_posture_fraction = 0.0;
+  goal.nominal_budget = remaining.count();
   goal.preparation_id = pending->proposal.preparation_id;
   goal.baseline_validation_id = pending->validation_id;
   goal.baseline_failed = !pending->proposal.baseline_feasible;

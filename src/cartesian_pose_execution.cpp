@@ -372,9 +372,10 @@ bool PlanCartesianTrajectoryActionServer::preparePosture(PendingPlan & pending, 
   goal.full_trajectory = pending.wants_nominal;
   goal.budget = std::max(0.0, std::chrono::duration<double>(
     deadline - std::chrono::steady_clock::now()).count());
-  goal.initial_posture_fraction = ip_budget_fraction_;
+  if (planning && goal.full_trajectory) {goal.nominal_budget = nominal_budget_;}
+  const auto reply_deadline = deadline + std::chrono::duration<double>(goal.nominal_budget);
   rclcpp_action::ClientGoalHandle<PrepareAction>::WrappedResult wrapped;
-  if (!controllerRequest<PrepareAction>(endpoint.preparer, goal, deadline, canceled, wrapped, error)) {return false;}
+  if (!controllerRequest<PrepareAction>(endpoint.preparer, goal, reply_deadline, canceled, wrapped, error)) {return false;}
   if (preflight_rejected && wrapped.result) {*preflight_rejected = wrapped.result->preflight_rejected;}
   if (operation == PrepareAction::Goal::APPLY && wrapped.result) {
     pending.proposal.transition_motion_seconds = wrapped.result->proposal.transition_motion_seconds;

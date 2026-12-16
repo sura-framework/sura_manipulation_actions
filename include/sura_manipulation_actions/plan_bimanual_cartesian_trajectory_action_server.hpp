@@ -126,7 +126,8 @@ private:
   void planGoal(const std::shared_ptr<PendingPlan> & pending);
   bool planInitialPosture(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
-    const PlanningDeadline & deadline, double budget_fraction, std::string & error);
+    const PlanningDeadline & compute_deadline, const PlanningDeadline & reply_deadline,
+    std::string & error);
   bool planOptimized(
     const std::shared_ptr<PendingPlan> & pending, const planning_scene::PlanningScenePtr & scene,
     const PlanningDeadline & deadline, std::string & error);
@@ -203,7 +204,7 @@ private:
   double goal_time_tolerance_{0.5};
   facing::TrackingParameters facing_tracking_;
   // Optimized facing timing at velocity_scaling 1, and the controller planning budget.
-  double planning_budget_{30.0}, ip_budget_fraction_{0.5}, facing_offset_max_age_{0.5};
+  double planning_budget_{30.0}, nominal_budget_{30.0}, facing_offset_max_age_{0.5};
   std::vector<double> facing_offset_replan_tolerance_{0.002, 0.02};
   double stpik_timeout_{35.0};
   double transition_joint_tolerance_{0.02}, transition_timeout_{20.0};

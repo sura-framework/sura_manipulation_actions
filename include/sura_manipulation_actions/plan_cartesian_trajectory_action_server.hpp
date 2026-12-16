@@ -168,7 +168,7 @@ private:
   double pose_linear_acceleration_{0.4}, pose_angular_acceleration_{0.2};
   bool require_tip_offset_{false};
   double stpik_timeout_{35.0};
-  double planning_budget_{30.0}, ip_budget_fraction_{0.5};
+  double planning_budget_{30.0}, nominal_budget_{30.0};
   double pose_offset_max_age_{0.5};
   bimanual_cartesian::Options planner_options_;
   sura_manipulation_actions::msg::TrajectoryTrackingTolerances default_tracking_tolerances_;

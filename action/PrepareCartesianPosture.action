@@ -8,9 +8,10 @@ uint64 preparation_id
 uint64 baseline_validation_id
 # The geometric baseline was checked and could not be admitted. Plan from the measured state.
 bool baseline_failed
-# Remaining wall seconds in the Cartesian planning budget.
+# Remaining wall seconds for the initial posture search or a preflight operation.
 float64 budget 0.0
-float64 initial_posture_fraction 0.5
+# Additional wall seconds for WT. A WT-only request can set budget to zero.
+float64 nominal_budget 0.0
 CartesianPoseTrajectory trajectory
 string task_id
 string tip_frame
