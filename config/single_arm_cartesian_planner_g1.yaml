@@ -1,7 +1,7 @@
 /**:
   ros__parameters:
     robot_namespace: ''
-    planning_frame: world
+    description_profile: g1
     base_frame: torso_link
     local_planner.enabled: false
     local_planner.explore: true
@@ -183,13 +183,13 @@
     - 0.3
     execution.goal_time_tolerance: 0.5
     arms.left_arm.group: left_arm
-    arms.left_arm.tip_frame: left_hand_palm_link
+    arms.left_arm.tip_frame: left_grasping_frame
     arms.left_arm.pose_task: left_pose
     arms.left_arm.pose_controller_node: /task_priority_controller
     arms.left_arm.task_controller_name: task_priority_controller
     arms.left_arm.task_manager_service: /controller_manager/list_controllers
     arms.right_arm.group: right_arm
-    arms.right_arm.tip_frame: right_hand_palm_link
+    arms.right_arm.tip_frame: right_grasping_frame
     arms.right_arm.pose_task: right_pose
     arms.right_arm.pose_controller_node: /task_priority_controller
     arms.right_arm.task_controller_name: task_priority_controller

@@ -179,9 +179,9 @@
     - 0.002
     - 0.02
     arms.left_arm.group: left_arm
-    arms.left_arm.tip_frame: left_hand_palm_link
+    arms.left_arm.tip_frame: left_grasping_frame
     arms.right_arm.group: right_arm
-    arms.right_arm.tip_frame: right_hand_palm_link
+    arms.right_arm.tip_frame: right_grasping_frame
     pairs.both_arms.arms:
     - left_arm
     - right_arm

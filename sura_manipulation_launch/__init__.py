@@ -111,6 +111,8 @@ class RobotSettings:
     def _configure_g1(self, argument):
         self.namespace = ""
         self.profile = {}
+        self.family = "g1"
+        self.world_frame = "world"
         self.gcs = {}
         self.layout = "dual"
         self.arm_names = ["left_arm", "right_arm"]

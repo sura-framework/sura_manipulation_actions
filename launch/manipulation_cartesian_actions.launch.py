@@ -39,6 +39,8 @@ def _setup(context):
         arm_topic_prefix=settings.arm_topic_prefix,
         use_sim_time=argument("use_sim_time").lower() == "true",
     )
+    if settings.description_package == "g1_bringup" and not bimanual:
+        config["description_profile"] = "g1"
     reference = "relative_reference_frame" if bimanual else "reference_frame"
     for launch_name, parameter_name in (
         ("fixed_frame", "visualization.fixed_frame"),

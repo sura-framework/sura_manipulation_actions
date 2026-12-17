@@ -113,9 +113,10 @@ bool PlanCartesianTrajectoryActionServer::loadConfiguration(std::string & error)
     error = "execution_backend must be controller, task or pose"; return false;
   }
   fixed_frame_ = parameter<std::string>(*this, "visualization.fixed_frame", "");
+  const auto profile = parameter<std::string>(*this, "description_profile", "");
   reference_frame_ = parameter<std::string>(*this, "reference_frame", "");
   reference_frame_ = parameter<std::string>(*this, "planning_frame",
-    reference_frame_.empty() ? "world_ned" : reference_frame_);
+    reference_frame_.empty() ? (profile == "g1" ? "world" : "world_ned") : reference_frame_);
   base_frame_ = parameter<std::string>(*this, "base_frame", topic("base_link").substr(1));
   const auto arm_manager = parameter<std::string>(*this, "arm_manager_namespace", "alpha/controller");
   coordinated_action_ = parameter<std::string>(*this, "execution.coordinated_action",
