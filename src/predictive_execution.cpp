@@ -1,6 +1,8 @@
 #include "sura_manipulation_actions/predictive_execution.hpp"
 #include "controller_action_request.hpp"
 #include "predictive_pose_messages.hpp"
+#include "sura_manipulation_actions/msg/disturbance_status.hpp"
+#include <moveit/robot_model/revolute_joint_model.h>
 
 #include <rclcpp/expand_topic_or_service_name.hpp>
 
@@ -104,6 +106,19 @@ void publishToolPaths(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr & 
   publish(right_publisher, right);
 }
 
+void scaleSampleRate(WholeBodyNominalSample & sample, double scale)
+{
+  sample.joint_velocities *= scale;
+  sample.base_rates *= scale;
+  auto & twist = sample.twist;
+  twist.linear.x *= scale;
+  twist.linear.y *= scale;
+  twist.linear.z *= scale;
+  twist.angular.x *= scale;
+  twist.angular.y *= scale;
+  twist.angular.z *= scale;
+}
+
 struct StreamSample
 {
   WholeBodyNominalSample body;
@@ -165,9 +180,17 @@ struct Stream
   StreamSource source = StreamSource::Nominal;
   double origin = 0.0;
   double nominal_time = 0.0;
+  double rate_scale = 1.0;
+
   std::shared_ptr<const LocalStream> local;
   StreamSample hold;
   Splice splice;
+
+  double nominalTime(double time) const
+  {
+    return rate_scale == 1.0 ? nominal_time + time - origin :
+      nominal_time + (time - origin) * rate_scale;
+  }
 
   bool sample(double time, const WholeBodyNominal & nominal, const PredictiveReference & reference,
     StreamSample & value, std::string & error, bool keep_end_tangent = false) const
@@ -189,10 +212,14 @@ struct Stream
         value.phase = segmentPhase(local->segment, local_time);
       }
     } else {
-      const double global_time = nominal_time + elapsed;
+      const double global_time = nominal_time + elapsed * rate_scale;
       if (!nominal.sample(global_time, value.body, error)) {return false;}
       value.phase = reference.nominal_phase(global_time);
       if (global_time >= reference.duration) {value.phase.rate = 0.0;}
+      if (rate_scale != 1.0) {
+        value.phase.rate *= rate_scale;
+        scaleSampleRate(value.body, rate_scale);
+      }
     }
     splice.apply(elapsed, value);
     return true;
@@ -296,6 +323,43 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   period = parameter<double>(node, "local_planner.period", 0.5);
   auto & settings = prediction;
   settings.explore = parameter<bool>(node, "local_planner.explore", true);
+  settings.progress_policy = parameter<std::string>(node, "local_planner.progress_policy", "full");
+  if (settings.progress_policy != "full" && settings.progress_policy != "monotone" &&
+    settings.progress_policy != "hold")
+  {
+    error = "Unknown local_planner.progress_policy '" + settings.progress_policy +
+      "': expected full, monotone or hold";
+    return false;
+  }
+  const auto baseline_name = parameter<std::string>(node, "local_planner.baseline", "none");
+  if (baseline_name == "none") {baseline = LocalPlannerBaseline::None;}
+  else if (baseline_name == "stpik_nominal") {baseline = LocalPlannerBaseline::StpikNominal;}
+  else if (baseline_name == "slowed") {baseline = LocalPlannerBaseline::Slowed;}
+  else if (baseline_name == "stop_and_recover") {baseline = LocalPlannerBaseline::StopAndRecover;}
+  else {
+    error = "Unknown local_planner.baseline '" + baseline_name +
+      "': expected none, stpik_nominal, slowed or stop_and_recover";
+    return false;
+  }
+  if (baseline != LocalPlannerBaseline::None) {settings.explore = false;}
+  slowed_rate_scale = parameter<double>(node, "local_planner.slowed.rate_scale", 0.5);
+  slowed_error_threshold = parameter<double>(node, "local_planner.slowed.error_threshold", 0.15);
+  nominal_tolerance = parameter<double>(node, "local_planner.stop_and_recover.nominal_tolerance", 0.15);
+  operational_tolerance = parameter<double>(node, "local_planner.stop_and_recover.operational_tolerance", 0.05);
+  if (!std::isfinite(slowed_rate_scale) || slowed_rate_scale < 0.0 || slowed_rate_scale >= 1.0) {
+    error = "local_planner.slowed.rate_scale must be finite and in [0, 1)";
+    return false;
+  }
+  for (const auto & [name, value] : {
+      std::make_pair("slowed.error_threshold", slowed_error_threshold),
+      std::make_pair("stop_and_recover.nominal_tolerance", nominal_tolerance),
+      std::make_pair("stop_and_recover.operational_tolerance", operational_tolerance)})
+  {
+    if (!std::isfinite(value) || value < 0.0) {
+      error = std::string("local_planner.") + name + " must be finite and nonnegative";
+      return false;
+    }
+  }
   settings.progress_rate_scale = parameter<double>(node, "local_planner.progress_rate_scale", 1.0);
   settings.dt = parameter<double>(node, "local_planner.dt", settings.dt);
   settings.horizon = parameter<double>(node, "local_planner.horizon", 1.0);
@@ -368,6 +432,21 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
     error = "local_planner.weights requires six or eight finite nonnegative weights"; return false;
   }
   return true;
+}
+
+double LocalPlannerSettings::baselineRate(
+  const msg::RecoveryDiagnostics & diagnostics, double current_rate) const
+{
+  if (baseline == LocalPlannerBaseline::Slowed) {
+    if (!std::isfinite(diagnostics.e_g_norm)) {return current_rate;}
+    return diagnostics.e_g_norm > slowed_error_threshold ? slowed_rate_scale : 1.0;
+  }
+  if (baseline == LocalPlannerBaseline::StopAndRecover) {
+    return std::isfinite(diagnostics.e_g_norm) && diagnostics.e_g_norm <= nominal_tolerance &&
+           std::isfinite(diagnostics.e_h_norm) && diagnostics.e_h_norm <= operational_tolerance ?
+           1.0 : 0.0;
+  }
+  return 1.0;
 }
 
 struct PredictivePaths::VisualizationState
@@ -464,8 +543,47 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   auto & history = request_template.prediction;
   history.global_progress = std::move(progress);
   history.blend_time = context.settings.blend_time;
+  const auto baseline = context.settings.baseline;
+  if (baseline != LocalPlannerBaseline::None) {history.explore = false;}
+  const bool hold_policy = history.progress_policy == "hold";
+  const bool restricted_progress = hold_policy || history.progress_policy == "monotone";
+  const bool stop_baseline = baseline == LocalPlannerBaseline::StopAndRecover;
+  const bool adaptive_rate = stop_baseline || baseline == LocalPlannerBaseline::Slowed;
+  double nominal_rate_scale = stop_baseline ? 0.0 : 1.0;
 
   context.paths.watch(context.parameter_node, context.checker_action);
+
+  using DisturbanceStatus = msg::DisturbanceStatus;
+  using DisturbanceAnchor = msg::DisturbanceAnchor;
+  const auto transport = rclcpp::expand_topic_or_service_name(context.checker_action,
+    context.parameter_node.get_name(), context.parameter_node.get_namespace()) + "/disturbance";
+  auto latest_status = std::make_shared<DisturbanceStatus::ConstSharedPtr>();
+  const auto disturbance_status = context.parameter_node.create_subscription<DisturbanceStatus>(
+    transport + "/status", rclcpp::QoS(1).reliable().transient_local(),
+    [latest_status](DisturbanceStatus::ConstSharedPtr status) {
+      std::atomic_store(latest_status.get(), std::move(status));
+    });
+  struct FrozenDisturbance
+  {
+    rclcpp::Publisher<DisturbanceAnchor>::SharedPtr publisher;
+    DisturbanceAnchor anchor;
+    StreamSample command;
+    Clock::time_point deadline;
+
+    ~FrozenDisturbance()
+    {
+      if (!anchor.id || !rclcpp::ok()) {return;}
+      try {
+        anchor.cancel = true;
+        publisher->publish(anchor);
+      } catch (const std::exception &) {}
+    }
+  } disturbance;
+  std::atomic<uint64_t> prediction_epoch{0};
+  uint64_t handled_disturbance = 0;
+  auto disturbed_prediction_deadline = Deadline::max();
+  double paused = 0.0;
+
 
   struct Reply
   {
@@ -473,7 +591,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     double requested = 0.0;
     double dispatched = 0.0;
     double apply_at = 0.0;
-    uint64_t id = 0;
+    uint64_t id = 0, epoch = 0;
     bool ok = false, tracking_recovery = false, retryable = false;
     double snapshot_seconds = 0.0, check_seconds = 0.0, revalidation_seconds = 0.0;
     std::string reason;
@@ -500,6 +618,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   auto next_request = next_tick;
   const auto start = reference.now();
   auto previous = start;
+  double previous_time = 0.0;
   double s = reference.initial_progress, confirmed = s, maximum = s;
   double stall_anchor = confirmed, stalled_for = 0.0, goal_wait = 0.0;
   double latency = 0.0, since_progress = 0.0;
@@ -508,6 +627,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   bool recovering = false, global_valid = true, global_healthy = true, local_valid = false;
   double rejoin_position = 0.005, rejoin_orientation = 0.01;
   Stream stream;
+  stream.rate_scale = nominal_rate_scale;
   StreamSample previous_command;
   auto fail = [&](const std::string & reason) {
       error = reason;
@@ -545,6 +665,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       StreamSample to;
       if (!target.sample(time, nominal, reference, to, error)) {return false;}
       target.splice.start(from, to, blend_time);
+      if (restricted_progress || adaptive_rate) {target.splice.phase = {};}
       stream = std::move(target);
       return true;
     };
@@ -552,7 +673,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       Stream target;
       target.origin = time;
       target.nominal_time = stream.source == StreamSource::Nominal ?
-        stream.nominal_time + time - stream.origin : timeAtProgress(reference, command.phase.s);
+        stream.nominalTime(time) : timeAtProgress(reference, command.phase.s);
+      target.rate_scale = nominal_rate_scale;
       return target;
     };
   const auto retry_limited = [&] {return recovering || stream.source == StreamSource::Hold;};
@@ -577,13 +699,111 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   reference.feedback(static_cast<float>(s), "local_mode_nominal", "Streaming the global trajectory");
   while (!canceled()) {
     const auto stamp = reference.now();
-    const double time = (stamp - start).seconds();
+    double time = (stamp - start).seconds() - paused;
     const double dt = (stamp - previous).seconds();
     if (dt < 0.0) {return fail("Local prediction invalidated by backward ROS time jump");}
     previous = stamp;
 
+    const auto injection = std::atomic_load(latest_status.get());
+    if (disturbance.anchor.id) {
+      paused += dt;
+      time -= dt;
+      if (!injection || injection->id < disturbance.anchor.id ||
+        (injection->id == disturbance.anchor.id && !injection->finished))
+      {
+        if (Clock::now() >= disturbance.deadline) {return fail("Disturbance application timed out");}
+        referenceMessage(disturbance.command, nominal, stamp, last);
+        reference.publish(disturbance.command.phase, stamp, last);
+        disturbance.publisher->publish(disturbance.anchor);
+        next_tick = std::max(next_tick + std::chrono::milliseconds(10), Clock::now());
+        std::this_thread::sleep_until(next_tick);
+        continue;
+      }
+      const bool applied = injection->id > disturbance.anchor.id || injection->applied;
+      disturbance.anchor.id = 0;
+      if (applied) {
+        // A pre-disturbance prediction describes a different initial state.
+        // Restart the global clock at this phase and evaluate the measured state.
+        stream = global_at(time, disturbance.command);
+        stream.nominal_time = timeAtProgress(reference, disturbance.command.phase.s);
+        global_valid = global_healthy = true;
+        local_valid = false;
+        stale = {};
+        stalled_for = goal_wait = since_progress = 0.0;
+        history.incumbent_strategy.clear();
+        history.rejoin_streak = 0;
+        next_request = Clock::now();
+        disturbed_prediction_deadline = next_request + std::chrono::duration<double>(context.check_timeout);
+      }
+    }
+    const bool awaiting_disturbed_prediction = disturbed_prediction_deadline != Deadline::max();
+
     StreamSample command;
     if (!stream.sample(time, nominal, reference, command, error, true)) {return fail(error);}
+    if (injection && injection->id > handled_disturbance && !injection->finished &&
+      reference.disturbance_target && command.phase.s >= injection->trigger_progress)
+    {
+      const double trigger = injection->trigger_progress;
+      // Select the crossing rather than the next executor tick when the
+      // currently sampled stream brackets the requested progress.
+      if (trigger >= 0.0 && time > previous_time) {
+        StreamSample before;
+        if (!stream.sample(previous_time, nominal, reference, before, error)) {return fail(error);}
+        if (before.phase.s < trigger) {
+          double lo = previous_time, hi = time;
+          for (int i = 0; i < 32; ++i) {
+            const double mid = (lo + hi) / 2.0;
+            StreamSample sampled;
+            if (!stream.sample(mid, nominal, reference, sampled, error)) {return fail(error);}
+            if (sampled.phase.s < trigger) {lo = mid;} else {hi = mid;}
+          }
+          if (!stream.sample(hi, nominal, reference, command, error)) {return fail(error);}
+          command.phase.s = trigger;
+          paused += time - hi;
+          time = hi;
+        }
+      }
+      stopSample(command);
+      ProgressNominal geometric;
+      if (!geometric.init(request_template.nominal_joints, request_template.nominal_base,
+          history.global_progress, error, facing)) {return fail(error);}
+      std::vector<size_t> continuous;
+      if (const auto & model = context.moveit.model()) {
+        for (size_t i = 0; i < nominal.joint_names().size(); ++i) {
+          const auto * joint = dynamic_cast<const moveit::core::RevoluteJointModel *>(
+            model->getJointOfVariable(nominal.joint_names()[i]));
+          if (joint && joint->isContinuous()) {continuous.push_back(i);}
+        }
+      }
+      geometric.unwrapContinuous(continuous);
+      if (!disturbance.publisher) {
+        disturbance.publisher = context.parameter_node.create_publisher<DisturbanceAnchor>(
+          transport + "/anchor", rclcpp::QoS(1).reliable());
+      }
+      disturbance.command = command;
+      disturbance.deadline = Clock::now() + std::chrono::seconds(35);
+      disturbance.anchor = DisturbanceAnchor();
+      auto & anchor = disturbance.anchor;
+      anchor.id = handled_disturbance = injection->id;
+      anchor.progress = s = command.phase.s;
+      anchor.position_scale = history.position_scale;
+      anchor.angle_scale = history.angle_scale;
+      anchor.fixed_base = facing;
+      referenceMessage(command, nominal, stamp, anchor.command);
+      referenceMessage({geometric.sample(s, 0.0), {s, 0.0}}, nominal, stamp, anchor.nominal);
+      reference.disturbance_target(anchor);
+      referenceMessage(command, nominal, stamp, last);
+      reference.publish(command.phase, stamp, last);
+      disturbance.publisher->publish(anchor);
+      previous_command = command;
+      previous_time = time;
+      ++prediction_epoch;
+      pending.reset();
+      next_tick = std::max(next_tick + std::chrono::milliseconds(10), Clock::now());
+      std::this_thread::sleep_until(next_tick);
+      continue;
+    }
+    previous_time = time;
     ToolPoses measured;
     if (!reference.measure(command.phase.s, measured, error)) {return fail(error);}
     confirmed = reference.confirm(confirmed, measured);
@@ -604,7 +824,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
 
     if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       pending = worker.get();
-      if (pending->ok) {
+      if (pending->epoch != prediction_epoch.load()) {pending.reset();}
+      else if (pending->ok) {
         const double observed = time - pending->dispatched;
         latency = std::max(observed, 0.8 * latency + 0.2 * observed);
       }
@@ -625,9 +846,19 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           reference.feedback(static_cast<float>(s), "local_prediction_rejected", reply.reason);
         }
       } else {
+        disturbed_prediction_deadline = Deadline::max();
         stale = {};
         nominal_retries = 0;
         reference.feedback(static_cast<float>(s), "local_prediction_latency", reply.timings());
+        if (adaptive_rate) {
+          const double rate = context.settings.baselineRate(report.decision_diagnostics, nominal_rate_scale);
+          if (rate != nominal_rate_scale && stream.source == StreamSource::Nominal) {
+            // Keep the nominal clock continuous and any body splice in progress.
+            stream.nominal_time += (time - stream.origin) * (stream.rate_scale - rate);
+            stream.rate_scale = rate;
+          }
+          nominal_rate_scale = rate;
+        }
         global_valid = std::isfinite(report.continuation_cost);
         global_healthy = global_valid && !report.recovery_required;
         if (report.nominal_checked) {
@@ -650,11 +881,14 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
               reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation))
             {
               if (!begin_splice(std::move(target), time, command)) {return fail(error);}
+              if (hold_policy) {rejoin();}
             }
           }
         }
         if (recovering && report.outcome == CheckAction::Result::SUCCESS &&
-          report.selected_strategy != "nominal" && !report.segment.progress.empty())
+          !report.segment.progress.empty() &&
+          (report.selected_strategy != "nominal" ||
+          (hold_policy && report.segment.progress.front() == report.segment.progress.back())))
         {
           auto candidate = std::make_shared<LocalStream>();
           candidate->segment = report.segment;
@@ -675,7 +909,10 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           const auto connects = [&] {
               const double phase_tolerance = 1e-6 + 0.025 *
                 std::max(std::abs(command.phase.rate), std::abs(joined.phase.rate));
-              return std::abs(command.phase.s - joined.phase.s) <= phase_tolerance &&
+              const double phase_delta = joined.phase.s - command.phase.s;
+              const bool phase_matches = hold_policy ? std::abs(phase_delta) <= 1e-9 :
+                std::abs(phase_delta) <= phase_tolerance && (!restricted_progress || phase_delta >= 0.0);
+              return phase_matches &&
                 continuous(command, joined, context, facing);
             };
           if (!connects()) {
@@ -744,18 +981,24 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       history.rejoin_streak >= history.rejoin_periods;
     const bool early_rejoin = stream.source == StreamSource::Local && stream.local->terminal_rejoins &&
       global_healthy && rejoining && time - stream.origin >= stream.splice.duration;
-    if ((nearing_local_end || early_rejoin) && global_allowed && stream.origin != time) {
+    if ((nearing_local_end || early_rejoin) && global_allowed && stream.origin != time &&
+      (!hold_policy || (global_healthy && rejoining)))
+    {
       auto target = global_at(time, command);
       StreamSample joined;
       if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
       if (continuous(command, joined, context, facing) &&
-        (nearing_local_end ||
+        ((nearing_local_end && !hold_policy) ||
         reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation)))
       {
         if (!begin_splice(std::move(target), time, command)) {return fail(error);}
+        if (hold_policy) {rejoin();}
       }
     }
-    if (recovering && stream.source == StreamSource::Nominal && global_allowed && global_healthy &&
+    const bool diagnostic_hold = stop_baseline && nominal_rate_scale == 0.0;
+    if (diagnostic_hold) {enter_recovery("Waiting for nominal and operational errors to settle");}
+    if (recovering && !diagnostic_hold && !hold_policy &&
+      stream.source == StreamSource::Nominal && global_allowed && global_healthy &&
       rejoining && time - stream.origin >= stream.splice.duration &&
       reference.rejoined(measured, command.phase, command.body, rejoin_position, rejoin_orientation))
     {rejoin();}
@@ -766,7 +1009,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       ((tracking_ok && reference.allows(command.phase.s, confirmed, measured)) ||
       followsRecovery(*stream.local, time - stream.origin, measured, rejoin_position, rejoin_orientation, facing) ||
       stream.origin == time);
-    if ((stream.source == StreamSource::Nominal && recovering && !global_allowed) ||
+    if ((stream.source == StreamSource::Nominal && recovering && !diagnostic_hold &&
+      (hold_policy || !global_allowed)) ||
       (stream.source == StreamSource::Local && !local_allowed))
     {
       Stream hold;
@@ -789,12 +1033,15 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     previous_command = command;
 
     const bool nominal_ended = stream.source == StreamSource::Nominal &&
-      stream.nominal_time + time - stream.origin >= reference.duration;
-    if (nominal_ended && !recovering && reference.reached_goal(measured)) {
+      !diagnostic_hold && stream.nominalTime(time) >= reference.duration;
+    if (nominal_ended && !recovering && !awaiting_disturbed_prediction && reference.reached_goal(measured)) {
       error = facing ? "Facing goal reached" : "Cartesian pose target reached";
       return true;
     }
-    goal_wait = nominal_ended ? goal_wait + dt : 0.0;
+    if (Clock::now() >= disturbed_prediction_deadline) {
+      return fail("No validated prediction after disturbance application");
+    }
+    goal_wait = nominal_ended && !awaiting_disturbed_prediction ? goal_wait + dt : 0.0;
     if (nominal_ended && goal_wait > reference.goal_time_tolerance && !recovering) {
       return fail("Goal tracking tolerance timed out");
     }
@@ -818,9 +1065,10 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       if (stream.source == StreamSource::Local) {
         offset = std::clamp(stream.local->sampler.duration() - stream.local->start -
           (time - stream.origin) - blend_time, 0.0, ahead);
-      } else if (stream.source == StreamSource::Hold) {
+      } else if (stream.source == StreamSource::Hold || nominal_rate_scale == 0.0) {
         offset = 0.0;
       }
+      if (awaiting_disturbed_prediction) {offset = 0.0;}
       StreamSample anchor;
       if (!stream.sample(time + offset, nominal, reference, anchor, error)) {return fail(error);}
       auto goal = request_template;
@@ -836,8 +1084,10 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       next_request = Clock::now() + std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(context.settings.period));
       worker = std::async(std::launch::async,
-        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon, stale_deadline, frame]() mutable {
+        [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon,
+        stale_deadline, frame, epoch = prediction_epoch.load()]() mutable {
           Reply reply;
+          reply.epoch = epoch;
           reply.requested = goal.prediction.start_progress;
           reply.dispatched = time;
           reply.apply_at = time + offset;
@@ -848,7 +1098,9 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
             reply.retryable = true;
             return reply;
           }
-          const auto attempt_canceled = [&] {return canceled() || Clock::now() >= stale_deadline;};
+          const auto attempt_canceled = [&] {
+              return canceled() || epoch != prediction_epoch.load() || Clock::now() >= stale_deadline;
+            };
           if (!sampleWindow(predicted, nominal, reference, time, ahead + horizon,
               goal.prediction.streamed_prefix, reply.reason) ||
             !sampleWindow(global_stream, nominal, reference, time + offset, horizon,

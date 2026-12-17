@@ -562,6 +562,10 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
       ff.twist = baseTwist(velocity.head<3>(), velocity.tail<3>());
       endpoint.target->publish(ref); endpoint.feedforward->publish(ff); endpoint.nominal->publish(nominal);
     };
+  reference.disturbance_target = [&](msg::DisturbanceAnchor & anchor) {
+      anchor.pose_task = endpoint.task_id;
+      anchor.pose_target = poseMessage(path.atProgress(anchor.progress), reference_frame_, now()).pose;
+    };
   reference.tracking_feedback = [&](double s, const BaseCoordinates & tracking) {
       auto update = std::make_shared<Action::Feedback>();
       update->current_stage = "local_tracking";

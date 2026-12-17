@@ -112,6 +112,8 @@ bool segment_rejoined
 float64 rejoin_position_tolerance
 float64 rejoin_orientation_tolerance
 bool nominal_checked
+# Theorem-2 diagnostics at the captured local decision state.
+RecoveryDiagnostics decision_diagnostics
 ---
 
 float32 progress

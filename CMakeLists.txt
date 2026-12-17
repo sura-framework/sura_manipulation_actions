@@ -40,6 +40,7 @@ find_package(yaml-cpp REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/CartesianPoseSample.msg"
   "msg/CartesianPoseTrajectory.msg"
+  "msg/RecoveryDiagnostics.msg"
   "msg/PredictionSample.msg"
   "msg/LocalSegment.msg"
   "msg/LocalCandidatePath.msg"
@@ -59,6 +60,10 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FacingPhaseTiming.msg"
   "msg/FacingPhases.msg"
   "msg/FacingReference.msg"
+  "msg/DisturbanceStatus.msg"
+  "msg/DisturbanceAnchor.msg"
+  "msg/DisturbanceResult.msg"
+  "srv/InjectDisturbance.srv"
   "srv/UpdatePlanningTarget.srv"
   "srv/CheckFacingExecution.srv"
   "action/FollowCartesianTrajectory.action"
@@ -251,6 +256,11 @@ if(BUILD_TESTING)
   target_include_directories(test_trajectory_execution PRIVATE include)
   ament_target_dependencies(test_trajectory_execution control_msgs rclcpp rclcpp_action trajectory_msgs)
   target_link_libraries(test_trajectory_execution trajectory_execution)
+  ament_add_gtest(test_predictive_execution test/test_predictive_execution.cpp)
+  ament_target_dependencies(test_predictive_execution
+    geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp rclcpp_action
+    rclcpp_lifecycle sensor_msgs tf2 tf2_ros trajectory_msgs visualization_msgs)
+  target_link_libraries(test_predictive_execution bimanual_cartesian_planning)
   ament_add_gtest(test_facing_tracking test/test_facing_tracking.cpp)
   target_include_directories(test_facing_tracking PRIVATE include)
   target_link_libraries(test_facing_tracking Eigen3::Eigen)

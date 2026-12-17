@@ -27,6 +27,54 @@ Active right_pose y robot_nominal en la jerarquía. Con la pose de la brida ya d
 
 El perfil single_arm_cartesian_planner.yaml contiene los parámetros local_planner. horizon y period están en segundos, retreat_window es una fracción geométrica. position_scale y angle_scale normalizan metros y radianes. progress_rate_scale igual a cero congela la referencia. explore igual a false ejecuta la misma predicción nominal sin la búsqueda adicional. La comparación de coste usa el mismo horizonte. El cuarto peso penaliza los déficits cuadráticos de los márgenes preventivos de las tareas y la proximidad según la distancia mínima de la tarea de autocolisión. Sin una distancia de autocolisión, ese término de proximidad es cero. El presupuesto vencido se distingue del agotamiento de candidatos.
 
+## Métodos de comparación
+
+Active el planificador predictivo y use los parámetros del prefijo `local_planner.` de la tabla.
+
+| Método | `progress_policy` | `baseline` | `explore` |
+| --- | --- | --- | --- |
+| full | `full` | `none` | `true` |
+| monotone | `monotone` | `none` | `true` |
+| hold | `hold` | `none` | `true` |
+| stpik_nominal | `full` | `stpik_nominal` | `false` |
+| slowed | `full` | `slowed` | `false` |
+| stop_and_recover | `full` | `stop_and_recover` | `false` |
+
+`full` permite avanzar, pausar y retroceder. `monotone` descarta las tasas negativas y usa una ventana de retroceso efectiva de cero. `hold` mantiene fijo el progreso durante la recuperación y permite que la búsqueda ajuste la configuración a ese progreso.
+
+Los tres modos de `baseline` desactivan la búsqueda automáticamente. `stpik_nominal` usa la continuación STPIK nominal. `slowed` multiplica la tasa nominal por `slowed.rate_scale` (0,5) cuando la norma J1 de `e_g` supera `slowed.error_threshold` (0,15). `stop_and_recover` mantiene la referencia al progreso actual hasta que las normas J1 de `e_g` y `e_H` sean menores o iguales a `stop_and_recover.nominal_tolerance` (0,15) y `stop_and_recover.operational_tolerance` (0,05), respectivamente. El ejecutor actualiza la tasa con los diagnósticos revalidados de cada predicción y usa la misma tasa en la referencia que envía al predictor.
+
+## Perturbaciones controladas
+
+Configure `disturbance.enabled: true` en los parámetros de arranque del controlador. El valor por defecto es `false`. Use una ejecución predictiva con el mismo nominal global para las seis variantes. En P1 se usan las coordenadas activas de base y brazo de la jerarquía cartesiana con sus holds. En P2, facing, se excluyen todas las coordenadas de base. Mantenga libres las direcciones tangentes que quiera ensayar. En P1 conserve el hold del brazo inactivo y desactive el nominal articular del brazo que sigue el objetivo cartesiano. En P2 desactive los holds nominales de ambos brazos por encima de `robot_nominal`, ya que juntos fijan todas las coordenadas disponibles.
+
+El servicio privado `~/inject_disturbance` arma una sola solicitud y devuelve su `id`. El disparo ocurre cuando la referencia de ejecución alcanza `trigger_progress` en `[0, 1]`. Con un valor negativo se usa el siguiente ciclo, y si la ejecución ya ha superado el umbral se usa el progreso actual. El ejecutor congela el progreso y las referencias operativas durante la comprobación y aplicación. Al terminar descarta las predicciones anteriores al disparo y continúa con el método seleccionado.
+
+```bash
+node=/cirtesub/alpha/controller/task_priority_controller
+type=sura_manipulation_actions/srv/InjectDisturbance
+ros2 service call "$node/inject_disturbance" "$type" "{mode: in_manifold, tangent_norm: 0.05, duration: 1.0, trigger_progress: 0.4, seed: 7}"
+ros2 service call "$node/inject_disturbance" "$type" "{mode: off_manifold, normal_norm: 0.05, trigger_progress: 0.4, seed: 7}"
+ros2 service call "$node/inject_disturbance" "$type" "{mode: combined, tangent_norm: 0.05, normal_norm: 0.05, trigger_progress: -1.0, seed: 7}"
+ros2 service call "$node/inject_disturbance" "$type" "{mode: cancel}"
+ros2 topic echo --qos-durability transient_local "$node/disturbance_result"
+```
+
+Ejecute un ejemplo por ensayo. Las normas usan `local_planner.position_scale` y `local_planner.angle_scale` del ejecutor. `in_manifold` integra la dirección proyectada con el Jacobiano actualizado durante `duration` segundos de reloj ROS (máximo 20). `off_manifold` recorre una dirección normal del proyector al disparo. `combined` suma una dirección tangente y una normal de ese mismo proyector. Las dos referencias tienen una rampa de al menos 0,25 s. Para las tres, el resultado mide los errores respecto al nominal global usando el proyector en la configuración final. Incluye la diferencia escalada aplicada, los nombres de las articulaciones, las seis componentes de base en ejes mundo, el progreso real y el motivo de un rechazo. Si se rechaza en la comprobación previa, el desplazamiento aplicado es cero.
+
+La comprobación cinemática evalúa los límites de posición y la separación mínima configurada en los pasos de la trayectoria, con una resolución de hasta 0,01 en coordenadas escaladas. La tolerancia de las normas finales es 0,002 en coordenadas escaladas. Para `in_manifold`, la norma del error operacional debe quedar dentro de 0,002 en las unidades de las filas de la jerarquía. Una configuración inicial fuera de tolerancia, una dirección que no alcanza la norma pedida, o la curvatura que provoca un error normal excesivo pueden dar `infeasible`. La comprobación de colisión abarca la geometría configurada en el controlador.
+
+En Stonefish el controlador sigue temporalmente una referencia cinemática de posición para el vehículo y los brazos, expresada mediante sus interfaces de velocidad acotadas. Esto permite el movimiento normal a las tareas operativas. La separación, las paradas de seguridad y, en `in_manifold`, el error operacional se vigilan con el estado medido. Al llegar a la referencia o vencer la espera de asentamiento de 3 s, se quita la referencia temporal y se devuelve el control a la jerarquía. El resultado se basa en el estado medido, por lo que un fallo de seguimiento o una cancelación pueden incluir un desplazamiento parcial. La exactitud depende de que el simulador siga la referencia validada. No se inyectan fuerzas.
+
+Para un runtime aislado, configure también `disturbance.kinematic: true` en `task_priority_runtime`. Durante la aplicación se modifica su estado simulado. Después integra sus comandos normales desde el punto perturbado mientras sigue recibiendo muestras de entrada válidas. `reset_solver` devuelve el estado a las entradas externas. El replay activa estos parámetros e inicia una trayectoria geométrica estacionaria con un reloj de progreso reproducible. Guarda el resultado en `disturbance.json` y, tras una aplicación viable, guarda el chequeo de recuperación en `disturbance_recovery.json`.
+
+```bash
+python3 src/task_priority_kinematic_control/test/replay_local_prediction.py /tmp/local_replay_j3 \
+  --disturbance in_manifold --tangent-norm 0.05 --duration 1.0 --trigger-progress 0.4 --seed 7
+```
+
+Añada `--profile facing` al comando de replay para usar el perfil P2 con base bloqueada. Las posturas Stonefish incluidas en el replay pueden producir un rechazo inicial por separación. Use `--sample` con otra captura en el mismo formato JSON para ensayar desde una postura válida.
+
 ## Pruebas y reproducción
 
 ```bash

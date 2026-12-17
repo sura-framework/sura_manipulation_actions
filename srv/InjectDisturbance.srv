@@ -1,0 +1,11 @@
+string mode
+float64 tangent_norm
+float64 normal_norm
+float64 duration
+# Negative requests the current execution progress.
+float64 trigger_progress
+uint64 seed
+---
+bool accepted
+uint64 id
+string message

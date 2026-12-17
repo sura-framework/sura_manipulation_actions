@@ -51,3 +51,5 @@ float64 dt 0.05
 bool in_recovery
 # Wall seconds for the recovery search. The first rollout and fine replay can finish beyond it.
 float64 recovery_budget 1.0
+# Empty means full. Applied to geometric progress in local prediction.
+string progress_policy
