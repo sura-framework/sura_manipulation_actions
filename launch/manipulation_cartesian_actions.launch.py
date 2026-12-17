@@ -88,20 +88,35 @@ def _setup(context):
             )),
             node,
         ]
-    if argument("launch_planning_markers").lower() == "true":
+    shared_markers = argument("launch_shared_marker_nodes").lower() == "true"
+    if shared_markers and argument("launch_planning_markers").lower() == "true":
         mode = "bimanual" if bimanual else "cartesian"
+        marker_parameters = {
+            "robot_namespace": settings.namespace,
+            "use_sim_time": config["use_sim_time"],
+            f"{mode}.reference_frame": config[reference],
+            f"{mode}.arm_names": arms,
+            f"{mode}.tool_frames": [config[f"arms.{arm}.tip_frame"] for arm in arms],
+            **facing_marker,
+        }
+        if settings.description_package == "g1_bringup":
+            # The server creates both sessions and expects one selected arm for Cartesian goals.
+            pose_config = settings.planner_config(settings.config_path("single_arm_cartesian_planner"))
+            marker_parameters.update({
+                "description_profile": "g1",
+                "arm_names": config["arm_names"],
+                "cartesian.reference_frame": pose_config["reference_frame"] if bimanual else config[reference],
+                "cartesian.arm_names": config["arm_names"][:1],
+                "cartesian.tool_frames": [config[f"arms.{arm}.tip_frame"] for arm in config["arm_names"][:1]],
+                "bimanual.reference_frame": config[reference],
+            })
+            for arm in config["arm_names"]:
+                marker_parameters[f"arms.{arm}.tip_frame"] = config[f"arms.{arm}.tip_frame"]
         actions.append(Node(
             package="task_priority_kinematic_control_rqt",
             executable="planning_marker_server", name="planning_marker_server",
-            output="screen", parameters=[{
-                "robot_namespace": settings.namespace,
-                "use_sim_time": config["use_sim_time"],
-                f"{mode}.reference_frame": config[reference],
-                f"{mode}.arm_names": arms,
-                f"{mode}.tool_frames": [config[f"arms.{arm}.tip_frame"] for arm in arms],
-                **facing_marker,
-            }]))
-    if argument("launch_marker_visualization").lower() == "true":
+            output="screen", parameters=[marker_parameters]))
+    if shared_markers and argument("launch_marker_visualization").lower() == "true":
         actions.insert(0, Node(
             package="sura_manipulation_actions",
             executable="manipulation_marker_visualization.py",
@@ -137,6 +152,7 @@ def generate_launch_description():
         "planning_scene_input_topic": "",
         "use_sim_time": "false",
         "use_rviz": "false",
+        "launch_shared_marker_nodes": "true",
         "launch_marker_visualization": "true",
         "launch_planning_markers": "true",
         "rviz_config_file": "",
