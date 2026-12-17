@@ -50,7 +50,11 @@ class RobotSettings:
 
     def __init__(self, argument):
         self.namespace = argument("robot_namespace").strip("/")
-        self.profile, arms = _load_profile(self.namespace, argument("description_profile").strip())
+        profile_name = argument("description_profile").strip()
+        if profile_name == "g1":
+            self._configure_g1(argument)
+            return
+        self.profile, arms = _load_profile(self.namespace, profile_name)
         self.layout = arms.get("layout", "dual")
         family = arms.get("family", "alpha")
         prefixes = arms.get("prefixes", ["alpha_left", "alpha_right"])
@@ -104,6 +108,34 @@ class RobotSettings:
             name: argument(name) or value for name, value in defaults.items()
         }
 
+    def _configure_g1(self, argument):
+        self.namespace = ""
+        self.profile = {}
+        self.gcs = {}
+        self.layout = "dual"
+        self.arm_names = ["left_arm", "right_arm"]
+        self.arms = dict(zip(("left", "right"), self.arm_names))
+        self.manager_namespace = ""
+        self.manager_topic = ""
+        self.arm_topic_prefix = ""
+        self.joint_states_topic = "/joint_states"
+        self.bimanual_group = "both_arms"
+        self.share = get_package_share_directory("sura_manipulation_actions")
+        self.description_package = "g1_bringup"
+        defaults = {
+            **DESCRIPTION_ARGUMENTS,
+            "robot_description_package": "g1_bringup",
+            "robot_description_file": "urdf/g1_ros2_control.urdf.xacro",
+            "robot_description_semantic_package": "g1_bringup",
+            "robot_description_semantic_file": "config/moveit/g1.srdf",
+            "moveit_config_package": "g1_bringup",
+            "joint_limits_file": "config/moveit/joint_limits.yaml",
+            "kinematics_file": "config/moveit/kinematics.yaml",
+        }
+        self.description_arguments = {
+            name: argument(name) or value for name, value in defaults.items()
+        }
+
     def topic(self, name):
         return "/" + "/".join(part for part in (self.namespace, name) if part)
 
@@ -137,6 +169,8 @@ class RobotSettings:
         return os.path.join(share, description[name])
 
     def config_path(self, name):
+        if self.description_package == "g1_bringup":
+            return os.path.join(self.share, "config", f"{name}_g1.yaml")
         suffix = "_girona500" if self.description_package == "girona500_description" else ""
         if suffix and self.layout == "single":
             suffix += "_single"
