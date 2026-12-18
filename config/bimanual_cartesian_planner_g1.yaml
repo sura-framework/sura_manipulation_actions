@@ -175,9 +175,11 @@
     - 0.05
     - 0.1
     - 0.01
+    # The MuJoCo zip tie moves slowly in the compliant Dex3 grasp: the head offset tilts about 5 deg
+    # in 12 s while the arms hold still, so the Girona500 values (2 mm, 0.02 rad) invalidate every plan.
     facing.offset_replan_tolerance:
-    - 0.002
-    - 0.02
+    - 0.005
+    - 0.15
     arms.left_arm.group: left_arm
     arms.left_arm.tip_frame: left_grasping_frame
     arms.right_arm.group: right_arm
