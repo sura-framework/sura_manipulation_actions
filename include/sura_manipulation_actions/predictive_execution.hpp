@@ -91,6 +91,11 @@ struct PredictiveReference
   std::function<void(float, const std::string &, const std::string &)> feedback;
 };
 
+// Publish the available decision and rollout diagnostics for a completed prediction attempt.
+void emitLocalDiagnostics(const PredictiveReference &, double time, double progress, bool recovering,
+  uint64_t disturbance_id, const action::CheckCartesianTrajectory::Result * report,
+  bool validated, const std::string & reason);
+
 bool executePredictive(const PredictiveExecutionContext &, const PredictiveReference &,
   action::CheckCartesianTrajectory::Goal, msg::RobotNominalReference & last, std::string & error);
 }  // namespace sura_manipulation_actions

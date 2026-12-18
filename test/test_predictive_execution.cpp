@@ -6,7 +6,7 @@
 
 namespace sura_manipulation_actions
 {
-TEST(LocalPlannerBaselineTest, StpikNominalUsesTheCruisingRate)
+TEST(LocalPlannerBaselineTest, NominalWtUsesTheCruisingRate)
 {
   LocalPlannerSettings settings;
   settings.baseline = LocalPlannerBaseline::StpikNominal;
@@ -53,6 +53,67 @@ TEST(LocalPlannerBaselineTest, StopsUntilBothTolerancesAreMetAndThenResumes)
   EXPECT_DOUBLE_EQ(settings.baselineRate(diagnostics, rate), 0.0);
 }
 
+TEST(LocalDiagnosticsTest, EmitsNominalDecisionAndRolloutWithoutASelectedRecoverySegment)
+{
+  PredictiveReference reference;
+  std::string stage, message;
+  float progress = 0.0F;
+  reference.feedback = [&](float s, const std::string & name, const std::string & payload) {
+      stage = name; message = payload; progress = s;
+    };
+  action::CheckCartesianTrajectory::Result report;
+  report.outcome = report.SUCCESS;
+  report.nominal_checked = true;
+  report.selected_strategy = "nominal";
+  report.rho = {0.5};
+  report.continuation_cost = 0.25;
+  report.segment_cost = 0.125;
+  report.decision_diagnostics.e_h_norm = 0.125;
+  report.decision_diagnostics.e_g_norm = 0.5;
+  report.decision_diagnostics.rho = std::numeric_limits<double>::quiet_NaN();
+  report.trace.emplace_back().e_g_norm = 0.25;
+  ASSERT_TRUE(report.segment.progress.empty());
+  emitLocalDiagnostics(reference, 1.0, 0.5, false, 7, &report, true, "");
+  EXPECT_EQ(stage, "local_diagnostics");
+  EXPECT_FLOAT_EQ(progress, 0.5F);
+  for (const char * expected : {"\"time\":1", "\"s\":0.5", "\"mode\":\"nominal\"", "\"disturbance_id\":7",
+      "\"selected_strategy\":\"nominal\"", "\"validated\":true", "\"outcome\":0",
+      "\"continuation_cost\":0.25", "\"segment_cost\":0.125", "\"first\":{\"e_h_norm\":0.125,\"e_g_norm\":0.5",
+      "\"rho\":null", "\"last\":{\"e_h_norm\":0,\"e_g_norm\":0.25", "\"sigma_min\":"})
+  {
+    EXPECT_NE(message.find(expected), std::string::npos) << expected << " in " << message;
+  }
+  EXPECT_EQ(message.find('\n'), std::string::npos);
+}
+
+TEST(LocalDiagnosticsTest, EmitsFailedAndMissingPredictionsWithUnavailableValues)
+{
+  PredictiveReference reference;
+  std::vector<std::string> messages;
+  reference.feedback = [&](float, const std::string & stage, const std::string & payload) {
+      EXPECT_EQ(stage, "local_diagnostics");
+      messages.push_back(payload);
+    };
+  action::CheckCartesianTrajectory::Result report;
+  report.outcome = report.FAIL;
+  report.code = "NO_LOCAL_CONTINUATION";
+  report.rho = {0.5};
+  report.decision_diagnostics.e_g_norm = 0.25;
+  report.continuation_cost = report.segment_cost = std::numeric_limits<double>::infinity();
+  emitLocalDiagnostics(reference, 2.0, 0.5, true, 7, &report, false, "Rejected \"candidate\"\n");
+  emitLocalDiagnostics(reference, 3.0, 0.5, true, 7, nullptr, false, "Controller unavailable");
+  ASSERT_EQ(messages.size(), 2u);
+  for (const char * expected : {"\"mode\":\"recovery\"", "\"selected_strategy\":null", "\"validated\":false",
+      "\"outcome\":1", "\"continuation_cost\":null", "\"segment_cost\":null", "\"e_g_norm\":0.25",
+      "Rejected \\\"candidate\\\"\\u000a"})
+  {
+    EXPECT_NE(messages[0].find(expected), std::string::npos) << expected << " in " << messages[0];
+  }
+  EXPECT_EQ(messages[0].find('\n'), std::string::npos);
+  EXPECT_NE(messages[1].find("\"outcome\":null"), std::string::npos);
+  EXPECT_NE(messages[1].find("\"first\":null,\"last\":null"), std::string::npos);
+}
+
 class LocalPlannerParameterTest : public testing::Test
 {
 protected:
@@ -78,7 +139,7 @@ TEST_F(LocalPlannerParameterTest, EveryBaselineDisablesExploration)
   EXPECT_EQ(settings.prediction.progress_policy, "full");
   EXPECT_EQ(settings.baseline, LocalPlannerBaseline::None);
   for (const auto & [name, baseline] : {
-      std::make_pair("stpik_nominal", LocalPlannerBaseline::StpikNominal),
+      std::make_pair("nominal_wt", LocalPlannerBaseline::StpikNominal),
       std::make_pair("slowed", LocalPlannerBaseline::Slowed),
       std::make_pair("stop_and_recover", LocalPlannerBaseline::StopAndRecover)})
   {
@@ -97,6 +158,9 @@ TEST_F(LocalPlannerParameterTest, RejectsUnknownPoliciesAndBaselinesAndInvalidSc
     EXPECT_FALSE(load({rclcpp::Parameter(name, "invalid")}, settings, error));
     EXPECT_NE(error.find(name), std::string::npos);
     EXPECT_NE(error.find("invalid"), std::string::npos);
+    if (std::string(name) == "local_planner.baseline") {
+      EXPECT_NE(error.find("expected none, nominal_wt, slowed or stop_and_recover"), std::string::npos);
+    }
   }
   LocalPlannerSettings settings;
   std::string error;

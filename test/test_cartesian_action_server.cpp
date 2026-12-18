@@ -257,6 +257,8 @@ protected:
         ++local_requests_;
         result->nominal_checked = true;
         result->selected_strategy = "nominal";
+        result->rho = {0.5};
+        result->decision_diagnostics.e_g_norm = 0.25;
         msg::LocalPredictionVisualization visualization;
         visualization.id = goal.prediction.visualization_id;
         visualization.explored_paths.resize(2);
@@ -273,6 +275,7 @@ protected:
         if (reject_local_.load()) {
           result->outcome = result->FAIL;
           result->code = "NO_LOCAL_CONTINUATION";
+          result->selected_strategy.clear();
           result->recovery_required = true;
           result->continuation_cost = std::numeric_limits<double>::infinity();
         } else {
@@ -379,6 +382,7 @@ protected:
     options.feedback_callback = [this](PlanHandle::SharedPtr, std::shared_ptr<const PlanAction::Feedback> msg) {
         std::lock_guard<std::mutex> lock(observation_mutex_);
         stage_ = msg->current_stage; message_ = msg->message; last_feedback_ = *msg;
+        if (stage_ == "local_diagnostics") {diagnostic_feedback_.push_back(message_);}
       };
     auto sent = client_->async_send_goal(goal, options);
     if (sent.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {return {};}
@@ -547,6 +551,7 @@ protected:
   std::atomic<double> left_position_{0.0}, right_position_{0.0};
   mutable std::mutex observation_mutex_;
   std::string stage_, message_;
+  std::vector<std::string> diagnostic_feedback_;
   trajectory_msgs::msg::JointTrajectory published_, dispatched_;
   std::string endpoint_;
   nav_msgs::msg::Path relative_view_;
@@ -1061,6 +1066,14 @@ protected:
     ASSERT_TRUE(result);
     EXPECT_GT(local_requests_.load(),0);
     EXPECT_EQ(result->success,!reject) << result->message;
+    EXPECT_TRUE(waitUntil([&] {
+      std::lock_guard<std::mutex> lock(observation_mutex_);
+      return std::any_of(diagnostic_feedback_.begin(), diagnostic_feedback_.end(), [&](const auto & message) {
+        return message.find("\"e_g_norm\":0.25") != std::string::npos &&
+          message.find(reject ? "\"selected_strategy\":null" : "\"selected_strategy\":\"nominal\"") != std::string::npos &&
+          message.find(reject ? "\"outcome\":1" : "\"outcome\":0") != std::string::npos;
+      });
+    }));
     EXPECT_TRUE(waitUntil([&] {return explored_paths_received.load();}));
     if (reject) {
       EXPECT_EQ(base_knots.load(), 0u);

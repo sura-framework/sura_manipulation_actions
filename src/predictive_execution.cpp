@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cmath>
 #include <future>
+#include <iomanip>
+#include <locale>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -31,6 +33,42 @@ struct StaleRetries
   bool exhausted = false;
   std::string reason;
 };
+
+void jsonNumber(std::ostream & out, double value)
+{
+  if (std::isfinite(value)) {out << value;} else {out << "null";}
+}
+
+void jsonString(std::ostream & out, const std::string & value)
+{
+  constexpr char hex[] = "0123456789abcdef";
+  out << '"';
+  for (unsigned char c : value) {
+    if (c == '"' || c == '\\') {out << '\\' << static_cast<char>(c);}
+    else if (c < 0x20) {out << "\\u00" << hex[c >> 4] << hex[c & 0x0f];}
+    else {out << static_cast<char>(c);}
+  }
+  out << '"';
+}
+
+template<class Sample>
+void jsonDiagnostics(std::ostream & out, const Sample & sample)
+{
+  out << '{';
+  const std::pair<const char *, double> fields[] = {
+    {"e_h_norm", sample.e_h_norm}, {"e_g_norm", sample.e_g_norm},
+    {"e_t_norm", sample.e_t_norm}, {"e_n_norm", sample.e_n_norm},
+    {"operational_coupling", sample.operational_coupling}, {"progress_predictor", sample.progress_predictor},
+    {"d_rec", sample.d_rec}, {"rho", sample.rho}, {"r_g", sample.r_g}, {"sigma_min", sample.sigma_min}};
+  bool first = true;
+  for (const auto & [name, value] : fields) {
+    if (!first) {out << ',';}
+    first = false;
+    out << '"' << name << "\":";
+    jsonNumber(out, value);
+  }
+  out << '}';
+}
 
 bool stalePrediction(const std::string & reason)
 {
@@ -333,12 +371,12 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   }
   const auto baseline_name = parameter<std::string>(node, "local_planner.baseline", "none");
   if (baseline_name == "none") {baseline = LocalPlannerBaseline::None;}
-  else if (baseline_name == "stpik_nominal") {baseline = LocalPlannerBaseline::StpikNominal;}
+  else if (baseline_name == "nominal_wt") {baseline = LocalPlannerBaseline::StpikNominal;}
   else if (baseline_name == "slowed") {baseline = LocalPlannerBaseline::Slowed;}
   else if (baseline_name == "stop_and_recover") {baseline = LocalPlannerBaseline::StopAndRecover;}
   else {
     error = "Unknown local_planner.baseline '" + baseline_name +
-      "': expected none, stpik_nominal, slowed or stop_and_recover";
+      "': expected none, nominal_wt, slowed or stop_and_recover";
     return false;
   }
   if (baseline != LocalPlannerBaseline::None) {settings.explore = false;}
@@ -531,6 +569,46 @@ void PredictivePaths::acceptVisualization(
   visualization_->header.stamp = stamp;
 }
 
+void emitLocalDiagnostics(const PredictiveReference & reference, double time, double progress,
+  bool recovering, uint64_t disturbance_id, const CheckAction::Result * report,
+  bool validated, const std::string & reason)
+{
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::setprecision(std::numeric_limits<double>::max_digits10) << "{\"time\":";
+  jsonNumber(out, time);
+  out << ",\"s\":"; jsonNumber(out, progress);
+  out << ",\"mode\":\"" << (recovering ? "recovery" : "nominal") << "\",\"disturbance_id\":" << disturbance_id
+      << ",\"validated\":" << (validated ? "true" : "false") << ",\"selected_strategy\":";
+  if (report && !report->selected_strategy.empty()) {jsonString(out, report->selected_strategy);}
+  else {out << "null";}
+  out << ",\"outcome\":";
+  if (report) {out << static_cast<unsigned>(report->outcome);} else {out << "null";}
+  out << ",\"code\":"; jsonString(out, report ? report->code : "NO_RESULT");
+  out << ",\"recovery_required\":";
+  if (report) {out << (report->recovery_required ? "true" : "false");} else {out << "null";}
+  out << ",\"reason\":"; jsonString(out, reason);
+  // The predictor fills rho at measureInitial, together with the decision
+  // diagnostics. Early action errors can carry a default-initialized result.
+  const bool decision = report && !report->rho.empty();
+  const bool trace = report && !report->trace.empty();
+  const bool computed = report && (decision || trace || report->nominal_checked);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  out << ",\"continuation_cost\":"; jsonNumber(out, computed ? report->continuation_cost : nan);
+  out << ",\"segment_cost\":"; jsonNumber(out, computed ? report->segment_cost : nan);
+  out << ",\"compute_seconds\":"; jsonNumber(out, computed ? report->compute_seconds : nan);
+  out << ",\"first\":";
+  if (decision) {jsonDiagnostics(out, report->decision_diagnostics);}
+  else if (trace) {jsonDiagnostics(out, report->trace.front());}
+  else {out << "null";}
+  out << ",\"last\":";
+  if (trace) {jsonDiagnostics(out, report->trace.back());}
+  else if (decision) {jsonDiagnostics(out, report->decision_diagnostics);}
+  else {out << "null";}
+  out << '}';
+  reference.feedback(static_cast<float>(progress), "local_diagnostics", out.str());
+}
+
 bool executePredictive(const PredictiveExecutionContext & context, const PredictiveReference & reference,
   CheckAction::Goal request_template, msg::RobotNominalReference & last, std::string & error)
 {
@@ -591,8 +669,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     double requested = 0.0;
     double dispatched = 0.0;
     double apply_at = 0.0;
-    uint64_t id = 0, epoch = 0;
-    bool ok = false, tracking_recovery = false, retryable = false;
+    uint64_t id = 0, epoch = 0, disturbance_id = 0;
+    bool ok = false, tracking_recovery = false, retryable = false, has_report = false, in_recovery = false;
     double snapshot_seconds = 0.0, check_seconds = 0.0, revalidation_seconds = 0.0;
     std::string reason;
     std::string timings() const
@@ -826,9 +904,14 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     if (worker.valid() && worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       pending = worker.get();
       if (pending->epoch != prediction_epoch.load()) {pending.reset();}
-      else if (pending->ok) {
-        const double observed = time - pending->dispatched;
-        latency = std::max(observed, 0.8 * latency + 0.2 * observed);
+      else {
+        emitLocalDiagnostics(reference, time, pending->requested, pending->in_recovery,
+          pending->disturbance_id, pending->has_report ? &pending->report : nullptr,
+          pending->ok, pending->reason);
+        if (pending->ok) {
+          const double observed = time - pending->dispatched;
+          latency = std::max(observed, 0.8 * latency + 0.2 * observed);
+        }
       }
     }
     const bool exhausted = stream.source == StreamSource::Local &&
@@ -1086,13 +1169,15 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
         std::chrono::duration<double>(context.settings.period));
       worker = std::async(std::launch::async,
         [&, goal = std::move(goal), predicted = stream, global_stream, time, offset, ahead, horizon,
-        stale_deadline, frame, epoch = prediction_epoch.load()]() mutable {
+        stale_deadline, frame, epoch = prediction_epoch.load(), disturbance_id = handled_disturbance]() mutable {
           Reply reply;
           reply.epoch = epoch;
           reply.requested = goal.prediction.start_progress;
           reply.dispatched = time;
           reply.apply_at = time + offset;
           reply.id = goal.prediction.visualization_id;
+          reply.disturbance_id = disturbance_id;
+          reply.in_recovery = goal.prediction.in_recovery;
           reply.tracking_recovery = goal.prediction.force_recovery;
           if (context.settings.prediction_in_flight->load()) {
             reply.reason = "Previous controller action still awaiting a terminal response";
@@ -1136,6 +1221,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           reply.check_seconds = std::chrono::duration<double>(Clock::now() - check_start).count();
           if (!received) {reply.retryable = true; return reply;}
           if (result.result) {
+            reply.has_report = true;
             reply.report = std::move(*result.result);
             if (!reply.report.code.empty()) {reply.reason = reply.report.code + ": " + reply.report.message;}
           }
