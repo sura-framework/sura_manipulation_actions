@@ -12,3 +12,9 @@ float64[6] delta_base
 float64 tangent_norm
 float64 normal_norm
 float64 hierarchy_error_norm
+float64 applied_tangent_norm
+float64 applied_normal_norm
+float64 initial_tangent_norm
+float64 initial_normal_norm
+float64 initial_hierarchy_error_norm
+bool relative_to_current

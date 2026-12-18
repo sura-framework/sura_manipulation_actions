@@ -5,6 +5,8 @@ float64 duration
 # Negative requests the current execution progress.
 float64 trigger_progress
 uint64 seed
+# Request a displacement from the measured state instead of a final nominal error.
+bool relative_to_current
 ---
 bool accepted
 uint64 id
