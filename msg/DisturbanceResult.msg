@@ -25,3 +25,5 @@ float64 release_residual_norm
 bool reference_reached
 bool settled_before_capture
 float64 settle_wait_seconds
+# Wall time of the asynchronous preflight planner.
+float64 plan_seconds
