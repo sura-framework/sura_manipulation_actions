@@ -781,7 +781,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
           transport + "/anchor", rclcpp::QoS(1).reliable());
       }
       disturbance.command = command;
-      disturbance.deadline = Clock::now() + std::chrono::seconds(35);
+      disturbance.deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(35.0 + injection->settle_timeout));
       disturbance.anchor = DisturbanceAnchor();
       auto & anchor = disturbance.anchor;
       anchor.id = handled_disturbance = injection->id;

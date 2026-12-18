@@ -18,3 +18,10 @@ float64 initial_tangent_norm
 float64 initial_normal_norm
 float64 initial_hierarchy_error_norm
 bool relative_to_current
+# Measured displacement at release, projected onto the basis at application start.
+float64 achieved_tangent_norm
+float64 achieved_normal_norm
+float64 release_residual_norm
+bool reference_reached
+bool settled_before_capture
+float64 settle_wait_seconds
