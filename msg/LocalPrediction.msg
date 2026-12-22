@@ -53,3 +53,6 @@ bool in_recovery
 float64 recovery_budget 1.0
 # Empty means full. Applied to geometric progress in local prediction.
 string progress_policy
+# Accept rollouts that start outside a set-based priority region (not a safety limit)
+# while they stay no farther than their start. Once back inside they must remain there.
+bool allow_region_recovery false

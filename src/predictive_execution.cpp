@@ -489,6 +489,8 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   settings.strategies = parameter<std::vector<std::string>>(node, "local_planner.strategies",
     settings.strategies);
   settings.adaptive = parameter<bool>(node, "local_planner.adaptive", settings.adaptive);
+  settings.allow_region_recovery =
+    parameter<bool>(node, "local_planner.allow_region_recovery", settings.allow_region_recovery);
   settings.posture_offsets = parameter<std::vector<double>>(node, "local_planner.posture_offsets",
     settings.posture_offsets);
   for (const auto & entry : {
@@ -956,7 +958,11 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     std::string tracking_reason;
     const bool tracking_ok = reference.track(command.phase.s, time, measured, tracking, tracking_reason);
     const bool tracking_progress = std::abs(confirmed - stall_anchor) > 1e-3;
-    if (tracking_progress || std::abs(command.phase.s - confirmed) <= 1e-4) {
+    // A tool within the rejoin tolerance of its reference is tracking it. Near the end
+    // of a path the projected progress can lag slightly without the motion being stuck.
+    const bool on_reference = tracking_ok &&
+      reference.rejoined(measured, command.phase, command.body, rejoin_position, rejoin_orientation);
+    if (tracking_progress || on_reference || std::abs(command.phase.s - confirmed) <= 1e-4) {
       stalled_for = 0.0;
       stall_anchor = confirmed;
     } else if (command.phase.s < 1.0 && std::abs(command.phase.rate) > 1e-6) {

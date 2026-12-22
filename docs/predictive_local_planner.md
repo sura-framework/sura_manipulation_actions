@@ -128,4 +128,8 @@ Un tramo local puede terminar en una postura distinta de la nominal global. El e
 
 La aceptación de tramos locales sigue usando las tolerancias de inicio de la ejecución.
 
+`local_planner.allow_region_recovery` (`false` por defecto) admite predicciones que empiezan fuera de la región de una tarea set-based prioritaria, por ejemplo el hold del otro brazo. La predicción no puede alejarse más que al empezar y, una vez dentro, no puede volver a salir. No afecta a los límites articulares ni a la autocolisión.
+
+El ejecutor no considera detenida una herramienta que está dentro de la tolerancia de empalme de su referencia.
+
 En `inject_disturbance`, `tool_displacement` (m) pide la distancia que se desplaza la herramienta en lugar de `normal_norm`. Requiere `off_manifold` y `relative_to_current: true`. El resultado incluye `applied_tool_displacement` y `achieved_tool_displacement`.
