@@ -35,9 +35,6 @@ def launch_actions(monkeypatch, tmp_path):
         launch = load_launch(filename)
         monkeypatch.setattr(launch, "Node", dict)
         monkeypatch.setattr(launch, "LifecycleNode", dict, raising=False)
-        if hasattr(launch, "_launch_setup"):
-            monkeypatch.setattr(launch, "ComposableNodeContainer", dict)
-            monkeypatch.setattr(launch, "ComposableNode", dict)
         context = LaunchContext()
         context.launch_configurations.update(
             robot_namespace=namespace, description_profile=description_profile,
@@ -220,17 +217,6 @@ def test_girona_profile(layout, launch_actions, monkeypatch, tmp_path):
     planner = "bimanual_cartesian" if layout == "dual" else "cartesian"
     assert parameters(standalone, planner)["arm_names"] == arm_names
     assert parameters(standalone, planner)["joint_states_topic"] == "/girona500/bravo/joint_states"
-
-    hybrid = launch_actions("girona500", profile_name, execution_backend="task",
-                            filename="manipulation_hybrid_planning_actions.launch.py")
-    assert ("hybrid_planning_right_container" in hybrid) == (layout == "dual")
-    left_container = hybrid["hybrid_planning_left_container"]
-    local = next(node for node in left_container["composable_node_descriptions"]
-                 if node["name"] == "local_planner")
-    assert local["parameters"][1]["local_solution_topic"] == (
-        f"{manager}/task_priority/tasks/left_joint_trajectory/joint_trajectory")
-    assert hybrid["hybrid_plan_joint_trajectory_action_server"]["parameters"][-1][
-        "left_joint_names"] == joint["left_joint_names"]
 
     rviz = launch_actions("girona500", profile_name, filename="manipulation_rviz.launch.py")
     assert str(share / "moveit2/kinematics.yaml") in rviz["rviz2_manipulation"]["parameters"]

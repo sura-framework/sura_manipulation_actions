@@ -158,26 +158,6 @@ target_link_libraries(plan_joint_trajectory_action_server
   yaml-cpp
 )
 
-add_executable(hybrid_plan_joint_trajectory_action_server
-  src/hybrid_plan_joint_trajectory_action_server.cpp
-)
-target_include_directories(hybrid_plan_joint_trajectory_action_server
-  PRIVATE
-    include
-)
-ament_target_dependencies(hybrid_plan_joint_trajectory_action_server
-  ament_index_cpp
-  moveit_core
-  moveit_msgs
-  moveit_ros_planning
-  rclcpp
-  rclcpp_action
-)
-target_link_libraries(hybrid_plan_joint_trajectory_action_server
-  "${cpp_typesupport_target}"
-  yaml-cpp
-)
-
 add_executable(plan_bimanual_joint_trajectory_action_server
   src/plan_bimanual_joint_trajectory_action_server.cpp
 )
@@ -205,7 +185,6 @@ target_link_libraries(plan_bimanual_joint_trajectory_action_server
 install(
   TARGETS
     plan_joint_trajectory_action_server
-    hybrid_plan_joint_trajectory_action_server
     plan_bimanual_joint_trajectory_action_server
     plan_bimanual_cartesian_trajectory_action_server
     plan_cartesian_trajectory_action_server

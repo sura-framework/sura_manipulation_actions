@@ -1,11 +1,9 @@
 """Unified manipulation action servers, with manual lifecycle/backend activation."""
-import os
 import subprocess
 
 import yaml
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
-from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import LifecycleNode, Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -158,19 +156,6 @@ def _setup(context):
             marker_parameters[f"arms.{arm}.tip_frame"] = tool
         actions.append(Node(package="task_priority_kinematic_control_rqt", executable="planning_marker_server",
             name="planning_marker_server", output="screen", parameters=[marker_parameters]))
-    if settings.arms and enabled("launch_hybrid"):
-        if source_node:
-            raise RuntimeError("Remote robot_description is supported by the unified action servers; "
-                               "launch_hybrid must remain false.")
-        arguments = dict(
-            settings.description_arguments,
-            robot_namespace=namespace, description_profile=arg("description_profile"),
-            moveit_namespace=arg("moveit_namespace"), execution_backend=arg("execution_backend"),
-            use_sim_time=arg("use_sim_time"), use_rviz="false",
-            predefined_poses_file=joint["predefined_poses_file"], joint_states_topic=joint["joint_states_topic"])
-        actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            os.path.join(settings.share, "launch", "manipulation_hybrid_planning_actions.launch.py")),
-            launch_arguments=arguments.items()))
     if enabled("use_rviz"):
         actions.append(Node(package="rviz2", executable="rviz2", name="rviz2_manipulation", output="screen",
             arguments=["-d", arg("rviz_config_file") or settings.rviz_config("manipulation_planning.rviz")],
@@ -199,7 +184,7 @@ def generate_launch_description():
         "robot_description_source_node": "", "robot_description_timeout": "10.0",
         "use_sim_time": "false", "use_rviz": "false", "use_rqt": "false",
         "rviz_config_file": "",
-        "launch_joint": "true", "launch_bimanual_joint": "true", "launch_cartesian": "true", "launch_bimanual_cartesian": "true", "launch_hybrid": "false",
+        "launch_joint": "true", "launch_bimanual_joint": "true", "launch_cartesian": "true", "launch_bimanual_cartesian": "true",
         "launch_marker_visualization": "true",
         "launch_planning_markers": "true",
     }

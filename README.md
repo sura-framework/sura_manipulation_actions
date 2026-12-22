@@ -67,32 +67,6 @@ O también puedes lanzarlo como:
 ros2 launch sura_manipulation_actions manipulation_actions.launch.py execution_backend:=task
 ```
 
-## Hybrid Planning
-
-Para usar la arquitectura Hybrid Planning de MoveIt:
-
-```bash
-ros2 launch sura_manipulation_actions manipulation_hybrid_planning_actions.launch.py
-```
-
-La action expuesta es:
-
-```text
-/cirtesub/manipulation/hybrid_plan_joint_trajectory
-```
-
-Usa el mismo tipo `sura_manipulation_actions/action/PlanJointTrajectory`. En este modo Hybrid Planning planifica y ejecuta online mediante el planner global y local de MoveIt, por lo que el campo `execute` se acepta por compatibilidad pero no deja una trayectoria pendiente.
-
-```bash
-ros2 launch sura_manipulation_actions manipulation_hybrid_planning_actions.launch.py execution_backend:=controller
-ros2 launch sura_manipulation_actions manipulation_hybrid_planning_actions.launch.py execution_backend:=task
-```
-
-`execution_backend:=controller` publica la solucion local hacia los `JointTrajectoryController`; `execution_backend:=task` la publica hacia las tareas `left_joint_trajectory` y `right_joint_trajectory` del task priority controller.
-
-El servidor hybrid queda disponible al arrancar el launch; no necesita `ros2 lifecycle set configure/activate`.
-Este modo no cambia controladores automaticamente; deja activo antes el JTC o task priority que quieras usar. Para evitar bloqueos durante pruebas, el wrapper cancela el goal si MoveIt Hybrid Planning no devuelve resultado antes de `hybrid_result_timeout`.
-
 Por defecto usa la descripcion de `cirtesub_description`:
 
 - URDF: `urdf/cirtesub_dual_alpha.urdf.xacro`
@@ -108,7 +82,7 @@ ros2 launch sura_manipulation_actions manipulation_actions.launch.py robot_names
 ros2 launch sura_manipulation_actions manipulation_actions.launch.py robot_namespace:=girona500 description_profile:=single_bravo
 ```
 
-Los launches de Cartesian, Hybrid Planning y RViz también aceptan `robot_namespace` y `description_profile`. Con `single_bravo`, el brazo se identifica como `left` o `bravo`.
+Los launches de Cartesian y RViz también aceptan `robot_namespace` y `description_profile`. Con `single_bravo`, el brazo se identifica como `left` o `bravo`.
 
 ## Lifecycle: configure y activate
 
