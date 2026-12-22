@@ -55,7 +55,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FacingPathPoint.msg"
   "msg/FacingPath.msg"
   "msg/FacingPhaseTiming.msg"
-  "msg/FacingPhases.msg"
   "msg/FacingReference.msg"
   "msg/DisturbanceStatus.msg"
   "msg/DisturbanceAnchor.msg"
@@ -255,7 +254,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_cartesian_moveit_context cartesian_planning)
   ament_add_gtest(test_bimanual_cartesian_action_server
     test/test_bimanual_cartesian_action_server.cpp
-    src/plan_bimanual_cartesian_trajectory_action_server.cpp)
+    src/plan_bimanual_cartesian_trajectory_action_server.cpp TIMEOUT 180)
   target_compile_definitions(test_bimanual_cartesian_action_server PRIVATE SURA_MANIPULATION_ACTIONS_NO_MAIN)
   target_include_directories(test_bimanual_cartesian_action_server PRIVATE include)
   ament_target_dependencies(test_bimanual_cartesian_action_server

@@ -23,7 +23,7 @@
 #include "sura_manipulation_actions/action/check_cartesian_trajectory.hpp"
 #include "sura_manipulation_actions/action/prepare_cartesian_posture.hpp"
 #include "sura_manipulation_actions/action/plan_bimanual_cartesian_trajectory.hpp"
-#include "sura_manipulation_actions/bimanual_cartesian_planner.hpp"
+#include "sura_manipulation_actions/cartesian_plan.hpp"
 #include "sura_manipulation_actions/cartesian_moveit_context.hpp"
 #include "sura_manipulation_actions/cartesian_trajectory_visualization.hpp"
 #include "sura_manipulation_actions/facing_messages.hpp"

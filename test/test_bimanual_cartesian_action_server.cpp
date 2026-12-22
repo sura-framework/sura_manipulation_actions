@@ -780,7 +780,9 @@ TEST_F(CartesianActionServerTest, InactiveControllerRetainsPlanAndManualActivati
   controller_active_.store(false);
   facing_ready_.store(true);
   follow_facing_.store(true);
-  auto handle = sendGoal(goal(true));
+  auto request = goal(true);
+  request.velocity_scaling = request.acceleration_scaling = 1.0;
+  auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("activate controller");}));
@@ -838,7 +840,11 @@ TEST_F(CartesianActionServerTest, PerGoalTimingFactorsChangeDurationAndSurvivePe
   ASSERT_EQ(slow_result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
   // Above the configured 0.1 defaults: the check before motion must retain 1.0.
-  {std::lock_guard<std::mutex> lock(observation_mutex_); stage_.clear();}
+  {
+    std::lock_guard<std::mutex> lock(observation_mutex_);
+    stage_.clear();
+    followers_enabled_ = true;  // The cancellation disabled them; the operator enables them again.
+  }
   auto fast = goal();
   fast.velocity_scaling = fast.acceleration_scaling = 1.0;
   auto fast_handle = sendGoal(fast);
@@ -879,7 +885,9 @@ TEST_F(CartesianActionServerTest, InactiveLifecycleKeepsNewPlanPendingUntilActiv
   facing_ready_.store(true);
   follow_facing_.store(true);
   ASSERT_EQ(server_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
-  auto handle = sendGoal(goal(true));
+  auto request = goal(true);
+  request.velocity_scaling = request.acceleration_scaling = 1.0;
+  auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("planner lifecycle");}));
