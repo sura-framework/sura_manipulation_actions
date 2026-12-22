@@ -36,12 +36,11 @@ Los timeouts de feedforward y trayectorias usan un reloj monotónico inyectable.
 El worker lo avanza con tiempo simulado; no necesita que avance ROS time real.
 La simulación es cinemática. La ejecución conserva sus comprobaciones por TF.
 
-Se copian FramePose, EndEffectorPose/Position/Orientation, EndEffectorsRelativePose,
+Se copian FramePose, EndEffectorPose/Position/Orientation,
 JointNominal, BaseYaw, JointLimits, StabilizeLimits y SelfCollisionAvoidance.
 JointTrajectory/BasePoseTrajectory se admiten en reposo o manteniendo el último
 punto; una trayectoria competidora devuelve `ACTIVE_TASK_BUSY`. Una tarea
-habilitada no soportada, como EndEffectorPlanRelativePose con planificador
-asíncrono, devuelve `UNSUPPORTED_ACTIVE_TASK`; nunca se omite silenciosamente.
+habilitada no soportada devuelve `UNSUPPORTED_ACTIVE_TASK`; nunca se omite silenciosamente.
 Un backend sin clon independiente deja la comprobación no disponible.
 
 ## Parámetros
