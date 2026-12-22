@@ -5,7 +5,6 @@
 #include <cmath>
 #include <future>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -280,12 +279,6 @@ PlanCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle::State 
       }
       arm.joint_names = activeVariables(group);
       if (arm.joint_names.empty()) {throw std::runtime_error("Arm group contains no active joints: " + arm.name);}
-    }
-    for (const auto & entry : arms_) {
-      const auto * group = model->getJointModelGroup(entry.second.group_name);
-      if (reference_frame_ != model->getModelFrame() &&
-        group->getUpdatedLinkModelsSet().count(model->getLinkModel(reference_frame_)))
-      {throw std::runtime_error("reference_frame must be independent of the selected arm");}
     }
     if (fixed_frame_.empty()) {fixed_frame_ = model->getModelFrame();}
     predictive_paths_.configure(moveit_node_, topic("manipulation"), false);
