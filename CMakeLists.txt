@@ -21,8 +21,6 @@ find_package(moveit_core REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(moveit_ros_planning REQUIRED)
 find_package(nav_msgs REQUIRED)
-find_package(osqp_vendor REQUIRED)
-find_package(osqp REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp_action REQUIRED)
@@ -51,7 +49,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/PostureTaskCost.msg"
   "msg/PosturePreparationSummary.msg"
   "action/PrepareCartesianPosture.action"
-  "msg/BaseMotionLimits.msg"
   "msg/TrajectoryTrackingTolerances.msg"
   "msg/PlanningTargetState.msg"
   "msg/RobotNominalReference.msg"
@@ -66,7 +63,6 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/InjectDisturbance.srv"
   "srv/UpdatePlanningTarget.srv"
   "srv/CheckFacingExecution.srv"
-  "action/FollowCartesianTrajectory.action"
   "action/PlanJointTrajectory.action"
   "action/PlanBimanualJointTrajectory.action"
   "action/PlanBimanualCartesianTrajectory.action"
@@ -92,20 +88,17 @@ add_library(trajectory_execution STATIC src/trajectory_execution.cpp)
 target_include_directories(trajectory_execution PUBLIC include)
 ament_target_dependencies(trajectory_execution control_msgs rclcpp rclcpp_action trajectory_msgs)
 
-add_library(bimanual_cartesian_planning STATIC
-  src/bimanual_cartesian_planner.cpp
+add_library(cartesian_planning STATIC
   src/predictive_execution.cpp
   src/geometric_facing_plan.cpp
-  src/controller_collision_model.cpp
-  src/cartesian_trajectory_timing.cpp
   src/cartesian_moveit_context.cpp
   src/cartesian_trajectory_visualization.cpp
 )
-target_include_directories(bimanual_cartesian_planning PUBLIC include)
-ament_target_dependencies(bimanual_cartesian_planning
+target_include_directories(cartesian_planning PUBLIC include)
+ament_target_dependencies(cartesian_planning
   geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp rclcpp_action
   rclcpp_lifecycle sensor_msgs tf2 tf2_ros trajectory_msgs visualization_msgs)
-target_link_libraries(bimanual_cartesian_planning Eigen3::Eigen osqp::osqp "${cpp_typesupport_target}")
+target_link_libraries(cartesian_planning Eigen3::Eigen "${cpp_typesupport_target}")
 
 add_executable(plan_bimanual_cartesian_trajectory_action_server
   src/plan_bimanual_cartesian_trajectory_action_server.cpp)
@@ -115,7 +108,7 @@ ament_target_dependencies(plan_bimanual_cartesian_trajectory_action_server
   nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs tf2 tf2_ros
   trajectory_msgs visualization_msgs)
 target_link_libraries(plan_bimanual_cartesian_trajectory_action_server
-  bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")
+  cartesian_planning "${cpp_typesupport_target}")
 
 add_executable(plan_cartesian_trajectory_action_server
   src/plan_cartesian_trajectory_action_server.cpp
@@ -126,7 +119,7 @@ ament_target_dependencies(plan_cartesian_trajectory_action_server
   nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs tf2 tf2_ros
   trajectory_msgs visualization_msgs)
 target_link_libraries(plan_cartesian_trajectory_action_server
-  bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")
+  cartesian_planning "${cpp_typesupport_target}")
 
 add_executable(plan_joint_trajectory_action_server
   src/plan_joint_trajectory_action_server.cpp
@@ -239,19 +232,15 @@ if(BUILD_TESTING)
   ament_target_dependencies(test_predictive_execution
     geometry_msgs moveit_core moveit_msgs moveit_ros_planning nav_msgs rclcpp rclcpp_action
     rclcpp_lifecycle sensor_msgs tf2 tf2_ros trajectory_msgs visualization_msgs)
-  target_link_libraries(test_predictive_execution bimanual_cartesian_planning)
+  target_link_libraries(test_predictive_execution cartesian_planning)
   ament_add_gtest(test_facing_tracking test/test_facing_tracking.cpp)
   target_include_directories(test_facing_tracking PRIVATE include)
   target_link_libraries(test_facing_tracking Eigen3::Eigen)
-  ament_add_gtest(test_bimanual_cartesian_planner test/test_bimanual_cartesian_planner.cpp)
-  target_include_directories(test_bimanual_cartesian_planner PRIVATE include)
-  ament_target_dependencies(test_bimanual_cartesian_planner
+  ament_add_gtest(test_geometric_facing_plan test/test_geometric_facing_plan.cpp)
+  target_include_directories(test_geometric_facing_plan PRIVATE include)
+  ament_target_dependencies(test_geometric_facing_plan
     geometry_msgs moveit_core moveit_msgs moveit_ros_planning shape_msgs srdfdom trajectory_msgs urdf)
-  target_link_libraries(test_bimanual_cartesian_planner bimanual_cartesian_planning)
-  ament_add_gtest(test_controller_collision_model test/test_controller_collision_model.cpp)
-  target_include_directories(test_controller_collision_model PRIVATE include)
-  ament_target_dependencies(test_controller_collision_model moveit_core srdfdom urdf)
-  target_link_libraries(test_controller_collision_model bimanual_cartesian_planning)
+  target_link_libraries(test_geometric_facing_plan cartesian_planning)
   ament_add_gtest(test_base_trajectory_sampling test/test_base_trajectory_sampling.cpp)
   target_include_directories(test_base_trajectory_sampling PRIVATE include)
   ament_target_dependencies(test_base_trajectory_sampling geometry_msgs trajectory_msgs)
@@ -263,7 +252,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_cartesian_moveit_context test/test_cartesian_moveit_context.cpp)
   ament_target_dependencies(test_cartesian_moveit_context
     geometry_msgs moveit_core moveit_msgs moveit_ros_planning rclcpp sensor_msgs tf2_ros)
-  target_link_libraries(test_cartesian_moveit_context bimanual_cartesian_planning)
+  target_link_libraries(test_cartesian_moveit_context cartesian_planning)
   ament_add_gtest(test_bimanual_cartesian_action_server
     test/test_bimanual_cartesian_action_server.cpp
     src/plan_bimanual_cartesian_trajectory_action_server.cpp)
@@ -274,7 +263,7 @@ if(BUILD_TESTING)
     moveit_ros_planning nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs
     tf2 tf2_ros trajectory_msgs visualization_msgs)
   target_link_libraries(test_bimanual_cartesian_action_server
-    bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")
+    cartesian_planning "${cpp_typesupport_target}")
   ament_add_gtest(test_cartesian_action_server
     test/test_cartesian_action_server.cpp src/plan_cartesian_trajectory_action_server.cpp
     src/cartesian_pose_execution.cpp)
@@ -285,7 +274,7 @@ if(BUILD_TESTING)
     moveit_ros_planning nav_msgs rcl_interfaces rclcpp rclcpp_action rclcpp_lifecycle sensor_msgs std_srvs
     tf2 tf2_ros trajectory_msgs visualization_msgs)
   target_link_libraries(test_cartesian_action_server
-    bimanual_cartesian_planning trajectory_execution "${cpp_typesupport_target}")
+    cartesian_planning "${cpp_typesupport_target}")
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)
@@ -294,6 +283,6 @@ endif()
 
 ament_export_include_directories(include)
 ament_export_dependencies(
-  rosidl_default_runtime builtin_interfaces Eigen3 osqp_vendor osqp moveit_msgs
+  rosidl_default_runtime builtin_interfaces Eigen3 moveit_msgs
   geometry_msgs nav_msgs std_msgs trajectory_msgs)
 ament_package()

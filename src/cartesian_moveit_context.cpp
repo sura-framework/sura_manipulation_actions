@@ -272,63 +272,6 @@ bool CartesianMoveItContext::observedState(
   return false;
 }
 
-bool CartesianMoveItContext::transformTarget(
-  planning_scene::PlanningScenePtr & scene,
-  const geometry_msgs::msg::PoseStamped & target, double max_age,
-  Eigen::Isometry3d & model_target, Eigen::Isometry3d & model_from_reference,
-  std::string & error) const
-{
-  try {
-    const auto clock_type = node_->get_clock()->get_clock_type();
-    const auto frame = target.header.frame_id.empty() ? model_->getModelFrame() : target.header.frame_id;
-    rclcpp::Time stamp(target.header.stamp, clock_type);
-    const bool floating = model_->getRootJoint()->getType() == moveit::core::JointModel::FLOATING;
-    if (stamp.nanoseconds() == 0) {
-      // Select the oldest latest dynamic stamp, then read every transform there.
-      for (const auto & source : {frame, floating ? model_->getRootLinkName() : model_->getModelFrame()}) {
-        if (source == model_->getModelFrame()) {continue;}
-        const auto latest = tf_buffer_->lookupTransform(model_->getModelFrame(), source, tf2::TimePointZero);
-        const rclcpp::Time candidate(latest.header.stamp, clock_type);
-        if (candidate.nanoseconds() && (!stamp.nanoseconds() || candidate < stamp)) {stamp = candidate;}
-      }
-    }
-    if (stamp.nanoseconds() && std::abs((node_->now() - stamp).seconds()) > max_age) {
-      error = "Target/base TF timestamp is outside current_state_max_age";
-      return false;
-    }
-    auto transform = [&](const std::string & source) {
-        Eigen::Isometry3d result = Eigen::Isometry3d::Identity();
-        if (source == model_->getModelFrame()) {return result;}
-        const auto msg = tf_buffer_->lookupTransform(model_->getModelFrame(), source, stamp);
-        const auto & t = msg.transform.translation;
-        const auto & q = msg.transform.rotation;
-        Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
-        if (!rotation.coeffs().allFinite() || rotation.norm() < 1e-12 ||
-          !Eigen::Vector3d(t.x, t.y, t.z).allFinite()) {throw std::runtime_error("Invalid TF transform");}
-        result.translation() = Eigen::Vector3d(t.x, t.y, t.z);
-        result.linear() = rotation.normalized().toRotationMatrix();
-        return result;
-      };
-    model_from_reference = transform(frame);
-    const auto & p = target.pose.position;
-    const auto & q = target.pose.orientation;
-    Eigen::Isometry3d input = Eigen::Isometry3d::Identity();
-    input.translation() = Eigen::Vector3d(p.x, p.y, p.z);
-    input.linear() = Eigen::Quaterniond(q.w, q.x, q.y, q.z).normalized().toRotationMatrix();
-    model_target = model_from_reference * input;
-    if (floating) {
-      auto & state = scene->getCurrentStateNonConst();
-      state.setJointPositions(model_->getRootJoint(), transform(model_->getRootLinkName()));
-      state.update();
-    }
-    error.clear();
-    return true;
-  } catch (const std::exception & ex) {
-    error = std::string("Resolving target/base frames: ") + ex.what();
-    return false;
-  }
-}
-
 void CartesianMoveItContext::display(const robot_trajectory::RobotTrajectory & trajectory) const
 {
   moveit_msgs::msg::DisplayTrajectory msg;

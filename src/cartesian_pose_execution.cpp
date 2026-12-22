@@ -160,7 +160,7 @@ bool PlanCartesianTrajectoryActionServer::readUseOffset(
   error = "use_offset must be a boolean parameter"; return false;
 }
 
-void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<PendingPlan> & pending)
+void PlanCartesianTrajectoryActionServer::planGoal(const std::shared_ptr<PendingPlan> & pending)
 {
   try {
     const auto planning_deadline = std::chrono::steady_clock::now() +
@@ -176,7 +176,7 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
       // Without a reachable controller at planning time the plan is for the tool; execution rechecks.
       std::string offset_error;
       bool use_offset = false;
-      if (!readUseOffset(*pending, use_offset, std::min(execution_options_.controller_wait_timeout, 1.0), offset_error)) {
+      if (!readUseOffset(*pending, use_offset, std::min(controller_wait_timeout_, 1.0), offset_error)) {
         if (pending->use_predictive_local_planner) {
           predictive_reason = "Predictive planning unavailable: " + offset_error;
           pending->use_predictive_local_planner = false;
@@ -206,10 +206,10 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
         reference_frame_, input.header.frame_id,
         rclcpp::Time(input.header.stamp, get_clock()->get_clock_type())).transform);
     }
-    pending->goal.relative_target = world_from_input * pending->goal.relative_target;
+    pending->goal.target = world_from_input * pending->goal.target;
     pending->goal.world_from_tolerance = world_from_input;
     const auto & options = pending->options;
-    if (!pending->pose_path.init(pending->pose_start, pending->goal.relative_target,
+    if (!pending->pose_path.init(pending->pose_start, pending->goal.target,
         pose_linear_velocity_ * options.velocity_scaling,
         pose_angular_velocity_ * options.velocity_scaling,
         pose_linear_acceleration_ * options.acceleration_scaling,
@@ -261,14 +261,14 @@ void PlanCartesianTrajectoryActionServer::planPoseGoal(const std::shared_ptr<Pen
       {std::lock_guard<std::mutex> lock(mutex_);
         if (pending_ != pending || stage_ != Stage::Pending) {return;}
         stage_ = Stage::Executing;}
-      executePosePlan(pending);
+      executePlan(pending);
     }
   } catch (const std::exception & exception) {
     finish(pending, false, "Pose planning exception: " + std::string(exception.what()));
   }
 }
 
-bool PlanCartesianTrajectoryActionServer::validatePosePending(const PendingPlan & pending, std::string & error) const
+bool PlanCartesianTrajectoryActionServer::validatePending(const PendingPlan & pending, std::string & error) const
 {
   Eigen::Isometry3d measured;
   if (!readTipPose(pending, measured, error)) {return false;}
@@ -279,17 +279,17 @@ bool PlanCartesianTrajectoryActionServer::validatePosePending(const PendingPlan 
   return true;
 }
 
-bool PlanCartesianTrajectoryActionServer::poseBackendReady(
+bool PlanCartesianTrajectoryActionServer::poseTaskReady(
   PendingPlan & pending, bool & auto_update, std::string & error)
 {
-  if (!backendReady(pending, error)) {return false;}
+  if (!controllerReady(pending, error)) {return false;}
   const auto & endpoint = pose_endpoints_.at(pending.arm.name);
   {
     bool use_offset_now = false;
     // The controller can be slow to serve parameters while it replans; retry before giving up.
     bool read = false;
     for (int attempt = 0; attempt < 3 && !read; ++attempt) {
-      read = readUseOffset(pending, use_offset_now, execution_options_.controller_wait_timeout, error);
+      read = readUseOffset(pending, use_offset_now, controller_wait_timeout_, error);
     }
     if (!read) {return false;}
     if (use_offset_now != pending.use_tip_offset) {
@@ -302,7 +302,7 @@ bool PlanCartesianTrajectoryActionServer::poseBackendReady(
   auto input = std::make_shared<GetParameters::Request>();
   const auto prefix = "tasks." + endpoint.task_id + ".";
   input->names = {"world_frame", prefix + "frame_id", prefix + "plugin", prefix + "auto_update_target_pose"};
-  const auto response = request<GetParameters>(client, input, execution_options_.controller_wait_timeout, error,
+  const auto response = request<GetParameters>(client, input, controller_wait_timeout_, error,
     [this, &pending]() {return stopped_.load() || pending.handle->is_canceling() || !execution_active_.load();});
   if (!response) {return false;}
   const auto & values = response->values;
@@ -323,7 +323,7 @@ bool PlanCartesianTrajectoryActionServer::poseBackendReady(
     auto mask_request = std::make_shared<GetParameters::Request>();
     mask_request->names = {prefix + "activation"};
     const auto mask_response = request<GetParameters>(client, mask_request,
-      execution_options_.controller_wait_timeout, error,
+      controller_wait_timeout_, error,
       [this, &pending]() {return stopped_.load() || pending.handle->is_canceling() || !execution_active_.load();});
     if (!mask_response) {return false;}
     if (mask_response->values.size() != 1 ||
@@ -583,7 +583,7 @@ bool PlanCartesianTrajectoryActionServer::executePredictive(const PendingPlan & 
     reference, std::move(request_template), last, error);
 }
 
-void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<PendingPlan> & pending)
+void PlanCartesianTrajectoryActionServer::executePlan(const std::shared_ptr<PendingPlan> & pending)
 {
   std::string error;
   bool auto_update = true;
@@ -637,7 +637,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
     bool prepared = false;
     while (!canceled()) {
       const bool refined = pending->proposal.level == "ip" || pending->wants_nominal;
-      if (!poseBackendReady(*pending, auto_update, error)) {
+      if (!poseTaskReady(*pending, auto_update, error)) {
         if (refined) {
           if (select_earlier_plan()) {continue;}
           finish(pending, false, error); return;
@@ -646,7 +646,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         else {retain(pending, error + "; plan retained. Check the pose task and retry execution");}
         return;
       }
-      if (!validatePosePending(*pending, error)) {finish(pending, false, error); return;}
+      if (!validatePending(*pending, error)) {finish(pending, false, error); return;}
       if (!refined) {break;}
       const auto deadline = [&] {
           return std::chrono::steady_clock::now() + std::chrono::duration<double>(stpik_timeout_);
@@ -675,12 +675,12 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         return;
       }
       // The hardware and effective task settings can change while checking.
-      if (!poseBackendReady(*pending, auto_update, error)) {
+      if (!poseTaskReady(*pending, auto_update, error)) {
         if (canceled()) {finish(pending, false, "Pose execution canceled");}
         else {retain(pending, error + "; plan retained; retry execution");}
         return;
       }
-      if (!validatePosePending(*pending, error)) {finish(pending, false, error); return;}
+      if (!validatePending(*pending, error)) {finish(pending, false, error); return;}
       if (!measure_recheck([&] {return checkPoseTrajectory(*pending, validation_id, retryable, error);})) {
         if (canceled()) {finish(pending, false, "Pose execution canceled during STPIK revalidation");}
         else if (retryable) {retain(pending, error + "; plan retained; retry execution");}
@@ -695,11 +695,11 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
     touched = true;
     publish_zero();
     endpoint.target->publish(poseMessage(measured, reference_frame_, now()));
-    if (!setAutoUpdate(setter, parameter_name, false, execution_options_.controller_wait_timeout, error)) {
+    if (!setAutoUpdate(setter, parameter_name, false, controller_wait_timeout_, error)) {
       throw std::runtime_error("Cannot disable automatic pose capture: " + error);
     }
     if (canceled()) {throw std::runtime_error("Pose execution canceled");}
-    if (!validatePosePending(*pending, error)) {throw std::runtime_error(error);}
+    if (!validatePending(*pending, error)) {throw std::runtime_error(error);}
     predictive_paths_.clear(reference_frame_, now());
     if (predictive) {
       success = executePredictive(*pending,last_predictive_reference,error);
@@ -783,7 +783,7 @@ void PlanCartesianTrajectoryActionServer::executePosePlan(const std::shared_ptr<
         }
       }
       std::string restore_error;
-      if (!setAutoUpdate(setter, parameter_name, auto_update, execution_options_.controller_wait_timeout, restore_error)) {
+      if (!setAutoUpdate(setter, parameter_name, auto_update, controller_wait_timeout_, restore_error)) {
         success = false; error += "; restoring auto_update_target_pose failed: " + restore_error;
       }
     } catch (const std::exception & exception) {

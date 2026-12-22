@@ -6,7 +6,7 @@
 
 #include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
-#include "sura_manipulation_actions/bimanual_cartesian_planner.hpp"
+#include "sura_manipulation_actions/cartesian_plan.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_ros/transform_listener.h"
 #include "visualization_msgs/msg/marker_array.hpp"
@@ -37,11 +37,8 @@ public:
     const bimanual_cartesian::PlannedTrajectory & plan,
     const bimanual_cartesian::Arm & arm_a, const bimanual_cartesian::Arm & arm_b,
     const CartesianViews & simulated);
-  CartesianViews publishSingleArm(
-    const bimanual_cartesian::PlannedTrajectory & plan,
-    const bimanual_cartesian::Arm & arm);
   CartesianViews publishPosePath(const nav_msgs::msg::Path & desired);
-  // Publish a whole-body nominal of the Pose backend (base path and both arms) and
+  // Publish a whole-body nominal of a single-arm plan (base path and both arms) and
   // add its base path to `views` and the refreshed path cache.
   void publishPoseNominal(
     const trajectory_msgs::msg::JointTrajectory & joints,

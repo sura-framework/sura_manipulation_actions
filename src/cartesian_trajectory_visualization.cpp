@@ -244,64 +244,6 @@ CartesianViews CartesianTrajectoryVisualization::publish(
   return views;
 }
 
-CartesianViews CartesianTrajectoryVisualization::publishSingleArm(
-  const bimanual_cartesian::PlannedTrajectory & plan, const bimanual_cartesian::Arm & arm)
-{
-  CartesianViews views;
-  views.arm_b_path.header.frame_id = plan.reference_frame;
-  views.arm_b_path.header.stamp = rclcpp::Time(0, 0, node_->get_clock()->get_clock_type());
-  views.desired_relative_path.header = views.arm_b_path.header;
-  views.base_path.header = views.arm_b_path.header;
-  for (const auto & point : plan.base_trajectory.points) {
-    if (point.transforms.empty()) {continue;}
-    geometry_msgs::msg::PoseStamped pose;
-    pose.header = views.base_path.header;
-    pose.pose.position.x = point.transforms.front().translation.x;
-    pose.pose.position.y = point.transforms.front().translation.y;
-    pose.pose.position.z = point.transforms.front().translation.z;
-    pose.pose.orientation = point.transforms.front().rotation;
-    views.base_path.poses.push_back(pose);
-  }
-  const Eigen::Isometry3d reference_from_model = plan.model_from_reference.inverse();
-  for (std::size_t i = 0; i < plan.trajectory->getWayPointCount(); ++i) {
-    geometry_msgs::msg::PoseStamped pose;
-    pose.header = views.arm_b_path.header;
-    pose.pose = poseMessage(reference_from_model *
-      plan.trajectory->getWayPoint(i).getGlobalLinkTransform(arm.tip_frame));
-    views.arm_b_path.poses.push_back(pose);
-    pose.pose = poseMessage(bimanual_cartesian::BimanualCartesianPlanner::interpolateRelativePose(
-      plan.initial_relative_pose, plan.relative_target, plan.progress_values.at(i)));
-    views.desired_relative_path.poses.push_back(pose);
-  }
-  auto joints = plan.joint_trajectory;
-  joints.header.stamp = node_->now();
-  joint_pub_->publish(joints);
-  if (base_trajectory_pub_) {base_trajectory_pub_->publish(plan.base_trajectory);}
-  visualization_msgs::msg::MarkerArray markers;
-  if (publish_paths_) {
-    std::lock_guard<std::mutex> lock(path_cache_->mutex);
-    path_cache_->views = views;
-    path_cache_->ready = true;
-    arm_b_pub_->publish(views.arm_b_path);
-    desired_pub_->publish(views.desired_relative_path);
-    if (base_path_pub_) {base_path_pub_->publish(views.base_path);}
-    markers.markers.push_back(pathMarker(views.base_path,
-      marker_namespace_ + "/base_path", 0.2F, 0.6F, 1.0F));
-    markers.markers.push_back(pathMarker(views.arm_b_path,
-      marker_namespace_ + "/planned_path", 0.0F, 1.0F, 0.5F));
-    markers.markers.push_back(pathMarker(views.desired_relative_path,
-      marker_namespace_ + "/desired_path", 0.7F, 0.3F, 1.0F, true));
-  }
-  if (publish_markers_) {
-    appendPoseAxes(markers, views.arm_b_path.header,
-      marker_namespace_ + "/target", plan.relative_target, 0.06);
-    appendPoseAxes(markers, views.arm_b_path.header, marker_namespace_ + "/final",
-      reference_from_model * plan.trajectory->getLastWayPoint().getGlobalLinkTransform(arm.tip_frame), 0.04);
-  }
-  if (!markers.markers.empty()) {marker_pub_->publish(markers);}
-  return views;
-}
-
 CartesianViews CartesianTrajectoryVisualization::publishPosePath(const nav_msgs::msg::Path & desired)
 {
   CartesianViews views;

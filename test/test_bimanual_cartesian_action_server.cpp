@@ -32,8 +32,6 @@ namespace
 {
 using PlanAction = sura_manipulation_actions::action::PlanBimanualCartesianTrajectory;
 using PlanHandle = rclcpp_action::ClientGoalHandle<PlanAction>;
-using FollowAction = control_msgs::action::FollowJointTrajectory;
-using FollowHandle = rclcpp_action::ServerGoalHandle<FollowAction>;
 using Trigger = std_srvs::srv::Trigger;
 using PrepareAction = sura_manipulation_actions::action::PrepareCartesianPosture;
 using PrepareHandle = rclcpp_action::ServerGoalHandle<PrepareAction>;
@@ -100,7 +98,6 @@ protected:
       rclcpp::Parameter("robot_description", std::string(kUrdf)),
       rclcpp::Parameter("robot_description_semantic", std::string(kSrdf)),
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
-      rclcpp::Parameter("execution_backend", "controller"),
       rclcpp::Parameter("local_planner.period", predictionPeriod()),
       rclcpp::Parameter("local_planner.horizon", 0.5),
       rclcpp::Parameter("local_planner.budget", predictionBudget()),
@@ -109,17 +106,14 @@ protected:
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
       rclcpp::Parameter("arms.A.group", "left"),
       rclcpp::Parameter("arms.A.tip_frame", "left_tip"),
-      rclcpp::Parameter("arms.A.controller_action", ns_ + "/left/follow_joint_trajectory"),
-      rclcpp::Parameter("arms.A.controller_name", "left_controller"),
-      rclcpp::Parameter("arms.A.manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arms.B.group", "right"),
       rclcpp::Parameter("arms.B.tip_frame", "right_tip"),
-      rclcpp::Parameter("arms.B.controller_action", ns_ + "/right/follow_joint_trajectory"),
-      rclcpp::Parameter("arms.B.controller_name", "right_controller"),
-      rclcpp::Parameter("arms.B.manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("pair_names", std::vector<std::string>{"AB"}),
       rclcpp::Parameter("pairs.AB.arms", std::vector<std::string>{"A", "B"}),
       rclcpp::Parameter("pairs.AB.group", "both"),
+      rclcpp::Parameter("pairs.AB.task_controller_name", "task_priority_controller"),
+      rclcpp::Parameter("pairs.AB.task_manager_service",
+        ns_ + "/controller/controller_manager/list_controllers"),
       rclcpp::Parameter("execution.facing_path_tolerance",
         std::vector<double>{0.1, 0.1, 0.1, 0.1, 0.15, 0.004}),
       // The fake robot follows the planned joints, which may sit on the planning tolerance.
@@ -132,18 +126,11 @@ protected:
       rclcpp::Parameter("execution.distance_drift_limit", 0.12),
       rclcpp::Parameter("visualization.fixed_frame", "base"),
       rclcpp::Parameter("relative_reference_frame", "base"),
-      rclcpp::Parameter("planning.default_planning_time", 3.0),
       rclcpp::Parameter("planning.budget", planningBudget()),
-      rclcpp::Parameter("planning.optimize_trajectory", false),
       rclcpp::Parameter("facing.transition_joint_tolerance", 0.002),
       rclcpp::Parameter("facing.transition_timeout", 0.6),
-      // Untyped empty YAML arrays may arrive as another ROS array type.
-      rclcpp::Parameter("planning.limit_joint_names", std::vector<uint8_t>{}),
-      rclcpp::Parameter("planning.lower_limits", std::vector<uint8_t>{}),
-      rclcpp::Parameter("planning.upper_limits", std::vector<uint8_t>{}),
       rclcpp::Parameter("execution.controller_wait_timeout", 0.5),
       rclcpp::Parameter("execution.acceptance_timeout", 0.5),
-      rclcpp::Parameter("execution.start_delay", 1.0),
       rclcpp::Parameter("robot_description_planning.joint_limits.left_joint.has_acceleration_limits", true),
       rclcpp::Parameter("robot_description_planning.joint_limits.left_joint.max_acceleration", 1.0),
       rclcpp::Parameter("robot_description_planning.joint_limits.right_joint.has_acceleration_limits", true),
@@ -166,72 +153,25 @@ protected:
       joint_pub_->publish(state);
     });
     list_service_ = fake_->create_service<controller_manager_msgs::srv::ListControllers>(
-      ns_ + "/controller_manager/list_controllers",
+      ns_ + "/controller/controller_manager/list_controllers",
       [this](std::shared_ptr<controller_manager_msgs::srv::ListControllers::Request>,
       std::shared_ptr<controller_manager_msgs::srv::ListControllers::Response> response) {
-        for (const auto & name : {"left_controller", "right_controller", ""}) {
-          controller_manager_msgs::msg::ControllerState state;
-          state.name = name;
-          state.state = backend_active_.load() ? "active" : "inactive";
-          response->controller.push_back(state);
-        }
+        controller_manager_msgs::msg::ControllerState state;
+        state.name = "task_priority_controller";
+        state.state = controller_active_.load() ? "active" : "inactive";
+        response->controller.push_back(state);
       });
     switch_service_ = fake_->create_service<controller_manager_msgs::srv::SwitchController>(
-      ns_ + "/controller_manager/switch_controller",
+      ns_ + "/controller/controller_manager/switch_controller",
       [this](std::shared_ptr<controller_manager_msgs::srv::SwitchController::Request>,
       std::shared_ptr<controller_manager_msgs::srv::SwitchController::Response> response) {
         switch_requests_.fetch_add(1);
         response->ok = true;
       });
-    for (const auto & arm : {"left", "right"}) {
-      backends_.push_back(rclcpp_action::create_server<FollowAction>(
-        fake_, ns_ + "/" + arm + "/follow_joint_trajectory",
-        [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const FollowAction::Goal>) {
-          backend_requests_.fetch_add(1);
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        },
-        [](std::shared_ptr<FollowHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
-        [](std::shared_ptr<FollowHandle> handle) {
-          auto result = std::make_shared<FollowAction::Result>();
-          result->error_code = FollowAction::Result::SUCCESSFUL;
-          handle->succeed(result);
-        }));
-    }
     // The fake controller receives each facing stream and the whole-body nominal.
     const auto tasks = ns_ + "/controller/task_priority";
     const std::string parameter_prefix = "tasks." + facing_ids_.front() + ".";
-    const std::string collision = "tasks.self_collision_avoidance.";
-    const std::string limits = "tasks.joint_limits.";
-    const std::vector<rclcpp::Parameter> safety{
-      {"left_arm_joints", std::vector<std::string>{"cirtesub/left_joint"}},
-      {"right_arm_joints", std::vector<std::string>{"cirtesub/right_joint"}},
-      {"base_frame", "cirtesub/base"},
-      {collision + "capsule_names", std::vector<std::string>{"left", "right"}},
-      {collision + "ignored_collision_pairs", std::vector<std::string>{}},
-      {collision + "plane_names", std::vector<std::string>{"guard"}},
-      {collision + "safe_distance", 0.02},
-      {collision + "activation_distance", 0.03},
-      {collision + "release_distance", 0.045},
-      {collision + "parallel_epsilon", 1e-8},
-      {collision + "segment_length_epsilon", 1e-9},
-      {collision + "degenerate_axis_distance", 1e-6},
-      {collision + "capsules.left.start_frame", "cirtesub/left_tip"},
-      {collision + "capsules.left.end_frame", "cirtesub/left_tip"},
-      {collision + "capsules.left.radius", 0.025},
-      {collision + "capsules.right.start_frame", "cirtesub/right_tip"},
-      {collision + "capsules.right.end_frame", "cirtesub/right_tip"},
-      {collision + "capsules.right.radius", 0.025},
-      {collision + "planes.guard.reference_frame", ""},
-      {collision + "planes.guard.normal_axis", "z"},
-      {collision + "planes.guard.position", 0.0},
-      {collision + "planes.guard.allowed_side", "positive"},
-      {collision + "planes.guard.bounds_min", std::vector<double>{10.0, 10.0}},
-      {collision + "planes.guard.bounds_max", std::vector<double>{11.0, 11.0}},
-      {collision + "planes.guard.checked_capsules", std::vector<std::string>{"left"}},
-      {limits + "lower_limits", std::vector<double>{-0.5, -0.5}},
-      {limits + "upper_limits", std::vector<double>{0.5, 0.5}},
-      {limits + "alpha", 0.01},
-      {limits + "delta", 0.05},
+    const std::vector<rclcpp::Parameter> task_parameters{
       {parameter_prefix + "plugin", legacyFacing() ?
         "task_priority_kinematic_control/EndEffectorsFacingTask" :
         "task_priority_kinematic_control/FacingPointingTask"},
@@ -243,7 +183,7 @@ protected:
       {"tasks.Facing_max_distance.mode", "set_based"}};
     parameters_service_ = fake_->create_service<rcl_interfaces::srv::GetParameters>(
       ns_ + "/controller/task_priority_controller/get_parameters",
-      [this, parameter_prefix, safety](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
+      [this, parameter_prefix, task_parameters](rcl_interfaces::srv::GetParameters::Request::ConstSharedPtr request,
       rcl_interfaces::srv::GetParameters::Response::SharedPtr response) {
         for (const auto & name : request->names) {
           rcl_interfaces::msg::ParameterValue value;
@@ -256,10 +196,10 @@ protected:
             value.type = rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE;
             value.double_value = max_distance_limit_.load();
           } else {
-            const auto param = std::find_if(safety.begin(), safety.end(),
+            const auto param = std::find_if(task_parameters.begin(), task_parameters.end(),
               [&](const rclcpp::Parameter & entry) {return entry.get_name() == name;});
             value.type = rcl_interfaces::msg::ParameterType::PARAMETER_NOT_SET;
-            if (safety_available_.load() && param != safety.end()) {
+            if (param != task_parameters.end()) {
               value = param->get_parameter_value().to_value_msg();
             }
           }
@@ -614,8 +554,7 @@ protected:
   {
     facing_ready_.store(true);
     auto request = goal(execute);
-    request.execution_backend = "facing";
-    request.optimize_initial_posture = true;
+      request.optimize_initial_posture = true;
     request.distance = 2.02;
     request.velocity_scaling = 0.5;
     request.acceleration_scaling = 0.5;
@@ -671,7 +610,6 @@ protected:
   std::atomic_int stpik_checks_{0}, stpik_revalidations_{0};
   std::atomic_bool stale_stpik_snapshot_{false};
   std::atomic_int rejected_stpik_checks_{0}, stale_predictive_validations_{0};
-  std::atomic_bool safety_available_{true};
   std::vector<msg::RobotNominalReference> nominals_;
   std::vector<msg::FacingReference> references_;
   std::vector<std::vector<msg::FacingReference>> extra_references_;
@@ -698,13 +636,12 @@ protected:
   rclcpp::TimerBase::SharedPtr state_timer_;
   rclcpp::Service<controller_manager_msgs::srv::ListControllers>::SharedPtr list_service_;
   rclcpp::Service<controller_manager_msgs::srv::SwitchController>::SharedPtr switch_service_;
-  std::vector<rclcpp_action::Server<FollowAction>::SharedPtr> backends_;
   rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr trajectory_sub_;
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr path_sub_;
   rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr markers_sub_;
   rclcpp::Subscription<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_sub_;
-  std::atomic_bool backend_active_{false};
-  std::atomic_int backend_requests_{0}, switch_requests_{0};
+  std::atomic_bool controller_active_{true};
+  std::atomic_int switch_requests_{0};
   std::atomic_int visual_refreshes_{0};
   std::atomic<double> right_position_{0.0};
   mutable std::mutex observation_mutex_;
@@ -760,7 +697,7 @@ protected:
   bool legacyFacing() const override {return true;}
 };
 
-TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoalPending)
+TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheFacingPathAndKeepsGoalPending)
 {
   auto handle = sendGoal(goal());
   ASSERT_TRUE(handle);
@@ -769,15 +706,14 @@ TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoa
   EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    return !published_.points.empty() && !display_.trajectory.empty() &&
-      !markers_.markers.empty() && visual_refreshes_.load() >= 2;
+    return !path_view_.poses.empty() && !markers_.markers.empty() && visual_refreshes_.load() >= 2;
   }));
   {
     std::lock_guard<std::mutex> lock(observation_mutex_);
-    EXPECT_EQ(published_.joint_names.size(), 2u);
-    EXPECT_EQ(published_.points.front().positions, (std::vector<double>{0.0, 0.0}));
-    EXPECT_EQ(display_.trajectory.front().joint_trajectory.joint_names, published_.joint_names);
-    EXPECT_EQ(display_.trajectory.front().joint_trajectory.points.size(), published_.points.size());
+    // A geometric plan has no joint trajectory to publish or display.
+    EXPECT_TRUE(published_.points.empty());
+    EXPECT_TRUE(display_.trajectory.empty());
+    EXPECT_TRUE(references_.empty());
     EXPECT_EQ(path_view_.header.frame_id, "base");
     EXPECT_EQ(path_view_.header.stamp.sec, 0);
     EXPECT_EQ(path_view_.header.stamp.nanosec, 0u);
@@ -799,7 +735,6 @@ TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoa
     EXPECT_FALSE(publisher.node_name() == "bimanual_cartesian_moveit_context" &&
       publisher.node_namespace() == ns_ + "/moveit");
   }
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_EQ(switch_requests_.load(), 0);
   const auto canceled = trigger(cancel_);
   ASSERT_TRUE(canceled);
@@ -813,14 +748,13 @@ TEST_F(CartesianActionServerTest, PlanOnlyPublishesTheRobotTrajectoryAndKeepsGoa
   EXPECT_FALSE(output.left_path.poses.empty());
   EXPECT_EQ(output.left_path.header.frame_id, "base");
   EXPECT_EQ(output.right_path.header.frame_id, "base");
-  ASSERT_EQ(output.nominal_progress.size(), output.joint_trajectory.points.size());
+  EXPECT_TRUE(output.joint_trajectory.points.empty());
+  ASSERT_FALSE(output.nominal_progress.empty());
   ASSERT_GE(output.facing_path.points.size(), 2u);
   EXPECT_DOUBLE_EQ(output.nominal_progress.front(), 0.0);
   EXPECT_DOUBLE_EQ(output.nominal_progress.back(), 1.0);
   EXPECT_NEAR(output.facing_path.points.front().distance, 2.0, 1e-9);
   EXPECT_NEAR(output.facing_path.points.back().distance, 2.01, 1e-9);
-  EXPECT_NEAR(output.right_path.poses.back().pose.position.x -
-    output.left_path.poses.back().pose.position.x, 2.01, goal().distance_tolerance + 1e-6);
 }
 
 TEST_F(CartesianActionServerTest, RejectsInvalidFacingGoals)
@@ -839,40 +773,20 @@ TEST_F(CartesianActionServerTest, RejectsInvalidFacingGoals)
   auto accepted = sendGoal(goal());
   ASSERT_TRUE(accepted);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  EXPECT_EQ(backend_requests_.load(), 0);
 }
 
-TEST_F(CartesianActionServerTest, ConfigurationRejectsWrongLengthAndInvalidWeights)
+TEST_F(CartesianActionServerTest, InactiveControllerRetainsPlanAndManualActivationRequiresNewExecuteTrigger)
 {
-  // Exercise the lifecycle calls synchronously while no executor is waiting on the action server.
-  stopExecutor();
-  ASSERT_EQ(server_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
-  ASSERT_EQ(static_cast<rclcpp_lifecycle::LifecycleNode &>(*server_).cleanup().id(),
-    lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
-  const std::vector<std::vector<double>> invalid_weights{
-    {1.0}, {0.0, 0.0, 0.0}, {-1.0, 0.0},
-    {std::numeric_limits<double>::quiet_NaN(), 0.0},
-    {0.0, std::numeric_limits<double>::infinity()}};
-  for (const auto & weights : invalid_weights) {
-    ASSERT_TRUE(server_->set_parameter(rclcpp::Parameter("planning.weights", weights)).successful);
-    EXPECT_EQ(server_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
-  }
-  ASSERT_TRUE(server_->set_parameter(
-      rclcpp::Parameter("planning.weights", std::vector<double>{0.0, 0.0})).successful);
-  EXPECT_EQ(server_->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
-}
-
-TEST_F(CartesianActionServerTest, InactiveBackendRetainsPlanAndManualActivationRequiresNewExecuteTrigger)
-{
+  controller_active_.store(false);
+  facing_ready_.store(true);
+  follow_facing_.store(true);
   auto handle = sendGoal(goal(true));
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("activate controller");}));
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_EQ(switch_requests_.load(), 0);
-  backend_active_.store(true);
+  controller_active_.store(true);
   EXPECT_EQ(result.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
-  EXPECT_EQ(backend_requests_.load(), 0);
   const auto executed = trigger(execute_);
   ASSERT_TRUE(executed);
   EXPECT_TRUE(executed->success) << executed->message;
@@ -881,7 +795,6 @@ TEST_F(CartesianActionServerTest, InactiveBackendRetainsPlanAndManualActivationR
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::SUCCEEDED);
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
-  EXPECT_EQ(backend_requests_.load(), 2);
   EXPECT_EQ(switch_requests_.load(), 0);
 }
 
@@ -906,44 +819,45 @@ TEST_F(CartesianActionServerTest, RejectsInvalidVelocityAndAccelerationFactors)
 
 TEST_F(CartesianActionServerTest, PerGoalTimingFactorsChangeDurationAndSurvivePendingExecution)
 {
-  double slow_duration = 0.0;
+  facing_ready_.store(true);
+  follow_facing_.store(true);
+  const auto planned_duration = [this]() {
+      std::lock_guard<std::mutex> lock(observation_mutex_);
+      double duration = 0.0;
+      for (const auto & phase : checked_.back().facing_timing) {duration += phase.duration;}
+      return duration;
+    };
   auto slow = goal();
   slow.velocity_scaling = slow.acceleration_scaling = 0.05;
   auto slow_handle = sendGoal(slow);
   ASSERT_TRUE(slow_handle);
   auto slow_result = client_->async_get_result(slow_handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
+  const double slow_duration = planned_duration();
   ASSERT_TRUE(trigger(cancel_));
   ASSERT_EQ(slow_result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  const auto slow_finished = slow_result.get();
-  ASSERT_TRUE(slow_finished.result);
-  ASSERT_FALSE(slow_finished.result->joint_trajectory.points.empty());
-  const auto & slow_end = slow_finished.result->joint_trajectory.points.back().time_from_start;
-  slow_duration = slow_end.sec + slow_end.nanosec * 1e-9;
 
-  // Above the configured 0.1 defaults: execution revalidation must retain 0.5.
-  backend_active_.store(true);
+  // Above the configured 0.1 defaults: the check before motion must retain 1.0.
   {std::lock_guard<std::mutex> lock(observation_mutex_); stage_.clear();}
   auto fast = goal();
-  fast.velocity_scaling = fast.acceleration_scaling = 0.5;
+  fast.velocity_scaling = fast.acceleration_scaling = 1.0;
   auto fast_handle = sendGoal(fast);
   ASSERT_TRUE(fast_handle);
   auto fast_result = client_->async_get_result(fast_handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
+  const double fast_duration = planned_duration();
+  EXPECT_LT(fast_duration, slow_duration);
   const auto executed = trigger(execute_);
   ASSERT_TRUE(executed);
   EXPECT_TRUE(executed->success) << executed->message;
-  ASSERT_EQ(fast_result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  ASSERT_EQ(fast_result.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   const auto fast_finished = fast_result.get();
   ASSERT_TRUE(fast_finished.result);
   EXPECT_TRUE(fast_finished.result->success) << fast_finished.result->message;
-  ASSERT_FALSE(fast_finished.result->joint_trajectory.points.empty());
-  const auto & fast_end = fast_finished.result->joint_trajectory.points.back().time_from_start;
-  EXPECT_LT(fast_end.sec + fast_end.nanosec * 1e-9, slow_duration);
-  EXPECT_EQ(backend_requests_.load(), 2);
+  EXPECT_DOUBLE_EQ(planned_duration(), fast_duration);
 }
 
-TEST_F(CartesianActionServerTest, CancelingPendingActionFinishesCanceledWithoutBackendRequests)
+TEST_F(CartesianActionServerTest, CancelingPendingActionFinishesCanceledWithoutReferences)
 {
   auto handle = sendGoal(goal());
   ASSERT_TRUE(handle);
@@ -957,39 +871,18 @@ TEST_F(CartesianActionServerTest, CancelingPendingActionFinishesCanceledWithoutB
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
   ASSERT_TRUE(finished.result);
   EXPECT_FALSE(finished.result->success);
-  EXPECT_EQ(backend_requests_.load(), 0);
-  EXPECT_EQ(switch_requests_.load(), 0);
-}
-
-TEST_F(CartesianActionServerTest, ChangedInitialStateInvalidatesPendingPlanBeforeDispatch)
-{
-  backend_active_.store(true);
-  auto handle = sendGoal(goal());
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  right_position_.store(0.02);
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
-  const auto executed = trigger(execute_);
-  ASSERT_TRUE(executed);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  const auto finished = result.get();
-  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
-  ASSERT_TRUE(finished.result);
-  EXPECT_NE(finished.result->message.find("Plan obsolete"), std::string::npos);
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_EQ(switch_requests_.load(), 0);
 }
 
 TEST_F(CartesianActionServerTest, InactiveLifecycleKeepsNewPlanPendingUntilActivationAndExplicitTrigger)
 {
-  backend_active_.store(true);
+  facing_ready_.store(true);
+  follow_facing_.store(true);
   ASSERT_EQ(server_->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   auto handle = sendGoal(goal(true));
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("planner lifecycle");}));
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_EQ(switch_requests_.load(), 0);
   const auto rejected = trigger(execute_);
   ASSERT_TRUE(rejected);
@@ -998,7 +891,6 @@ TEST_F(CartesianActionServerTest, InactiveLifecycleKeepsNewPlanPendingUntilActiv
   EXPECT_EQ(result.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
   ASSERT_EQ(server_->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
   EXPECT_EQ(result.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
-  EXPECT_EQ(backend_requests_.load(), 0);
   const auto executed = trigger(execute_);
   ASSERT_TRUE(executed);
   EXPECT_TRUE(executed->success) << executed->message;
@@ -1007,7 +899,6 @@ TEST_F(CartesianActionServerTest, InactiveLifecycleKeepsNewPlanPendingUntilActiv
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::SUCCEEDED);
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
-  EXPECT_EQ(backend_requests_.load(), 2);
   EXPECT_EQ(switch_requests_.load(), 0);
 }
 
@@ -1018,7 +909,6 @@ TEST_F(CartesianActionServerTest, GeometricFacingChecksGuardsAndStreamsOnlyToFol
   guard_ready_.store(false);
   max_distance_uses_right_offset_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.velocity_scaling = request.acceleration_scaling = 1.0;
   request.orientation_phase_distance = 2.003;
   auto handle = sendGoal(request);
@@ -1072,7 +962,6 @@ TEST_F(CartesianActionServerTest, GeometricFacingChecksGuardsAndStreamsOnlyToFol
           return !references.empty() && references.back() == references_.back();
         });
   }));
-  EXPECT_EQ(backend_requests_.load(), 0);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   ASSERT_EQ(checked_.size(), 2U);
   EXPECT_EQ(checked_.front().validation_id, 0U);
@@ -1124,7 +1013,6 @@ TEST_F(CartesianActionServerTest, StaleFacingSnapshotRunsANewSimulation)
   facing_ready_.store(true);
   follow_facing_.store(true);
   auto request = goal();
-  request.execution_backend = "facing";
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1143,11 +1031,9 @@ TEST_F(CartesianActionServerTest, StaleFacingSnapshotRunsANewSimulation)
 
 TEST_F(CartesianActionServerTest, GeometricPlanFailsDuringPlanningWhenStpikRejects)
 {
-  safety_available_.store(false);
   facing_ready_.store(true);
   rejected_stpik_checks_.store(1);
   auto request = goal();
-  request.execution_backend = "facing";
   request.left_pointing_axis.x = -1.0;
   request.distance = 5.0;
   auto handle = sendGoal(request);
@@ -1173,7 +1059,6 @@ TEST_F(CartesianActionServerTest, FacingPlanningRequiresAnEnabledOffset)
 {
   use_left_offset_.store(true);
   auto request = goal();
-  request.execution_backend = "facing";
   const auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1187,7 +1072,6 @@ TEST_F(CartesianActionServerTest, FacingPlanningRequiresAnEnabledOffset)
 TEST_F(CartesianActionServerTest, FacingExecutionRefusesChangedOffsetFlags)
 {
   auto request = goal();
-  request.execution_backend = "facing";
   const auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1208,7 +1092,6 @@ TEST_F(CartesianActionServerTest, FacingExecutionRefusesChangedOffsetFlags)
 TEST_F(CartesianActionServerTest, FacingExecutionRefusesChangedGuardOffsetFlags)
 {
   auto request = goal();
-  request.execution_backend = "facing";
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1250,7 +1133,6 @@ TEST_F(CartesianActionServerTest, FacingReadinessAndTrackingUseThePlannedOffset)
       }
     });
   auto request = goal();
-  request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 1.0;
   request.distance = 1.98;
@@ -1292,7 +1174,6 @@ TEST_F(ShortFacingSettleActionServerTest, FacingExecutionStopsWhenDistanceDoesNo
   facing_ready_.store(true);
   follow_nominal_.store(false);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 1.0;
   auto handle = sendGoal(request);
@@ -1318,7 +1199,6 @@ TEST_F(CartesianActionServerTest, FacingExecutionAllowsDistanceToRecover)
 {
   facing_ready_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 1.0;
   const auto handle = sendGoal(request);
@@ -1356,7 +1236,6 @@ TEST_F(CartesianActionServerTest, FacingExecutionEnforcesThePhysicalMaximumWitho
     });
   ASSERT_TRUE(waitUntil([samples]() {return samples->load() >= 3;}));
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.use_stpik = false;
   const auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -1375,7 +1254,6 @@ TEST_F(CartesianActionServerTest, CancelingGeometricFacingLeavesReferencesAtRest
 {
   facing_ready_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 0.02;
   auto handle = sendGoal(request);
@@ -1402,7 +1280,6 @@ TEST_F(CartesianActionServerTest, OperatorCancelHoldsAndDisablesFacingFollowers)
 {
   facing_ready_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.use_stpik = false;
   request.velocity_scaling = request.acceleration_scaling = 0.02;
   auto handle = sendGoal(request);
@@ -1422,15 +1299,10 @@ TEST_F(CartesianActionServerTest, OperatorCancelHoldsAndDisablesFacingFollowers)
   }));
 }
 
-TEST_F(CartesianActionServerTest, InitialPostureRequiresFacingAndStpik)
+TEST_F(CartesianActionServerTest, InitialPostureRequiresStpik)
 {
   auto request = goal();
   request.optimize_initial_posture = true;
-  for (const auto * backend : {"controller", "task"}) {
-    request.execution_backend = backend;
-    EXPECT_FALSE(sendGoal(request));
-  }
-  request.execution_backend = "facing";
   request.use_stpik = false;
   EXPECT_FALSE(sendGoal(request));
   EXPECT_EQ(stpik_checks_.load(), 0);
@@ -1679,25 +1551,11 @@ TEST_F(InitialPostureActionServerTest, ACostlierNominalLeavesTheValidatedInitial
   EXPECT_FALSE(checked_.back().transition_joints.points.empty());
 }
 
-TEST_F(CartesianActionServerTest, MissingControllerSafetyConfigurationFailsPlanning)
-{
-  safety_available_.store(false);
-  auto handle = sendGoal(goal());
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  const auto finished = result.get();
-  ASSERT_TRUE(finished.result);
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_NE(finished.result->message.find("Cannot read Task Priority safety configuration"), std::string::npos);
-}
-
 TEST_F(CartesianActionServerTest, MeasuredInitialPostureExecutesOnlyTheFacingTrajectory)
 {
   facing_ready_.store(true);
   follow_facing_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.optimize_initial_posture = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -1759,12 +1617,11 @@ TEST_F(InitialPostureActionServerTest, NominalTransitionTimeoutLeavesFollowersDi
   EXPECT_EQ(transition_events_.back(), "disable");
 }
 
-TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresFacingStpikAndTheOptimizedNominal)
+TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresStpikAndTheOptimizedNominal)
 {
   auto request = goal();
   EXPECT_FALSE(request.use_predictive_local_planner);
   request.use_predictive_local_planner = true;
-  request.execution_backend = "facing";
   EXPECT_FALSE(sendGoal(request));
 
   request.optimize_trajectory_nominal = true;
@@ -1772,12 +1629,7 @@ TEST_F(CartesianActionServerTest, PredictiveLocalPlanningRequiresFacingStpikAndT
   EXPECT_FALSE(sendGoal(request));
 
   request.use_stpik = true;
-  for (const auto * backend : {"controller", "task"}) {
-    request.execution_backend = backend;
-    EXPECT_FALSE(sendGoal(request));
-  }
 
-  request.execution_backend = "facing";
   const auto valid = sendGoal(request);
   ASSERT_TRUE(valid);
   client_->async_cancel_goal(valid);
@@ -1792,8 +1644,7 @@ protected:
   PlanAction::Goal predictiveGoal() const
   {
     auto request = goal(true);
-    request.execution_backend = "facing";
-    request.optimize_trajectory_nominal = true;
+      request.optimize_trajectory_nominal = true;
     request.use_predictive_local_planner = true;
     return request;
   }
@@ -1843,8 +1694,7 @@ protected:
     facing_ready_.store(true);
     stale_predictive_validations_.store(always_stale ? -1 : 1);
     auto request = goal(true);
-    request.execution_backend = "facing";
-    request.optimize_trajectory_nominal = true;
+      request.optimize_trajectory_nominal = true;
     request.use_predictive_local_planner = true;
     auto handle = sendGoal(request);
     ASSERT_TRUE(handle);
@@ -2007,11 +1857,6 @@ TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointS
 {
   auto invalid = goal();
   invalid.optimize_trajectory_nominal = true;
-  invalid.execution_backend = "controller";
-  auto rejected = client_->async_send_goal(invalid);
-  ASSERT_EQ(rejected.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_FALSE(rejected.get());
-  invalid.execution_backend = "facing";
   invalid.use_stpik = false;
   auto unchecked = client_->async_send_goal(invalid);
   ASSERT_EQ(unchecked.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -2019,7 +1864,6 @@ TEST_F(CartesianActionServerTest, OptimizedSplitFacingStreamsOnTheReturnedJointS
 
   facing_ready_.store(true);
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   request.orientation_phase_distance = 2.004;
   auto handle = sendGoal(request);
@@ -2079,7 +1923,6 @@ TEST_F(CartesianActionServerTest, AValidatedNominalCanBeTheFirstIncumbent)
   rejected_stpik_checks_ = 1;
   reject_posture_ = true;
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -2106,7 +1949,6 @@ TEST_F(CartesianActionServerTest, NoValidFacingPlanReportsTheBaselineAndRefineme
   rejected_stpik_checks_ = 1;
   reject_posture_ = reject_nominal_ = true;
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -2133,7 +1975,6 @@ TEST_F(CartesianActionServerTest, NoValidFacingPlanReportsTheBaselineAndRefineme
 TEST_F(LegacyFacingActionServerTest, OptimizedFacingAcceptsTheCombinedFollower)
 {
   auto request = goal();
-  request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);
@@ -2211,7 +2052,6 @@ TEST_F(CartesianActionServerTest, NominalBudgetExhaustionKeepsTheValidatedFacing
   facing_ready_ = true;
   follow_facing_ = true;
   auto request = goal(true);
-  request.execution_backend = "facing";
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
   ASSERT_TRUE(handle);

@@ -2,7 +2,7 @@
 
 ## Modo disponible
 
-El backend `facing` prepara un camino geométrico de apuntado y roll
+El servidor bimanual prepara un camino geométrico de apuntado y roll
 seguido por el cambio de distancia. Cada fase tiene tiempos propios. La
 comprobación opcional STPIK simula la jerarquía con esos tiempos antes del
 streaming. `Facing_pointing` define las filas de seguimiento y comparte la
@@ -70,7 +70,7 @@ La activación de `robot_nominal` es compartida con el modo de un brazo: cambiar
 - En cada tick publicar `FacingReference` y la referencia de `robot_nominal` con el mismo `s`.
 - Ampliar `check_facing_execution`: `robot_nominal` activa y sin base, `base_pose` activa, manipulabilidad y `bimanual_joint_trajectory` desactivadas.
 - Al cancelar o fallar: mantener la postura medida con velocidades cero.
-- **Hecho cuando:** en simulación se ejecutan los casos y se registran errores de facing y articulares. Comparar con el backend `facing` actual.
+- **Hecho cuando:** en simulación se ejecutan los casos y se registran errores de facing y articulares. Comparar con el modo actual.
 
 ### 4. Planner local
 - `local_prediction.cpp`: usar la interfaz de primaria de la fase 1; prefijo de la jerarquía hasta `robot_nominal`; candidatos solo en columnas de brazos.

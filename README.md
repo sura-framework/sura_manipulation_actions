@@ -3,20 +3,20 @@
 Paquete ROS 2 para planificar y ejecutar trayectorias de manipuladores usando MoveIt 2 y `ros2_control`. Incluye acciones articulares, cartesianas de un brazo y cartesianas bimanuales configurables.
 
 `manipulation_actions.launch.py` reúne los cuatro servidores principales en un
-solo launch. Puedes añadir `use_rviz:=true use_rqt:=true`; lifecycle y backend
-siguen con activación manual. La pestaña **Cartesian** permite elegir brazo,
-frame, ejes disponibles de base/articulaciones y límites por goal. El backend
-`task` coordina `BasePoseTrajectoryTask` con la trayectoria del brazo y mantiene
-la pose final; el backend `controller` admite movimientos con base bloqueada.
-El backend `pose`, seleccionable como **Pose** en RQT, publica poses de
-`standard_jaws_tool` directamente en `left_pose` o `right_pose` y deja que la
-jerarquía resuelva el movimiento, sin IK ni validación previa de colisiones.
-Con `use_offset` activo en esa tarea, el backend `pose` planifica y ejecuta la pose del punto
-controlado (p. ej. la punta de una brida) en lugar de la del tool; ver la guía cartesiana de un brazo.
+solo launch. Puedes añadir `use_rviz:=true use_rqt:=true`; lifecycle y
+controladores siguen con activación manual. `execution_backend` (`controller` o
+`task`) selecciona cómo ejecutan los dos servidores articulares; los cartesianos
+no lo usan.
+
+La acción `PlanCartesianTrajectory` publica poses de `standard_jaws_tool`
+directamente en `left_pose` o `right_pose` y deja que la jerarquía resuelva el
+movimiento, sin IK. STPIK comprueba antes el seguimiento y la seguridad.
+Con `use_offset` activo en esa tarea, planifica y ejecuta la pose del punto
+controlado (p. ej. la punta de una brida) en lugar de la del tool.
 Consulta [la guía cartesiana de un brazo](docs/single_arm_cartesian_planner.md)
 para lanzamiento, configuración, servicios y selección de pose/velocidad.
 
-La acción `PlanBimanualCartesianTrajectory` planifica el *facing* de ambas herramientas; su configuración, backends y activación manual se describen en [la guía bimanual](docs/bimanual_cartesian_planner.md). Los apartados siguientes describen las acciones articulares existentes.
+La acción `PlanBimanualCartesianTrajectory` planifica el *facing* de ambas herramientas; su configuración y activación manual se describen en [la guía bimanual](docs/bimanual_cartesian_planner.md). Los apartados siguientes describen las acciones articulares existentes.
 
 El nodo principal es un `LifecycleNode` que expone una action propia, `PlanJointTrajectory`, para mandar una pose predefinida o una posicion objetivo de 4 articulaciones a un brazo. El servidor:
 

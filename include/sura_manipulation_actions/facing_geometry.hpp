@@ -490,26 +490,6 @@ inline std::vector<Knot> stagedKnots(
   return out;
 }
 
-// Rest-to-rest quintic progress over a duration, as the Cartesian pose profile.
-inline double restToRestProgress(double time, double duration, double * rate = nullptr)
-{
-  if (rate) {*rate = 0.0;}
-  if (!(duration > 0.0)) {return 1.0;}
-  const double u = std::clamp(time / duration, 0.0, 1.0);
-  if (rate && u > 0.0 && u < 1.0) {*rate = 30.0 * u * u * (1.0 - u) * (1.0 - u) / duration;}
-  return u * u * u * (10.0 - 15.0 * u + 6.0 * u * u);
-}
-
-// Duration of the rest-to-rest profile that keeps the peak rates within the limits.
-inline double restToRestDuration(
-  const Reference & from, const Reference & to, double linear_velocity, double angular_velocity,
-  double minimum = 1.0)
-{
-  double distance = 0.0, angle = 0.0;
-  changes(from, to, distance, angle);
-  return std::max(minimum, 1.875 * std::max(distance / linear_velocity, angle / angular_velocity));
-}
-
 // Progress as a function of the joint trajectory time: piecewise linear between the
 // (time, progress) pairs of its points. rate receives ds/dt.
 inline double progressAtTime(

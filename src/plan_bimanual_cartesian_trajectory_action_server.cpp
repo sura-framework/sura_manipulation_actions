@@ -1,5 +1,4 @@
 #include "sura_manipulation_actions/plan_bimanual_cartesian_trajectory_action_server.hpp"
-#include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
 #include "sura_manipulation_actions/cartesian_tracking.hpp"
 #include "controller_action_request.hpp"
 #include "predictive_pose_messages.hpp"
@@ -150,69 +149,28 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   robot_namespace_ = parameter<std::string>(*this, "robot_namespace", "cirtesub");
   moveit_namespace_ = parameter<std::string>(*this, "moveit_namespace", "moveit");
   action_name_ = parameter<std::string>(*this, "action_name", topic("manipulation/plan_bimanual_cartesian_trajectory"));
-  execution_backend_ = parameter<std::string>(*this, "execution_backend", "controller");
-  // The shared launch passes "pose" to every Cartesian server; here it selects facing.
-  if (execution_backend_ == "pose") {execution_backend_ = "facing";}
-  if (execution_backend_ != "controller" && execution_backend_ != "task" && execution_backend_ != "facing") {
-    error = "execution_backend must be controller, task or facing"; return false;
-  }
   fixed_frame_ = parameter<std::string>(*this, "visualization.fixed_frame", "");
   relative_reference_frame_ = parameter<std::string>(*this, "relative_reference_frame", "");
-  planning_time_ = parameter<double>(*this, "planning.default_planning_time", 5.0);
   cartesian_step_ = parameter<double>(*this, "planning.cartesian_step", 0.005);
   state_timeout_ = parameter<double>(*this, "current_state_timeout", 2.0);
   state_max_age_ = parameter<double>(*this, "current_state_max_age", 2.0);
   facing_start_joint_tolerance_ = parameter<double>(*this, "facing.start_joint_tolerance", 0.02);
-  start_joint_tolerance_ = parameter<double>(*this, "execution.start_joint_tolerance", 0.005);
-  start_prismatic_tolerance_ = parameter<double>(*this, "execution.start_prismatic_tolerance", 0.0001);
   base_position_tolerance_ = parameter<double>(*this, "execution.base_position_tolerance", 0.005);
   base_orientation_tolerance_ = parameter<double>(*this, "execution.base_orientation_tolerance", 0.01);
   if (!local_planner_.load(*this, error)) {return false;}
   if (!std::isfinite(local_planner_.period) || local_planner_.period <= 0.0) {
     error = "local_planner.period must be finite and positive"; return false;
   }
-  const std::vector<double> positive{planning_time_, cartesian_step_, state_timeout_, state_max_age_,
-    facing_start_joint_tolerance_, start_joint_tolerance_, start_prismatic_tolerance_, base_position_tolerance_, base_orientation_tolerance_};
+  const std::vector<double> positive{cartesian_step_, state_timeout_, state_max_age_,
+    facing_start_joint_tolerance_, base_position_tolerance_, base_orientation_tolerance_};
   if (std::any_of(positive.begin(), positive.end(), [](double value) {return !std::isfinite(value) || value <= 0.0;})) {
     error = "Planning, state, and execution tolerance defaults must be finite and positive"; return false;
   }
   auto & p = planner_options_;
-  p.max_iterations = static_cast<int>(parameter<int64_t>(*this, "planning.max_iterations", 100));
   p.max_waypoints = static_cast<int>(parameter<int64_t>(*this, "planning.max_waypoints", 2000));
-  p.max_subdivision_depth = static_cast<int>(parameter<int64_t>(*this, "planning.max_subdivision_depth", 6));
-  p.recovery_seeds = static_cast<int>(parameter<int64_t>(*this, "planning.recovery_seeds", 8));
-  p.smoothing_passes = static_cast<int>(parameter<int64_t>(*this, "planning.smoothing_passes", 2));
-  p.max_timing_refinements = static_cast<int>(parameter<int64_t>(*this, "planning.max_timing_refinements", 6));
   p.angular_step = parameter<double>(*this, "planning.angular_step", 0.05);
-  p.position_weight = parameter<double>(*this, "planning.position_weight", 10.0);
-  p.orientation_weight = parameter<double>(*this, "planning.orientation_weight", 2.0);
-  p.continuity_weight = parameter<double>(*this, "planning.continuity_weight", 5.0);
-  p.weights = parameter<std::vector<double>>(*this, "planning.weights", {});
-  for (const double weight : p.weights) {
-    if (!std::isfinite(weight) || weight < 0.0) {
-      error = "planning.weights must be finite and non-negative";
-      return false;
-    }
-  }
-  p.nominal_weight = parameter<double>(*this, "planning.nominal_weight", 0.1);
-  p.smoothness_weight = parameter<double>(*this, "planning.smoothness_weight", 0.5);
-  p.damping = parameter<double>(*this, "planning.damping", 0.001);
-  p.max_joint_step = parameter<double>(*this, "planning.max_joint_step", 0.05);
-  p.max_prismatic_step = parameter<double>(*this, "planning.max_prismatic_step", 0.005);
-  p.validation_joint_step = parameter<double>(*this, "planning.validation_joint_step", 0.01);
-  p.validation_prismatic_step = parameter<double>(*this, "planning.validation_prismatic_step", 0.001);
-  p.validation_time_step = parameter<double>(*this, "planning.validation_time_step", 0.01);
-  p.position_epsilon = parameter<double>(*this, "planning.position_epsilon", 1e-6);
-  p.orientation_epsilon = parameter<double>(*this, "planning.orientation_epsilon", 1e-6);
   p.velocity_scaling = parameter<double>(*this, "planning.velocity_scaling", 0.1);
   p.acceleration_scaling = parameter<double>(*this, "planning.acceleration_scaling", 0.1);
-  p.optimize_trajectory = parameter<bool>(*this, "planning.optimize_trajectory", true);
-  p.self_collision_model = parameter<std::string>(*this, "planning.self_collision_model", "controller");
-  p.tp_activation_buffer = parameter<double>(*this, "planning.tp_activation_buffer", 0.005);
-  if ((p.self_collision_model != "controller" && p.self_collision_model != "moveit" &&
-    p.self_collision_model != "both") || !std::isfinite(p.tp_activation_buffer) ||
-    p.tp_activation_buffer < 0.0)
-  {error = "Invalid planning.self_collision_model or planning.tp_activation_buffer"; return false;}
   p.facing_min_distance = parameter<double>(*this, "planning.facing_min_distance", 0.02);
   p.facing_orientation_fraction = parameter<double>(*this, "planning.facing_orientation_fraction", 0.4);
   if (!std::isfinite(p.facing_orientation_fraction) || p.facing_orientation_fraction < 0.0 ||
@@ -220,18 +178,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   {error = "planning.facing_orientation_fraction must be in [0, 1)"; return false;}
   if (!std::isfinite(p.facing_min_distance) || p.facing_min_distance <= 0.0) {
     error = "planning.facing_min_distance must be finite and positive"; return false;
-  }
-  p.facing_joint_phase = parameter<bool>(*this, "planning.facing_joint_orientation_phase", true);
-  p.facing_phase_distance_margin = parameter<double>(*this, "planning.facing_phase_distance_margin", 0.05);
-  p.facing_phase_max_distance = parameter<double>(*this, "planning.facing_phase_max_distance", 0.0);
-  p.facing_phase_pointing_margin = parameter<double>(*this, "planning.facing_phase_pointing_margin", 0.35);
-  p.facing_phase_roll_margin = parameter<double>(*this, "planning.facing_phase_roll_margin", 0.35);
-  for (const double value : {p.facing_phase_distance_margin, p.facing_phase_max_distance,
-    p.facing_phase_pointing_margin, p.facing_phase_roll_margin})
-  {
-    if (!std::isfinite(value) || value < 0.0) {
-      error = "planning.facing_phase_* limits must be finite and non-negative"; return false;
-    }
   }
   planning_budget_ = parameter<double>(*this, "planning.budget", 30.0);
   nominal_budget_ = parameter<double>(*this, "planning.wt_budget", 30.0);
@@ -253,37 +199,11 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     error = "planning.facing_ramp_*: need 0 <= near < far, max_tolerance > 0 and final_window in [0, 1]";
     return false;
   }
-  const auto limit_names = parameter<std::vector<std::string>>(*this, "planning.limit_joint_names", {});
-  const auto lower = parameter<std::vector<double>>(*this, "planning.lower_limits", {});
-  const auto upper = parameter<std::vector<double>>(*this, "planning.upper_limits", {});
-  if (limit_names.size() != lower.size() || lower.size() != upper.size()) {
-    error = "Named tightened joint limits have inconsistent lengths"; return false;
-  }
-  for (std::size_t i = 0; i < limit_names.size(); ++i) {
-    if (!std::isfinite(lower[i]) || !std::isfinite(upper[i]) || lower[i] > upper[i] ||
-      !p.tightened_limits.emplace(limit_names[i], std::make_pair(lower[i], upper[i])).second)
-    {error = "Invalid or duplicate tightened joint limit: " + limit_names[i]; return false;}
-  }
-  const auto nominal_names = parameter<std::vector<std::string>>(*this, "planning.nominal_joint_names", {});
-  const auto nominal = parameter<std::vector<double>>(*this, "planning.nominal_positions", {});
-  if (nominal_names.size() != nominal.size()) {error = "Named nominal posture lengths differ"; return false;}
-  for (std::size_t i = 0; i < nominal.size(); ++i) {
-    if (!std::isfinite(nominal[i]) || !p.nominal_positions.emplace(nominal_names[i], nominal[i]).second) {
-      error = "Invalid or duplicate nominal joint: " + nominal_names[i]; return false;
-    }
-  }
-  execution_options_.controller_wait_timeout = parameter<double>(*this, "execution.controller_wait_timeout", 5.0);
-  execution_options_.acceptance_timeout = parameter<double>(*this, "execution.acceptance_timeout", 2.0);
-  execution_options_.start_delay = parameter<double>(*this, "execution.start_delay", 3.0);
-  execution_options_.execution_wait_margin = parameter<double>(*this, "execution.wait_margin", 5.0);
-  execution_options_.feedback_rate = parameter<double>(*this, "execution.feedback_rate", 10.0);
-  const auto & execution = execution_options_;
-  if (!std::isfinite(execution.controller_wait_timeout) || execution.controller_wait_timeout <= 0.0 ||
-    !std::isfinite(execution.acceptance_timeout) || execution.acceptance_timeout <= 0.0 ||
-    !std::isfinite(execution.start_delay) || execution.start_delay <= execution.acceptance_timeout ||
-    !std::isfinite(execution.execution_wait_margin) || execution.execution_wait_margin <= 0.0 ||
-    !std::isfinite(execution.feedback_rate) || execution.feedback_rate <= 0.0)
-  {error = "Invalid execution timing; start_delay must exceed acceptance_timeout"; return false;}
+  controller_wait_timeout_ = parameter<double>(*this, "execution.controller_wait_timeout", 5.0);
+  acceptance_timeout_ = parameter<double>(*this, "execution.acceptance_timeout", 2.0);
+  if (!std::isfinite(controller_wait_timeout_) || controller_wait_timeout_ <= 0.0 ||
+    !std::isfinite(acceptance_timeout_) || acceptance_timeout_ <= 0.0)
+  {error = "Execution timeouts must be finite and positive"; return false;}
   const auto arm_names = parameter<std::vector<std::string>>(*this, "arm_names", {});
   for (const auto & name : arm_names) {
     const auto prefix = "arms." + name + ".";
@@ -291,9 +211,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     arm.name = name;
     arm.group_name = parameter<std::string>(*this, prefix + "group", name);
     arm.tip_frame = parameter<std::string>(*this, prefix + "tip_frame", "");
-    arm.controller_action = parameter<std::string>(*this, prefix + "controller_action", "");
-    arm.controller_name = parameter<std::string>(*this, prefix + "controller_name", "");
-    arm.manager_service = parameter<std::string>(*this, prefix + "manager_service", "");
     if (name.empty() || !arms_.emplace(name, arm).second) {error = "Empty or duplicate arm name"; return false;}
   }
   const auto pair_names = parameter<std::vector<std::string>>(*this, "pair_names", {});
@@ -303,7 +220,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
     bimanual_cartesian::Pair pair;
     pair.arm_names = parameter<std::vector<std::string>>(*this, prefix + "arms", {});
     pair.group_name = parameter<std::string>(*this, prefix + "group", "");
-    pair.task_action = parameter<std::string>(*this, prefix + "task_action", "");
     pair.task_controller_name = parameter<std::string>(*this, prefix + "task_controller_name", "");
     pair.task_manager_service = parameter<std::string>(*this, prefix + "task_manager_service", "");
     if (pair.arm_names.size() != 2 || pair.arm_names[0] == pair.arm_names[1] ||
@@ -316,7 +232,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::loadConfiguration(std::string 
   // Goals do not select arms: the active pair lists them as [left, right].
   active_pair_ = parameter<std::string>(*this, "active_pair", pair_names.front());
   if (!pairs_.count(active_pair_)) {error = "Unknown active_pair: " + active_pair_; return false;}
-  // Facing endpoints are always prepared so that a goal can select the facing backend.
   {
     facing_path_tolerance_ = parameter<std::vector<double>>(*this, "execution.facing_path_tolerance", facing_path_tolerance_);
     facing_goal_tolerance_ = parameter<std::vector<double>>(*this, "execution.facing_goal_tolerance", facing_goal_tolerance_);
@@ -467,17 +382,6 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
     if (relative_reference_frame_ != model->getModelFrame() &&
       !model->hasLinkModel(relative_reference_frame_))
     {throw std::runtime_error("Unknown relative_reference_frame in robot model: " + relative_reference_frame_);}
-    const auto & variables = model->getVariableNames();
-    for (const auto & entry : planner_options_.tightened_limits) {
-      if (std::find(variables.begin(), variables.end(), entry.first) == variables.end()) {
-        throw std::runtime_error("Unknown joint variable in tightened limits: " + entry.first);
-      }
-    }
-    for (const auto & entry : planner_options_.nominal_positions) {
-      if (std::find(variables.begin(), variables.end(), entry.first) == variables.end()) {
-        throw std::runtime_error("Unknown joint variable in nominal posture: " + entry.first);
-      }
-    }
     for (auto & entry : arms_) {
       auto & arm = entry.second;
       const auto * group = model->getJointModelGroup(arm.group_name);
@@ -507,15 +411,6 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
       const auto names = activeVariables(group);
       if (expected != std::set<std::string>(names.begin(), names.end())) {
         throw std::runtime_error("Combined group must contain exactly the pair's active joints");
-      }
-      const auto & weights = planner_options_.weights;
-      if (!weights.empty() && weights.size() != names.size()) {
-        throw std::runtime_error("planning.weights must contain " + std::to_string(names.size()) +
-          " entries for combined group '" + pair.group_name + "'");
-      }
-      for (std::size_t i = 0; i < names.size(); ++i) {
-        RCLCPP_INFO(get_logger(), "planning.weights[%zu] (%s): %s = %.6g", i,
-          pair.group_name.c_str(), names[i].c_str(), weights.empty() ? 0.0 : weights[i]);
       }
     }
     if (fixed_frame_.empty()) {fixed_frame_ = model->getModelFrame();}
@@ -572,7 +467,6 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
     }
     facing_.preparer = rclcpp_action::create_client<action::PrepareCartesianPosture>(
       moveit_node_, facing_.prepare_action);
-    executor_ = std::make_unique<TrajectoryExecutor>(this);
     clients_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
     action_ = rclcpp_action::create_server<Action>(
       this, action_name_,
@@ -592,7 +486,7 @@ PlanBimanualCartesianTrajectoryActionServer::on_configure(const rclcpp_lifecycle
         if (pending) {finish(pending, false, "Pending plan canceled");}
       });
     stopped_.store(false);
-    RCLCPP_INFO(get_logger(), "Configured '%s', execution backend '%s', manual activation", action_name_.c_str(), execution_backend_.c_str());
+    RCLCPP_INFO(get_logger(), "Configured '%s', manual activation", action_name_.c_str());
     return CallbackReturn::SUCCESS;
   } catch (const std::exception & ex) {
     RCLCPP_ERROR(get_logger(), "Configuring Cartesian planner: %s", ex.what());
@@ -620,27 +514,17 @@ PlanBimanualCartesianTrajectoryActionServer::on_shutdown(const rclcpp_lifecycle:
 bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
   const Action::Goal & goal, PendingPlan & pending, std::string & error) const
 {
-  pending.backend = goal.execution_backend.empty() ? execution_backend_ : goal.execution_backend;
-  if (pending.backend == "pose") {pending.backend = "facing";}
   pending.use_stpik = goal.use_stpik;
-  if (pending.backend != "controller" && pending.backend != "task" && pending.backend != "facing") {
-    error = "execution_backend must be empty, controller, task or facing"; return false;
-  }
   pending.optimized = goal.optimize_trajectory_nominal;
   pending.use_predictive_local_planner =
     goal.use_predictive_local_planner || (local_planner_.enabled && pending.optimized);
-  if (pending.use_predictive_local_planner &&
-    (pending.backend != "facing" || !goal.use_stpik || !pending.optimized))
-  {
-    error = "Predictive local planning requires the facing backend, use_stpik and optimize_trajectory_nominal";
+  if (pending.use_predictive_local_planner && (!goal.use_stpik || !pending.optimized)) {
+    error = "Predictive local planning requires use_stpik and optimize_trajectory_nominal";
     return false;
   }
   pending.optimize_initial_posture = goal.optimize_initial_posture || pending.optimized;
-  if (pending.optimize_initial_posture && (pending.backend != "facing" || !goal.use_stpik)) {
-    error = "Initial posture optimization requires the facing backend and STPIK"; return false;
-  }
-  if (pending.optimized && (pending.backend != "facing" || !goal.use_stpik)) {
-    error = "Whole-trajectory nominal optimization requires the facing backend and STPIK"; return false;
+  if (pending.optimize_initial_posture && !goal.use_stpik) {
+    error = "Initial posture optimization requires STPIK"; return false;
   }
   const auto pair = pairs_.find(active_pair_);
   if (pair == pairs_.end()) {error = "No active arm pair is configured"; return false;}
@@ -658,9 +542,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
   pending.options = planner_options_;
   if (goal.velocity_scaling > 0.0) {pending.options.velocity_scaling = goal.velocity_scaling;}
   if (goal.acceleration_scaling > 0.0) {pending.options.acceleration_scaling = goal.acceleration_scaling;}
-  // The facing controller tracks the facing reference and only uses the joint trajectory as
-  // its nominal, so between waypoints the plan needs its tracking tolerances, not the goal ones.
-  if (pending.backend == "facing") {pending.options.facing_interpolation_tolerance = facing_path_tolerance_;}
   if (!std::isfinite(goal.facing_orientation_fraction) || goal.facing_orientation_fraction >= 1.0) {
     error = "facing_orientation_fraction must be in [0, 1); negative uses the server default"; return false;
   }
@@ -685,9 +566,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
   facing_goal.roll = goal.roll_angle;
   facing_goal.distance = goal.distance;
   facing_goal.orientation_phase_distance = goal.orientation_phase_distance;
-  facing_goal.pointing_tolerance = goal.pointing_tolerance;
-  facing_goal.roll_tolerance = goal.roll_tolerance;
-  facing_goal.distance_tolerance = goal.distance_tolerance;
   facing::PureAxis axis;
   if (!facing::pureAxis(facing_goal.left_pointing_axis, axis, error)) {
     error = "left_pointing_axis: " + error; return false;
@@ -707,7 +585,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::validateGoal(
     return false;
   }
   spec.cartesian_step = goal.cartesian_step > 0.0 ? goal.cartesian_step : cartesian_step_;
-  spec.planning_time = goal.planning_time > 0.0 ? goal.planning_time : planning_time_;
   return true;
 }
 
@@ -732,7 +609,6 @@ rclcpp_action::CancelResponse PlanBimanualCartesianTrajectoryActionServer::handl
   {std::lock_guard<std::mutex> lock(mutex_);
     if (!pending_ || pending_->handle != handle) {return rclcpp_action::CancelResponse::REJECT;}}
   stopped_.store(true);
-  executor_->cancel();
   return rclcpp_action::CancelResponse::ACCEPT;
 }
 
@@ -764,39 +640,19 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
     names.insert(names.end(), pending->arm_b.joint_names.begin(), pending->arm_b.joint_names.end());
     planning_scene::PlanningScenePtr scene;
     std::string error;
-    const bool geometric = pending->backend == "facing";
     feedback(pending->handle, 0.0F, "acquiring_state", "Reading current joint states and planning scene");
     if (!context_->snapshot(names, state_timeout_, state_max_age_, scene, error, canceled) ||
-      (!geometric && !visualization_->modelTransform(
-        context_->model()->getModelFrame(), pending->fixed_from_model, error)))
+      !readFacingOffsetFlags(*pending, pending->facing_offset_flags, error))
     {finish(pending, false, error); return;}
-    if (!geometric && pending->options.self_collision_model != "moveit" &&
-      !readControllerSafety(*pending, error))
-    {
-      finish(pending, false, "Cannot read Task Priority safety configuration: " + error); return;
-    }
-    if (pending->backend == "facing") {
-      if (!readFacingOffsetFlags(*pending, pending->facing_offset_flags, error)) {
-        finish(pending, false, error); return;
-      }
-      const auto & use = pending->facing_offset_flags.front();
-      if ((use[0] && !readFacingOffset(0, pending->arm_a.tip_offset, error)) ||
-        (use[1] && !readFacingOffset(1, pending->arm_b.tip_offset, error)))
-      {finish(pending, false, error); return;}
-    }
-    const bimanual_cartesian::BimanualCartesianPlanner planner;
-    if (geometric) {
-      if (!bimanual_cartesian::planGeometricFacing(scene->getCurrentState(),
-          pending->arm_a, pending->arm_b, pending->goal, pending->options,
-          facing_motion_limits_, pending->plan, error))
-      {finish(pending, false, canceled() ? "Planning canceled" : error); return;}
-    } else if (!planner.plan(scene, scene->getCurrentState(), pending->arm_a, pending->arm_b, pending->pair,
-        pending->goal, pending->options, pending->plan, error, canceled,
-        [this, pending](double value, const std::string & stage) {
-          feedback(pending->handle, static_cast<float>(0.1 + 0.7 * value), stage, "Planning end-effectors facing trajectory");
-        }))
+    const auto & use = pending->facing_offset_flags.front();
+    if ((use[0] && !readFacingOffset(0, pending->arm_a.tip_offset, error)) ||
+      (use[1] && !readFacingOffset(1, pending->arm_b.tip_offset, error)))
     {finish(pending, false, error); return;}
-    if (geometric && pending->use_stpik) {
+    if (!bimanual_cartesian::planGeometricFacing(scene->getCurrentState(),
+        pending->arm_a, pending->arm_b, pending->goal, pending->options,
+        facing_motion_limits_, pending->plan, error))
+    {finish(pending, false, canceled() ? "Planning canceled" : error); return;}
+    if (pending->use_stpik) {
       feedback(pending->handle, 0.3F, "stpik_check", "Validating the geometric facing trajectory");
       const bool wants_nominal = pending->optimized;
       const auto refinement_deadline = deadline +
@@ -851,45 +707,30 @@ void PlanBimanualCartesianTrajectoryActionServer::planGoal(const std::shared_ptr
   } catch (const std::exception & ex) {finish(pending, false, std::string("Planning exception: ") + ex.what());}
 }
 
-bool PlanBimanualCartesianTrajectoryActionServer::backendReady(const PendingPlan & pending, std::string & error)
+bool PlanBimanualCartesianTrajectoryActionServer::controllerReady(const PendingPlan & pending, std::string & error)
 {
   if (!execution_active_.load()) {
     error = "Operator must activate the Cartesian planner lifecycle before execution";
     return false;
   }
-  std::map<std::string, std::set<std::string>> required;
-  if (pending.backend == "task" || pending.backend == "facing") {
-    if (pending.backend == "task" && pending.pair.task_action.empty()) {
-      error = "No joint task action configured"; return false;
-    }
-    if (!pending.pair.task_manager_service.empty()) {
-      required[pending.pair.task_manager_service].insert(pending.pair.task_controller_name);
-    }
-  } else {
-    for (const auto & arm : {pending.arm_a, pending.arm_b}) {
-      if (arm.controller_action.empty()) {error = "No controller action for arm '" + arm.name + "'"; return false;}
-      if (!arm.manager_service.empty()) {required[arm.manager_service].insert(arm.controller_name);}
-    }
+  const auto & service = pending.pair.task_manager_service;
+  if (service.empty()) {return true;}
+  auto & client = managers_[service];
+  if (!client) {client = create_client<controller_manager_msgs::srv::ListControllers>(
+      service, rmw_qos_profile_services_default, clients_group_);}
+  if (!client->wait_for_service(std::chrono::duration<double>(controller_wait_timeout_))) {
+    error = "Controller manager unavailable: " + service; return false;
   }
-  for (const auto & entry : required) {
-    auto & client = managers_[entry.first];
-    if (!client) {client = create_client<controller_manager_msgs::srv::ListControllers>(
-        entry.first, rmw_qos_profile_services_default, clients_group_);}
-    if (!client->wait_for_service(std::chrono::duration<double>(execution_options_.controller_wait_timeout))) {
-      error = "Controller manager unavailable: " + entry.first; return false;
-    }
-    auto future = client->async_send_request(std::make_shared<controller_manager_msgs::srv::ListControllers::Request>());
-    if (future.wait_for(std::chrono::duration<double>(execution_options_.acceptance_timeout)) != std::future_status::ready) {
-      client->remove_pending_request(future); error = "Timed out checking controller readiness"; return false;
-    }
-    const auto response = future.get();
-    for (const auto & name : entry.second) {
-      const auto it = std::find_if(response->controller.begin(), response->controller.end(),
-        [&name](const auto & controller) {return controller.name == name && controller.state == "active";});
-      if (name.empty() || it == response->controller.end()) {
-        error = "Operator must activate controller '" + name + "'"; return false;
-      }
-    }
+  auto future = client->async_send_request(std::make_shared<controller_manager_msgs::srv::ListControllers::Request>());
+  if (future.wait_for(std::chrono::duration<double>(acceptance_timeout_)) != std::future_status::ready) {
+    client->remove_pending_request(future); error = "Timed out checking controller readiness"; return false;
+  }
+  const auto response = future.get();
+  const auto & name = pending.pair.task_controller_name;
+  if (name.empty() || std::none_of(response->controller.begin(), response->controller.end(),
+    [&name](const auto & controller) {return controller.name == name && controller.state == "active";}))
+  {
+    error = "Operator must activate controller '" + name + "'"; return false;
   }
   return true;
 }
@@ -920,25 +761,17 @@ bool PlanBimanualCartesianTrajectoryActionServer::validatePending(
   }
   for (const auto & name : names) {
     const auto * joint = context_->model()->getJointOfVariable(name);
-    const double tolerance = pending.backend == "facing" ? facing_start_joint_tolerance_ :
-      (joint->getType() == moveit::core::JointModel::PRISMATIC ?
-      start_prismatic_tolerance_ : start_joint_tolerance_);
     double delta = measured.getVariablePosition(name) - planned_start.getVariablePosition(name);
     if (joint->getType() == moveit::core::JointModel::REVOLUTE &&
       static_cast<const moveit::core::RevoluteJointModel *>(joint)->isContinuous()) {delta = std::remainder(delta, 2.0 * std::acos(-1.0));}
-    if (std::abs(delta) > tolerance) {error = "Plan obsolete: initial joint moved ('" + name + "'); send a new goal"; return false;}
+    if (std::abs(delta) > facing_start_joint_tolerance_) {error = "Plan obsolete: initial joint moved ('" + name + "'); send a new goal"; return false;}
   }
   Eigen::Isometry3d current_transform;
   if (!visualization_->modelTransform(context_->model()->getModelFrame(), current_transform, error)) {return false;}
   if ((current_transform.translation() - pending.fixed_from_model.translation()).norm() > base_position_tolerance_ ||
     Eigen::AngleAxisd(pending.fixed_from_model.rotation().transpose() * current_transform.rotation()).angle() > base_orientation_tolerance_)
   {error = "Plan obsolete: robot base moved; send a new goal"; return false;}
-  // An optimized plan has knot velocities but no quintic boundary accelerations: its
-  // revalidation is the start state above and the STPIK simulation before streaming.
-  if (pending.optimized || plan.facing_timing) {return true;}
-  return bimanual_cartesian::BimanualCartesianPlanner().validatePlan(
-    scene, pending.arm_a, pending.arm_b, pending.pair, pending.goal,
-    pending.options, plan, error, canceled);
+  return true;
 }
 
 bool PlanBimanualCartesianTrajectoryActionServer::planInitialPosture(
@@ -1128,42 +961,19 @@ bool PlanBimanualCartesianTrajectoryActionServer::planOptimized(
 
 void PlanBimanualCartesianTrajectoryActionServer::executePlan(const std::shared_ptr<PendingPlan> & pending)
 {
-  pending->facing_execution_started = pending->backend == "facing";
+  pending->facing_execution_started = true;
   try {
     std::string error;
-    if (!backendReady(*pending, error)) {
+    if (!controllerReady(*pending, error)) {
       if (stopped_.load() || pending->handle->is_canceling()) {finish(pending, false, "Execution request canceled");}
-      else {retain(pending, error + "; plan retained. Activate the backend and call execute_pending_trajectory");}
+      else {retain(pending, error + "; plan retained. Activate the controller and call execute_pending_trajectory");}
       return;
     }
-    if (pending->backend == "facing" && !facingOffsetsReady(*pending, error)) {
+    if (!facingOffsetsReady(*pending, error)) {
       finish(pending, false, error); return;
     }
-    if (pending->backend == "facing") {executeFacingPlan(pending); return;}
-    if (!validatePending(*pending, pending->plan, error))
-    {
-      finish(pending, false, error);
-      return;
-    }
-    std::vector<ExecutionTarget> targets;
-    auto options = execution_options_;
-    if (pending->backend == "task") {
-      targets.push_back({"bimanual_joint_task", pending->pair.task_action, {}});
-      options.use_common_start_stamp = false;
-      options.start_delay = 0.0;
-    } else {
-      for (const auto & arm : {pending->arm_a, pending->arm_b}) {
-        targets.push_back({arm.name, arm.controller_action, arm.joint_names});
-      }
-    }
-    feedback(pending->handle, 0.8F, "executing", "Sending joint trajectory to manually activated backend");
-    const auto result = executor_->execute(pending->plan.joint_trajectory, targets, options,
-      [this, pending]() {return stopped_.load() || !execution_active_.load() || pending->handle->is_canceling() || !pending->handle->is_active();},
-      [this, pending]() {feedback(pending->handle, 0.85F, "executing", "Tracking coordinated joint trajectory");});
-    if (!result.success && result.retryable && !stopped_.load() && !pending->handle->is_canceling()) {
-      retain(pending, result.message + "; plan retained. Check the enabled joint trajectory task and retry the execute service");
-    } else {finish(pending, result.success, result.message);}
-  } catch (const std::exception & ex) {executor_->cancel(); finish(pending, false, std::string("Execution exception: ") + ex.what());}
+    executeCheckedPlan(pending);
+  } catch (const std::exception & ex) {finish(pending, false, std::string("Execution exception: ") + ex.what());}
 }
 
 bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
@@ -1175,7 +985,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
       return stopped_.load() || pending.handle->is_canceling() || !pending.handle->is_active();
     };
   const auto deadline = std::chrono::steady_clock::now() +
-    std::chrono::duration<double>(execution_options_.controller_wait_timeout);
+    std::chrono::duration<double>(controller_wait_timeout_);
   while (!client->wait_for_service(std::chrono::milliseconds(20))) {
     if (canceled()) {error = "Facing controller parameter read canceled"; return false;}
     if (std::chrono::steady_clock::now() >= deadline) {
@@ -1201,179 +1011,6 @@ bool PlanBimanualCartesianTrajectoryActionServer::readFacingParameters(
     error = "Facing controller parameter request returned an unexpected number of values"; return false;
   }
   return true;
-}
-
-bool PlanBimanualCartesianTrajectoryActionServer::readControllerSafety(
-  PendingPlan & pending, std::string & error)
-{
-  const std::string collision = "tasks.self_collision_avoidance.";
-  const std::string limits = "tasks.joint_limits.";
-  std::map<std::string, rclcpp::Parameter> parameters;
-  const auto read = [&](const std::vector<std::string> & names) {
-      std::vector<rcl_interfaces::msg::ParameterValue> values;
-      if (!readFacingParameters(pending, names, values, error)) {return false;}
-      for (std::size_t i = 0; i < names.size(); ++i) {
-        parameters.emplace(names[i], rclcpp::Parameter(names[i], rclcpp::ParameterValue(values[i])));
-      }
-      return true;
-    };
-  const auto get = [&](const std::string & name) -> const rclcpp::Parameter & {
-      const auto & value = parameters.at(name);
-      if (value.get_type() == rclcpp::ParameterType::PARAMETER_NOT_SET) {
-        throw std::invalid_argument("missing parameter " + name);
-      }
-      return value;
-    };
-  const auto & robot = *context_->model();
-  const auto resolve = [](std::string name, const auto & exists) {
-      name.erase(0, name.find_first_not_of('/'));
-      if (exists(name)) {return name;}
-      const auto slash = name.find('/');
-      if (slash != std::string::npos && exists(name.substr(slash + 1))) {
-        return name.substr(slash + 1);
-      }
-      throw std::invalid_argument("unknown MoveIt link or joint " + name);
-    };
-  const auto link = [&](const std::string & name) {
-      return resolve(name, [&](const std::string & frame) {return robot.hasLinkModel(frame);});
-    };
-  try {
-    if (!read({collision + "capsule_names", collision + "ignored_collision_pairs",
-      collision + "plane_names", collision + "safe_distance", collision + "activation_distance",
-      collision + "release_distance", collision + "parallel_epsilon",
-      collision + "segment_length_epsilon", collision + "degenerate_axis_distance",
-      limits + "lower_limits", limits + "upper_limits", limits + "alpha", limits + "delta",
-      "left_arm_joints", "right_arm_joints", "base_frame"})) {return false;}
-
-    auto & options = pending.options;
-    auto & model = options.controller_collision;
-    model.safe_distance = get(collision + "safe_distance").as_double();
-    model.activation_distance = get(collision + "activation_distance").as_double();
-    model.release_distance = get(collision + "release_distance").as_double();
-    model.parallel_epsilon = get(collision + "parallel_epsilon").as_double();
-    model.segment_length_epsilon = get(collision + "segment_length_epsilon").as_double();
-    model.degenerate_axis_distance = get(collision + "degenerate_axis_distance").as_double();
-    for (double value : {model.safe_distance, model.activation_distance, model.release_distance,
-      model.parallel_epsilon, model.segment_length_epsilon, model.degenerate_axis_distance})
-    {
-      if (!std::isfinite(value)) {throw std::invalid_argument("nonfinite collision distance or epsilon");}
-    }
-    if (model.safe_distance < 0.0 || model.activation_distance < model.safe_distance ||
-      model.release_distance <= model.activation_distance || model.parallel_epsilon <= 0.0 ||
-      model.parallel_epsilon >= 1.0 || model.segment_length_epsilon <= 0.0 ||
-      model.degenerate_axis_distance <= 0.0)
-    {throw std::invalid_argument("invalid self_collision_avoidance distances or epsilons");}
-
-    const auto & capsules = get(collision + "capsule_names").as_string_array();
-    const auto & planes = get(collision + "plane_names").as_string_array();
-    if (capsules.empty()) {throw std::invalid_argument("capsule_names is empty");}
-    std::vector<std::string> fields;
-    for (const auto & name : capsules) {
-      const auto prefix = collision + "capsules." + name + ".";
-      for (const auto * field : {"start_frame", "end_frame", "radius"}) {fields.push_back(prefix + field);}
-    }
-    for (const auto & name : planes) {
-      const auto prefix = collision + "planes." + name + ".";
-      for (const auto * field : {"reference_frame", "normal_axis", "position", "allowed_side",
-        "bounds_min", "bounds_max", "checked_capsules"}) {fields.push_back(prefix + field);}
-    }
-    if (!read(fields)) {return false;}
-
-    std::map<std::string, std::size_t> indices;
-    for (const auto & name : capsules) {
-      if (name.empty() || !indices.emplace(name, model.capsules.size()).second) {
-        throw std::invalid_argument("empty or duplicate capsule name " + name);
-      }
-      const auto prefix = collision + "capsules." + name + ".";
-      const double radius = get(prefix + "radius").as_double();
-      if (!std::isfinite(radius) || radius <= 0.0) {
-        throw std::invalid_argument("invalid capsule radius for " + name);
-      }
-      model.capsules.push_back({name, link(get(prefix + "start_frame").as_string()),
-        link(get(prefix + "end_frame").as_string()), radius});
-    }
-    std::set<std::array<std::size_t, 2>> ignored;
-    for (const auto & pair : get(collision + "ignored_collision_pairs").as_string_array()) {
-      const auto comma = pair.find(',');
-      const auto a = indices.find(pair.substr(0, comma));
-      const auto b = comma == std::string::npos ? indices.end() : indices.find(pair.substr(comma + 1));
-      if (a == indices.end() || b == indices.end() || a == b) {
-        throw std::invalid_argument("invalid ignored collision pair " + pair);
-      }
-      ignored.insert({std::min(a->second, b->second), std::max(a->second, b->second)});
-    }
-    for (std::size_t i = 0; i < capsules.size(); ++i) {
-      for (std::size_t j = i + 1; j < capsules.size(); ++j) {
-        if (!ignored.count({i, j})) {model.capsule_pairs.push_back({i, j});}
-      }
-    }
-    std::set<std::string> plane_names;
-    for (const auto & name : planes) {
-      const auto prefix = collision + "planes." + name + ".";
-      const auto & frame = get(prefix + "reference_frame").as_string();
-      const auto & axis = get(prefix + "normal_axis").as_string();
-      const auto & side = get(prefix + "allowed_side").as_string();
-      const double position = get(prefix + "position").as_double();
-      const auto & minimum = get(prefix + "bounds_min").as_double_array();
-      const auto & maximum = get(prefix + "bounds_max").as_double_array();
-      if (name.empty() || !plane_names.insert(name).second || !std::isfinite(position) ||
-        (axis != "x" && axis != "y" && axis != "z") || (side != "positive" && side != "negative") ||
-        minimum.size() != 2 || maximum.size() != 2)
-      {throw std::invalid_argument("invalid bounded plane " + name);}
-      const Eigen::Vector2d min(minimum[0], minimum[1]), max(maximum[0], maximum[1]);
-      if (!min.allFinite() || !max.allFinite() || (min.array() >= max.array()).any() ||
-        !(max - min).allFinite())
-      {throw std::invalid_argument("invalid bounds for plane " + name);}
-      const std::size_t plane_index = model.planes.size();
-      const int normal_axis = axis == "x" ? 0 : (axis == "y" ? 1 : 2);
-      model.planes.push_back({name, link(frame.empty() ? get("base_frame").as_string() : frame),
-        normal_axis, position, side == "positive" ? 1.0 : -1.0, min, max});
-      const auto & selected = get(prefix + "checked_capsules").as_string_array();
-      std::set<std::string> checked;
-      for (const auto & capsule : selected.empty() ? capsules : selected) {
-        const auto it = indices.find(capsule);
-        if (it == indices.end() || !checked.insert(capsule).second) {
-          throw std::invalid_argument("invalid checked capsule " + capsule + " for plane " + name);
-        }
-        model.plane_pairs.push_back({it->second, plane_index});
-      }
-    }
-
-    // JointLimitsTask uses WholeBodyModel::all_joint_names(), left then right.
-    auto joints = get("left_arm_joints").as_string_array();
-    const auto & right = get("right_arm_joints").as_string_array();
-    joints.insert(joints.end(), right.begin(), right.end());
-    const auto & lower = get(limits + "lower_limits").as_double_array();
-    const auto & upper = get(limits + "upper_limits").as_double_array();
-    options.tp_joint_alpha = get(limits + "alpha").as_double();
-    options.tp_joint_delta = get(limits + "delta").as_double();
-    if (lower.size() > joints.size() || upper.size() > joints.size() ||
-      !std::isfinite(options.tp_joint_alpha) || options.tp_joint_alpha < 0.0 ||
-      !std::isfinite(options.tp_joint_delta) || options.tp_joint_delta <= options.tp_joint_alpha)
-    {throw std::invalid_argument("invalid joint_limits arrays or alpha/delta");}
-    const auto & variables = robot.getVariableNames();
-    std::set<std::string> resolved;
-    for (std::size_t i = 0; i < joints.size(); ++i) {
-      const auto name = resolve(joints[i], [&](const std::string & value) {
-          return std::find(variables.begin(), variables.end(), value) != variables.end();
-        });
-      const double lo = i < lower.size() ? lower[i] : 0.0;
-      const double hi = i < upper.size() ? upper[i] : 0.0;
-      if (!resolved.insert(name).second || !std::isfinite(lo) || !std::isfinite(hi)) {
-        throw std::invalid_argument("invalid joint_limits entry for " + name);
-      }
-      if (hi > lo) {options.tp_joint_limits.emplace(name, std::make_pair(lo, hi));}
-    }
-    for (const auto * arm : {&pending.arm_a, &pending.arm_b}) {
-      for (const auto & name : arm->joint_names) {
-        if (!resolved.count(name)) {throw std::invalid_argument("missing Task Priority joint " + name);}
-      }
-    }
-    return true;
-  } catch (const std::exception & exception) {
-    error = exception.what();
-    return false;
-  }
 }
 
 bool PlanBimanualCartesianTrajectoryActionServer::readFacingOffsetFlags(
@@ -1515,7 +1152,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
   const PendingPlan & pending, std::string & error)
 {
   if (!facing_.ready->wait_for_service(
-      std::chrono::duration<double>(execution_options_.controller_wait_timeout)))
+      std::chrono::duration<double>(controller_wait_timeout_)))
   {error = "Facing readiness service unavailable: " + facing_.ready_service; return false;}
   const auto tasks = facing_.checkedTasks();
   for (std::size_t i = 0; i < tasks.size(); ++i) {
@@ -1532,7 +1169,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::facingTasksReady(
     request->min_distance = pending.options.facing_min_distance;
     request->disabled_tasks = facing_.disabled_tasks;
     auto future = facing_.ready->async_send_request(request);
-    if (future.wait_for(std::chrono::duration<double>(execution_options_.acceptance_timeout)) !=
+    if (future.wait_for(std::chrono::duration<double>(acceptance_timeout_)) !=
       std::future_status::ready)
     {
       facing_.ready->remove_pending_request(future);
@@ -1650,7 +1287,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::checkFacingStpik(
   return false;
 }
 
-void PlanBimanualCartesianTrajectoryActionServer::executeFacingPlan(
+void PlanBimanualCartesianTrajectoryActionServer::executeCheckedPlan(
   const std::shared_ptr<PendingPlan> & pending)
 {
   std::string error;
@@ -1704,7 +1341,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::setFacingFollowersEnabled(
   using Service = rcl_interfaces::srv::SetParameters;
   auto & client = facing_.task_parameters;
   const std::string operation = enabled ? "re-enable" : "disable";
-  if (!client->wait_for_service(std::chrono::duration<double>(execution_options_.controller_wait_timeout))) {
+  if (!client->wait_for_service(std::chrono::duration<double>(controller_wait_timeout_))) {
     error = "Cannot " + operation + " facing followers: controller parameter service unavailable";
     return false;
   }
@@ -1713,7 +1350,7 @@ bool PlanBimanualCartesianTrajectoryActionServer::setFacingFollowersEnabled(
     request->parameters.push_back(rclcpp::Parameter("tasks." + id + ".enabled", enabled).to_parameter_msg());
   }
   auto future = client->async_send_request(request);
-  if (future.wait_for(std::chrono::duration<double>(execution_options_.acceptance_timeout)) !=
+  if (future.wait_for(std::chrono::duration<double>(acceptance_timeout_)) !=
     std::future_status::ready)
   {
     client->remove_pending_request(future);
@@ -2142,9 +1779,8 @@ void PlanBimanualCartesianTrajectoryActionServer::cancelTrigger(
     if (pending) {stopped_.store(true);}
   }
   if (!pending) {response->message = "No pending or active Cartesian goal"; return;}
-  executor_->cancel();
   if (stage == Stage::Pending) {
-    pending->facing_execution_started = pending->backend == "facing";
+    pending->facing_execution_started = true;
     finish(pending, false, "Plan canceled by operator service");
   }
   response->success = true; response->message = "Cancellation requested";
@@ -2177,9 +1813,7 @@ void PlanBimanualCartesianTrajectoryActionServer::finish(
   if (pending->finished.exchange(true)) {return;}
   std::string outcome = message;
   const bool goal_canceled = pending->handle && pending->handle->is_canceling();
-  if (pending->backend == "facing" &&
-    (goal_canceled || (pending->facing_execution_started && (!success || stopped_.load()))))
-  {
+  if (goal_canceled || (pending->facing_execution_started && (!success || stopped_.load()))) {
     if (success) {outcome = "Facing execution canceled";}
     success = false;
     std::string disable_error;
@@ -2220,7 +1854,6 @@ void PlanBimanualCartesianTrajectoryActionServer::finish(
 void PlanBimanualCartesianTrajectoryActionServer::stop(const std::string & message)
 {
   stopped_.store(true);
-  if (executor_) {executor_->cancel();}
   if (worker_.joinable()) {worker_.join();}
   std::shared_ptr<PendingPlan> pending;
   {std::lock_guard<std::mutex> lock(mutex_); pending = pending_;}
@@ -2233,10 +1866,9 @@ void PlanBimanualCartesianTrajectoryActionServer::cleanupResources()
   stop("Cartesian planner cleaned up");
   cancel_timer_.reset(); action_.reset(); execute_service_.reset(); cancel_service_.reset();
   if (context_) {context_->stop();}
-  managers_.clear(); clients_group_.reset(); executor_.reset(); visualization_.reset(); context_.reset(); moveit_node_.reset();
+  managers_.clear(); clients_group_.reset(); visualization_.reset(); context_.reset(); moveit_node_.reset();
   arms_.clear(); pairs_.clear(); facing_ = FacingEndpoint();
   predictive_paths_ = {};
-  planner_options_.tightened_limits.clear(); planner_options_.nominal_positions.clear();
 }
 
 }  // namespace sura_manipulation_actions

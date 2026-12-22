@@ -2,32 +2,26 @@
 # Empty frame selects the configured planning frame (world_ned by default).
 string arm
 geometry_msgs/PoseStamped target_pose
+# Validated but not used: tracking_tolerances sets the accepted tool error.
 geometry_msgs/Vector3 position_tolerance
 geometry_msgs/Vector3 orientation_tolerance
-# [world x,y,z, base roll,pitch,yaw, configured arm joints]. False locks the
-# coordinate to its initial value. Empty means base locked, all arm joints free.
-bool[] available_dofs
-BaseMotionLimits base_limits
 TrajectoryTrackingTolerances tracking_tolerances
-# Non-positive step/time use server defaults; zero scaling uses server defaults.
+# A non-positive step and zero scaling use server defaults.
 float64 cartesian_step
+# Validated but not used: planning.budget and planning.wt_budget bound the planning time.
 float64 planning_time
 float64 velocity_scaling
 float64 acceleration_scaling
-# Empty uses the server default; otherwise "controller", "task" or "pose".
-# "pose" optionally runs an isolated STPIK check, then streams tool references.
-# Mobility/base limits and base/joint tracking tolerances are unused in pose mode.
-string execution_backend
-# Pose execution only: validate offline before streaming. Other backends ignore this.
+# Validate offline with an isolated STPIK check before streaming the tool references.
 bool use_stpik true
-# Pose + STPIK only. Score starting configurations over the entire timed path.
+# Requires STPIK. Score starting configurations over the entire timed path.
 bool optimize_initial_posture false
-# Pose + STPIK only. Optimize a whole-body nominal trajectory (base pose and both arms)
+# Requires STPIK. Optimize a whole-body nominal trajectory (base pose and both arms)
 # from the initial posture proposal and stream it to robot_nominal while executing.
 # The result fills
 # joint_trajectory/base_trajectory/base_path.
 bool optimize_trajectory_nominal false
-# Opt in for this goal. Requires pose, STPIK and optimize_trajectory_nominal.
+# Opt in for this goal. Requires STPIK and optimize_trajectory_nominal.
 bool use_predictive_local_planner false
 # false publishes a plan and waits for execute_pending_trajectory.
 bool execute
@@ -40,13 +34,11 @@ trajectory_msgs/MultiDOFJointTrajectory base_trajectory
 float64[] nominal_progress
 nav_msgs/Path base_path
 nav_msgs/Path path
-# In pose mode this is the geometric path validated by STPIK when enabled.
+# Geometric path, validated by STPIK when enabled.
 nav_msgs/Path desired_path
 ---
 float32 progress
 PosturePreparationSummary proposal
 string current_stage
 string message
-float64[6] base_error
-float64[] joint_error
 float64[6] tip_error

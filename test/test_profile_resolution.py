@@ -190,13 +190,14 @@ def test_girona_profile(layout, launch_actions, monkeypatch, tmp_path):
     assert cartesian["arm_names"] == arm_names
     for side, arm in zip(("left", "right"), arm_names):
         assert cartesian[f"arms.{arm}.tip_frame"] == f"girona500/{arm}/tool"
-        assert cartesian[f"arms.{arm}.manager_service"] == (
+        assert cartesian[f"arms.{arm}.task_manager_service"] == (
             f"{manager}/controller_manager/list_controllers")
         assert cartesian[f"arms.{arm}.pose_target_topic"] == (
             f"{manager}/task_priority/tasks/{side}_pose/target")
     assert cartesian["local_planner.require_tip_offset"]
-    assert cartesian["execution.coordinated_action"] == (
-        f"{manager}/task_priority/follow_cartesian_trajectory")
+    # Only the joint servers select how their trajectories are executed.
+    assert joint["execution_backend"] == "controller"
+    assert "execution_backend" not in cartesian
 
     if layout == "single":
         assert joint["right_arm_name"] == ""
@@ -206,8 +207,8 @@ def test_girona_profile(layout, launch_actions, monkeypatch, tmp_path):
     else:
         assert parameters(actions, "bimanual_joint")["group_name"] == "dual_bravo"
         bimanual = parameters(actions, "bimanual_cartesian")
-        assert bimanual["pairs.dual_bravo.task_action"] == (
-            f"{manager}/task_priority/tasks/bimanual_joint_trajectory/follow_joint_trajectory")
+        assert bimanual["pairs.dual_bravo.task_manager_service"] == (
+            f"{manager}/controller_manager/list_controllers")
         assert relay_destinations(actions) == {f"{manager}/task_priority/tasks/right_pose/offset"}
         relay = actions["zip_tie_facing_offsets"]["parameters"][0]
         assert relay["task_topic_prefix"] == f"{manager}/task_priority/tasks"
@@ -281,7 +282,9 @@ def test_installed_bringup_descriptions(
         assert joint_parameters[f"{side}_group_name"] in groups
         assert config[f"arms.{arm}.tip_frame"] in links
         controller = f"{settings.manager_topic}/{arm}_joint_trajectory_controller"
-        assert config[f"arms.{arm}.controller_action"] == f"{controller}/follow_joint_trajectory"
+        assert joint_parameters[f"{side}_controller_action"] == f"{controller}/follow_joint_trajectory"
+        assert config[f"arms.{arm}.task_manager_service"] == (
+            f"{settings.manager_topic}/controller_manager/list_controllers")
         assert all(len(positions) == len(joint_names) for positions in poses[arm].values())
 
     if len(arm_names) == 2:

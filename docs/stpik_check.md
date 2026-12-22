@@ -1,12 +1,11 @@
-# STPIK-check para Execute Pose
+# STPIK-check
 
 El goal de `PlanCartesianTrajectory` incluye `use_stpik` (por defecto `true`).
-Con este campo activado, el backend `pose` solicita `CheckCartesianTrajectory` al
+Con este campo activado, el servidor solicita `CheckCartesianTrajectory` al planificar y al
 pulsar Execute Pending o con `execute: true`, antes de publicar cualquier
 target/feedforward (incluido cero) o cambiar `auto_update_target_pose`.
 Con `use_stpik=false` se omiten simulación y revalidación; se conservan disponibilidad,
 TF y comprobación de tracking durante la ejecución. La planificación conserva su path cartesiano.
-Task, Controller y las acciones bimanuales conservan su flujo.
 
 La separación entre path cartesiano y comprobación con el controlador local sigue
 el enfoque de [Di Lillo, Di Vito y Antonelli, Merging Global and Local Planners](https://iris.unicas.it/handle/11580/91662).
@@ -38,7 +37,7 @@ La simulación es cinemática. La ejecución conserva sus comprobaciones por TF.
 
 Se copian FramePose, EndEffectorPose/Position/Orientation,
 JointNominal, BaseYaw, JointLimits, StabilizeLimits y SelfCollisionAvoidance.
-JointTrajectory/BasePoseTrajectory se admiten en reposo o manteniendo el último
+JointTrajectory se admite en reposo o manteniendo el último
 punto; una trayectoria competidora devuelve `ACTIVE_TASK_BUSY`. Una tarea
 habilitada no soportada devuelve `UNSUPPORTED_ACTIVE_TASK`; nunca se omite silenciosamente.
 Un backend sin clon independiente deja la comprobación no disponible.

@@ -1,4 +1,4 @@
-#include "sura_manipulation_actions/bimanual_cartesian_planner.hpp"
+#include "sura_manipulation_actions/cartesian_plan.hpp"
 
 namespace sura_manipulation_actions::bimanual_cartesian
 {

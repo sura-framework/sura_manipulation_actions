@@ -37,11 +37,12 @@ def _setup(context):
     limits = settings.moveit_file("joint_limits_file")
     kinematics = settings.moveit_file("kinematics_file")
     common = {"robot_namespace": namespace, "moveit_namespace": arg("moveit_namespace"),
-              "use_sim_time": enabled("use_sim_time"), "execution_backend": arg("execution_backend"),
+              "use_sim_time": enabled("use_sim_time"),
               "arm_manager_namespace": settings.manager_namespace, "arm_topic_prefix": settings.arm_topic_prefix,
               "current_state_timeout": float(arg("current_state_timeout")),
               "planning_scene_publish_rate": float(arg("planning_scene_publish_rate"))}
-    joint = dict(common, default_planning_time=float(arg("default_planning_time")),
+    joint = dict(common, execution_backend=arg("execution_backend"),
+                 default_planning_time=float(arg("default_planning_time")),
                  default_goal_tolerance=float(arg("default_goal_tolerance")),
                  controller_wait_timeout=float(arg("controller_wait_timeout")),
                  execution_feedback_rate=float(arg("execution_feedback_rate")),
@@ -94,9 +95,7 @@ def _setup(context):
             config["local_planner.enabled"] = True
         if flag == "launch_cartesian" and tip_offset:
             config["local_planner.require_tip_offset"] = True
-        config["planning.default_planning_time"] = float(arg("default_planning_time"))
         config["execution.controller_wait_timeout"] = float(arg("controller_wait_timeout"))
-        config["execution.feedback_rate"] = float(arg("execution_feedback_rate"))
         for name, parameter in (("joint_states_topic", "joint_states_topic"),
             ("planning_scene_input_topic", "planning_scene_input_topic"), ("fixed_frame", "visualization.fixed_frame")):
             if arg(name):
@@ -104,10 +103,6 @@ def _setup(context):
         reference = arg("relative_reference_frame") if reference_key == "relative_reference_frame" else ""
         if reference or arg("reference_frame"):
             config[reference_key] = reference or arg("reference_frame")
-        for side, arm in settings.arms.items():
-            endpoint = arg(f"{side}_task_action")
-            if endpoint and f"arms.{arm}.task_action" in config:
-                config[f"arms.{arm}.task_action"] = endpoint
         mode = "bimanual" if flag == "launch_bimanual_cartesian" else "cartesian"
         if mode == "bimanual":
             selected, facing_task_prefix, facing_marker = settings.configure_facing(config)

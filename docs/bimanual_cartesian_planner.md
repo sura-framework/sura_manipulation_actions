@@ -1,11 +1,9 @@
 # Planificación bimanual de *facing*
 
 `PlanBimanualCartesianTrajectory` acerca y orienta las dos herramientas a partir
-del estado medido. El backend `facing` genera por defecto un camino geométrico y
-el controlador aplica su jerarquía al seguirlo. Los backends articulares
-`controller` y `task` calculan una trayectoria conjunta con IK y comprobaciones
-de colisión. La acción deja el plan pendiente por defecto y el operador activa
-las tareas y los controladores.
+del estado medido. El servidor genera un camino geométrico y el controlador aplica
+su jerarquía al seguirlo. La acción deja el plan pendiente por defecto y el
+operador activa las tareas y los controladores.
 
 ## Lanzamiento y lifecycle
 
@@ -13,12 +11,12 @@ Primero debe estar disponible el modelo del robot, su TF, sus estados articulare
 
 ```bash
 ros2 launch sura_manipulation_actions manipulation_actions.launch.py \
-  execution_backend:=controller use_rviz:=true
+  use_rviz:=true
 ros2 lifecycle set /plan_bimanual_cartesian_trajectory_lifecycle_action_server configure
 ros2 lifecycle set /plan_bimanual_cartesian_trajectory_lifecycle_action_server activate
 ```
 
-El launch no realiza estas transiciones ni activa ningún backend. `configure` crea la acción y los servicios, como en el servidor joint; `activate` habilita los intentos de ejecución; estando inactivo se puede preparar un plan, pero no despacharlo. `deactivate`, `cleanup` y `shutdown` cancelan el trabajo actual y descartan el plan pendiente. Para recargar configuración, usa `cleanup` y vuelve a configurar.
+El launch no realiza estas transiciones ni activa ningún controlador. `configure` crea la acción y los servicios, como en el servidor joint; `activate` habilita los intentos de ejecución; estando inactivo se puede preparar un plan, pero no despacharlo. `deactivate`, `cleanup` y `shutdown` cancelan el trabajo actual y descartan el plan pendiente. Para recargar configuración, usa `cleanup` y vuelve a configurar.
 
 El launch común reúne las acciones articulares y cartesianas, incluyendo la
 acción cartesiana de un brazo. El launch `manipulation_cartesian_actions.launch.py`
@@ -29,7 +27,7 @@ La acción por defecto es `/cirtesub/manipulation/plan_bimanual_cartesian_trajec
 
 ## Offsets de la punta y la ranura
 
-Con el backend `facing`, el servidor lee `use_left_offset` y
+El servidor lee `use_left_offset` y
 `use_right_offset` de las tareas de seguimiento y de seguridad del par.
 La primera tarea de seguimiento (`Facing_pointing` por defecto) define la
 geometría del plan, de los marcadores y del seguimiento.
@@ -68,14 +66,12 @@ ignores roll about that axis. Send a new goal if either tolerance is exceeded.
 | `left_pointing_axis`, `right_pointing_axis` | Eje puro con signo (±x, ±y, ±z) de cada herramienta, en su propio frame, que apunta a la otra. |
 | `roll_angle` | Roll relativo alrededor de la línea izquierda → derecha [rad]. `NaN` mantiene el medido. |
 | `distance` | Distancia entre herramientas [m], no menor que `planning.facing_min_distance`. |
-| `pointing_tolerance` | Ángulo admitido entre cada eje y su referencia [rad] en el planificador articular. |
-| `roll_tolerance`, `distance_tolerance` | Tolerancias de roll [rad] y distancia [m] para el planificador articular. Cero es estricto (`1e-6`). |
-| `cartesian_step`, `planning_time` | Resolución de muestreo lineal y presupuesto de cálculo del planificador articular. Valores no positivos usan el YAML. |
-| `velocity_scaling`, `acceleration_scaling` | Factores de los límites geométricos o articulares en `(0, 1]`; cero usa el YAML. |
+| `cartesian_step` | Resolución de la previsualización. No positivo usa el YAML. |
+| `velocity_scaling`, `acceleration_scaling` | Factores de los límites geométricos en `(0, 1]`; cero usa el YAML. |
+| `pointing_tolerance`, `roll_tolerance`, `distance_tolerance`, `planning_time` | Se validan, pero no se usan. Aplican `execution.facing_*_tolerance`, `planning.budget` y `planning.wt_budget`. |
 | `execute` | `false`: publicar y esperar el servicio de ejecución. |
-| `execution_backend` | `controller`, `task` o `facing`; vacío usa el parámetro del servidor. |
-| `use_stpik` | Simula el seguimiento antes de ejecutar con el backend `facing`. Obligatorio con cualquiera de las dos opciones de optimización. |
-| `optimize_initial_posture` | Busca una postura inicial de los brazos y planifica desde ella. Por defecto, `false`. Requiere `facing` y `use_stpik`. Excluye `optimize_trajectory_nominal`. |
+| `use_stpik` | Simula el seguimiento antes de ejecutar. Obligatorio con cualquiera de las dos opciones de optimización. |
+| `optimize_initial_posture` | Busca una postura inicial de los brazos y planifica desde ella. Por defecto, `false`. Requiere `use_stpik`. Excluye `optimize_trajectory_nominal`. |
 
 El goal no elige brazos: son `pairs.<active_pair>.arms`, en orden `[izquierdo, derecho]`; `active_pair` es por defecto el primero de `pair_names`.
 
@@ -118,21 +114,13 @@ Los paths están expresados en `relative_reference_frame` (por ejemplo,
 `cirtesub/base_link`). Son poses deseadas. El movimiento de ambos brazos lo
 determina la jerarquía del controlador.
 
-## Plan con IK
+## Rampa de tolerancias
 
-El planificador articular conserva la configuración medida en el primer
-punto y valida colisiones, límites articulares y tolerancias. Con una
-fracción positiva puede omitir la división en dos fases si el cambio angular
-es menor que `planning.angular_step` (0.05 rad) o el de distancia menor que
-2 mm, salvo cuando se pide una distancia de fase explícita.
-
-**Primera fase en espacio articular** (`planning.facing_joint_orientation_phase: true`). La primera fase no sigue una referencia impuesta: se busca una postura en `s = a` que cumpla el objetivo de orientación a esa distancia y desde la que la fase de distancia sea completable, y se une con la postura inicial en articulaciones (recta o RRT-Connect). En todo ese tramo se respetan límites articulares, colisiones y: distancia dentro de `facing_phase_distance_margin` de [inicial, fase] y nunca por encima de `facing_phase_max_distance` (0 = sin máximo); cada apuntado y el roll dentro de `facing_phase_pointing_margin` / `facing_phase_roll_margin` de su recorrido de inicio a objetivo. `facing_path` se calcula en ese tramo por cinemática directa sobre la trayectoria temporizada, así que facing, STPIK y la ejecución lo siguen igual que antes. El objeto que une las herramientas no se modela: estos límites son su única protección.
-
-**Rampa de tolerancias por distancia.** El campo `tolerance_ramp` del goal (0 a 1, por defecto 0) afloja las tolerancias de apuntado y roll cuando las herramientas están cerca: `tol = min(base · (1 + 99 · rampa · w), max_tolerance)`, nunca menor que la base, con `w = (lejos - d) / (lejos - cerca)` recortado a [0, 1] y `d` la distancia de la referencia en ese punto. En el último `facing_ramp_final_window` del progreso `w` se desvanece, así que el final exige la tolerancia base. La distancia no cambia. Parámetros: `planning.facing_ramp_near_distance` (0.03), `far_distance` (0.3), `max_tolerance` (0.5 rad) y `final_window` (0.1; 0 lo desactiva). Viaja en `facing_path`, de modo que planner punto a punto, optimizador, STPIK y ejecución usan la misma, cada uno sobre su tolerancia base.
+**Rampa de tolerancias por distancia.** El campo `tolerance_ramp` del goal (0 a 1, por defecto 0) afloja las tolerancias de apuntado y roll cuando las herramientas están cerca: `tol = min(base · (1 + 99 · rampa · w), max_tolerance)`, nunca menor que la base, con `w = (lejos - d) / (lejos - cerca)` recortado a [0, 1] y `d` la distancia de la referencia en ese punto. En el último `facing_ramp_final_window` del progreso `w` se desvanece, así que el final exige la tolerancia base. La distancia no cambia. Parámetros: `planning.facing_ramp_near_distance` (0.03), `far_distance` (0.3), `max_tolerance` (0.5 rad) y `final_window` (0.1; 0 lo desactiva). Viaja en `facing_path`, de modo que optimizador, STPIK y ejecución usan la misma, cada uno sobre su tolerancia base.
 
 ## Optimización de toda la trayectoria (`optimize_trajectory_nominal`)
 
-El backend `facing` con `use_stpik: true` valida primero el camino geométrico
+Con `use_stpik: true`, el servidor valida primero el camino geométrico
 de STPIK. Si la comprobación falla, IP aún busca desde el estado medido. WT
 usa el mejor plan validado o un prefijo muestreado del rollout fallido cuando
 hay suficientes muestras. Cualquier candidato necesita una validación de la
@@ -147,15 +135,9 @@ coste. Se ejecuta el primero que sigue siendo válido con el estado medido.
 El resumen registra el nivel seleccionado y `kept_reason`. Si se registran
 motivos de ambas etapas, aparecen en orden IP y WT, separados por ` | `.
 
-## Límites de seguridad de Task Priority
-
-`planning.self_collision_model` selecciona las comprobaciones del planificador local de facing. `controller` (por defecto) usa las cápsulas y los planos acotados del controlador para la colisión propia y FCL para los objetos de la escena. `both` añade la comprobación completa de MoveIt. `moveit` usa las comprobaciones de MoveIt y los límites articulares del planificador.
-
-En `controller` y `both`, el servidor lee la geometría y los límites del nodo de Task Priority con cada goal. Si la lectura falla, el goal termina con un diagnóstico. `planning.tp_activation_buffer` (0.005) se suma a la distancia de activación en metros y a `alpha` en las unidades de cada articulación. Los límites de la tarea se asignan por nombre y se intersectan con los límites del planificador. Las comprobaciones cubren el reposicionamiento, la fase de orientación, la de distancia y la interpolación temporizada.
-
 ## Optimización de la postura inicial (`optimize_initial_posture`)
 
-Selecciona el backend `facing` con STPIK activo. La optimización de toda la
+Requiere STPIK activo. La optimización de toda la
 trayectoria incluye esta etapa. Con `execute: false` se puede revisar el plan
 antes de ejecutar.
 
@@ -178,39 +160,6 @@ Para dual Alpha, `posture.radius` fija el paso inicial en 0.25 rad.
 frecuencia y el máximo de simulaciones de cribado. El resumen incluye el
 coste, la separación mínima, las activaciones por tarea y la fracción de
 tiempo con alguna tarea set-based activa.
-
-## Pesos articulares
-
-El servidor carga `planning.weights` al configurar su lifecycle. Cada valor añade
-el coste `w_i · (q_i - q_inicial_i)²`: cuanto mayor sea, más se penaliza mover esa
-articulación respecto a su posición medida al iniciar el plan. Un cero elimina
-solo esta penalización adicional; no bloquea la articulación. Los costes generales
-de continuidad, postura nominal y suavizado siguen aplicándose.
-
-```yaml
-# Orden: alpha_left axis_e,d,c,b; alpha_right axis_e,d,c,b
-planning.weights: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-```
-
-La configuración Alpha usa cero en todas: el facing necesita casi todos los grados
-de libertad. Para penalizar una articulación, sube su posición. Los pesos se
-asocian al orden de variables activas del grupo MoveIt conjunto, no a
-`planning.limit_joint_names`. En Alpha son las ocho articulaciones
-indicadas arriba. Al configurar se registra cada índice, nombre y peso para
-comprobar la correspondencia con el modelo cargado.
-
-Un vector omitido o vacío equivale a pesos cero. Un vector no vacío debe tener
-un valor por articulación activa, todos finitos y no negativos; una longitud
-incorrecta, NaN, infinito o un valor negativo impiden configurar el servidor.
-El planner también valida esos requisitos cuando se utiliza directamente.
-Los pesos se conservan con el plan pendiente. Para modificarlos, edita el YAML,
-reinicia el servidor para cargarlo y realiza `configure` otra vez. También puedes
-hacer `cleanup`, actualizar el parámetro `planning.weights` y hacer `configure`;
-`cleanup` descarta cualquier plan pendiente. Los goals nuevos usarán los pesos
-cargados.
-
-Los clientes de la interfaz relativa anterior deben actualizarse y regenerar los
-mensajes de la acción.
 
 ## Ejemplo Alpha y plan pendiente
 
@@ -237,62 +186,21 @@ ros2 service call \
   std_srvs/srv/Trigger '{}'
 ```
 
-La respuesta positiva del servicio de ejecución confirma que se solicitó el intento; el feedback y el resultado de la acción informan de la ejecución real. Si el backend está desactivado o no disponible, el plan permanece pendiente. Activar el backend no ejecuta nada: hay que llamar otra vez al servicio. `--execute` del ejemplo hace el intento inicial automáticamente tras planificar, con la misma política de activación manual.
+La respuesta positiva del servicio de ejecución confirma que se solicitó el intento; el feedback y el resultado de la acción informan de la ejecución real. Si el controlador está desactivado o no disponible, el plan permanece pendiente. Activarlo no ejecuta nada: hay que llamar otra vez al servicio. `--execute` del ejemplo hace el intento inicial automáticamente tras planificar, con la misma política de activación manual.
 
-Antes de despachar se comprueban nuevamente el estado inicial, la base y la escena. Los defaults admiten `0.001 rad` en joints revolute, `0.0001 m` en prismatic y desplazamientos de base de `0.005 m / 0.01 rad`. También se revalida la curva completa con las posiciones actuales de las articulaciones no comandadas y los obstáculos actuales. Un plan que ya no cumple estas condiciones se rechaza y exige nueva planificación. Cancelar una ejecución, un rechazo parcial o un fallo después del despacho cancela todos sus goals, incluidas las aceptaciones tardías.
+Antes de mover se comprueban la jerarquía y los offsets, y STPIK revalida el plan elegido. Un plan con postura inicial o nominal optimizadas exige además que las articulaciones sigan a menos de `facing.start_joint_tolerance` del inicio y la base a menos de `execution.base_position_tolerance` y `execution.base_orientation_tolerance`. Si no se cumple, se prueba el plan validado anterior; si no queda ninguno, hay que planificar de nuevo.
 
-La coherencia de las referencias guardadas se comprueba contra el estado inicial del propio plan. El facing depende solo de la geometría entre herramientas, por lo que una deriva de base dentro de las tolerancias no cambia la referencia; colisiones y tolerancias se comprueban en la escena actual.
-
-## Activación manual de los backends
-
-Para `controller`, el operador debe cargar y activar ambos `JointTrajectoryController` y desactivar los controladores incompatibles que reclamen esas interfaces. Consulta primero el estado real:
-
-```bash
-ros2 control list_controllers -c /cirtesub/alpha/controller/controller_manager
-```
-
-Por ejemplo, si los dos controladores forward de velocidad son los que están activos:
-
-```bash
-ros2 control switch_controllers -c /cirtesub/alpha/controller/controller_manager \
-  --deactivate alpha_left_forward_velocity_controller alpha_right_forward_velocity_controller \
-  --activate alpha_left_joint_trajectory_controller alpha_right_joint_trajectory_controller
-```
-
-Adapta la lista de desactivación a los controladores activos. El YAML define los nombres, servicios `list_controllers` y actions de cada brazo. El servidor solo consulta su estado. Divide la trayectoria por nombres articulares, conservando posiciones, velocidades, aceleraciones y tiempos. Envía ambos goals antes de esperar respuestas, con una fecha de inicio común tres segundos en el futuro y dos segundos de plazo de aceptación. Solo informa éxito cuando ambos resultados lo confirman. El backend debe respetar los stamps y la interpolación quíntica especificada por posiciones, velocidades y aceleraciones.
-
-Para `task`:
-
-```bash
-ros2 launch sura_manipulation_actions manipulation_cartesian_actions.launch.py \
-  execution_backend:=task use_rviz:=true
-```
+## Activación del controlador
 
 El bringup carga `task_priority_controller` sin activarlo. Si `list_controllers` muestra `unconfigured`, configúralo primero:
 
 ```bash
+ros2 control list_controllers -c /cirtesub/alpha/controller/controller_manager
 ros2 control set_controller_state task_priority_controller inactive \
   -c /cirtesub/alpha/controller/controller_manager
 ```
 
-Prepara la selección de tareas mientras el controlador está inactivo.
-
-Selecciona `bimanual_joint_trajectory`. Esa tarea está añadida a `ros2_control_params_dual_alpha.yaml`, inicialmente deshabilitada, con los ocho joints del grupo `bimanual` y `interpolation_method: quintic`. Desactiva las tareas incompatibles antes de habilitarla. El ejemplo Alpha también tiene `left_pose` y `right_pose` activos con prioridad mayor: pueden bloquear el seguimiento aunque las otras tareas de trayectoria estén desactivadas. Por ejemplo:
-
-```bash
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: left_joint_trajectory, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: right_joint_trajectory, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: left_pose, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: right_pose, enabled: false}'
-ros2 service call /set_task_enabled task_priority_kinematic_control/srv/SetTaskEnabled \
-  '{task_id: bimanual_joint_trajectory, enabled: true}'
-```
-
-Cuando esté configurado, activa manualmente `task_priority_controller` desactivando los controladores incompatibles. Por ejemplo, para pasar desde los dos JTC activos:
+Actívalo desactivando los controladores incompatibles que estén activos:
 
 ```bash
 ros2 control switch_controllers -c /cirtesub/alpha/controller/controller_manager \
@@ -300,13 +208,11 @@ ros2 control switch_controllers -c /cirtesub/alpha/controller/controller_manager
   --activate task_priority_controller
 ```
 
-También puedes hacerlo desde el panel de tareas. El nombre del servicio anterior corresponde al plugin de controlador del workspace; si usas el runtime independiente, consulta su namespace. La ruta del backend conjunto es `/cirtesub/alpha/controller/task_priority/tasks/bimanual_joint_trajectory/follow_joint_trajectory`, remapeada por el bringup a partir de `task_ids`.
-
-Se envía una única trayectoria completa a esa tarea, con stamp cero: los dos brazos comparten el reloj y el avance de la misma tarea. `JointTrajectoryTask` usa el reloj monotónico existente; con simulación, su avance sigue tiempo real. No reproduce fechas futuras de ROS como los JTC. La tarea rechaza goals estando deshabilitada, y el plugin los rechaza si el controlador no está activo. Cada tarea admite un único goal simultáneo; cancelar, deshabilitar o desactivar el controlador borra la trayectoria almacenada. Reactivar no reanuda nada. `hold_last_point=true` mantiene la postura después del éxito hasta cancelar, deshabilitar, desactivar o reemplazar la trayectoria. El éxito libera el goal para admitir otro. Las tareas existentes conservan interpolación `linear` por defecto.
+También puedes hacerlo desde el panel de tareas. El servidor solo consulta el estado del controlador. La selección de tareas se describe en [Ejecución](#ejecución).
 
 ## Configurar otros brazos
 
-Usa una copia de `config/bimanual_cartesian_planner.yaml`. Cada brazo requiere un grupo MoveIt de cadena serial, un tip afectado por ese grupo y su endpoint `FollowJointTrajectory`. El grupo de cada pareja debe contener exactamente la unión de las articulaciones activas de sus dos brazos, sin joints compartidos. Se admiten distintos números de articulaciones actuables revolute y prismatic de una variable; los joints pasivos dentro del grupo comandado se rechazan; las cadenas con articulaciones mimic que afecten al tip se rechazan. La configuración se valida al cargar el modelo y al planificar.
+Usa una copia de `config/bimanual_cartesian_planner.yaml`. Cada brazo requiere un grupo MoveIt de cadena serial y un tip afectado por ese grupo. El grupo de cada pareja debe contener exactamente la unión de las articulaciones activas de sus dos brazos, sin joints compartidos. Se admiten distintos números de articulaciones actuables revolute y prismatic de una variable; los joints pasivos dentro del grupo comandado se rechazan; las cadenas con articulaciones mimic que afecten al tip se rechazan. La configuración se valida al cargar el modelo y al planificar.
 
 Ejemplo de estructura, dentro de `/**: ros__parameters:`:
 
@@ -316,25 +222,15 @@ relative_reference_frame: robot_base
 pair_names: [pair_ab]
 arms.arm_a.group: group_a
 arms.arm_a.tip_frame: tool_a
-arms.arm_a.controller_action: /a/follow_joint_trajectory
-arms.arm_a.controller_name: a_controller
-arms.arm_a.manager_service: /controller_manager/list_controllers
 arms.arm_b.group: group_b
 arms.arm_b.tip_frame: tool_b
-arms.arm_b.controller_action: /b/follow_joint_trajectory
-arms.arm_b.controller_name: b_controller
-arms.arm_b.manager_service: /controller_manager/list_controllers
 pairs.pair_ab.arms: [arm_a, arm_b]
 pairs.pair_ab.group: both_groups
-pairs.pair_ab.task_action: /tasks/combined/follow_joint_trajectory
 pairs.pair_ab.task_controller_name: task_priority_controller
 pairs.pair_ab.task_manager_service: /controller_manager/list_controllers
-planning.limit_joint_names: []
-planning.lower_limits: []
-planning.upper_limits: []
 ```
 
-Configura también `joint_states_topic`, `relative_reference_frame`, los efectores y los límites de velocidad y aceleración del nuevo modelo. La referencia debe ser un link independiente de los brazos. Para el backend task, configura una única `JointTrajectoryTask` con todos esos joints e interpolación quíntica en su propio paquete de robot. No hay tamaños articulares fijos en el algoritmo.
+Configura también `joint_states_topic`, `relative_reference_frame` y los efectores del nuevo modelo. La referencia debe ser un link independiente de los brazos.
 
 El launch admite `planner_config_file`, `robot_description_package/file`, `robot_description_semantic_package/file`, `xacro_arguments`, `srdf_xacro_arguments`, `moveit_config_package`, `joint_limits_file`, `kinematics_file`, `joint_states_topic`, `planning_scene_input_topic`, `relative_reference_frame`, `fixed_frame` y `rviz_config_file`. Los paths pueden ser absolutos o relativos al paquete correspondiente. Cambia conjuntamente URDF, SRDF, límites, configuración y RViz:
 
@@ -350,7 +246,7 @@ ros2 launch sura_manipulation_actions manipulation_cartesian_actions.launch.py \
   joint_states_topic:=/my_robot/joint_states rviz_config_file:=/ruta/my_robot.rviz
 ```
 
-El launch expande `${robot_namespace}` en los valores del YAML del planificador. El YAML MoveIt existente de Alpha y el RViz de ejemplo contienen nombres `cirtesub/...`: al cambiar namespace, adapta también esos archivos o proporciona versiones propias. Los límites adicionales del ejemplo proceden de `tasks.joint_limits` de la configuración de seguridad Alpha, se mapean por nombre y se intersectan con el modelo cargado; solo afectan a este planificador. Una postura nominal opcional se define mediante `planning.nominal_joint_names` y `planning.nominal_positions`; por defecto se usa la inicial.
+El launch expande `${robot_namespace}` en los valores del YAML del planificador. El YAML MoveIt existente de Alpha y el RViz de ejemplo contienen nombres `cirtesub/...`: al cambiar namespace, adapta también esos archivos o proporciona versiones propias.
 
 ## RViz y salidas
 
@@ -366,30 +262,18 @@ El resultado de la acción lleva `joint_trajectory`, `nominal_progress`, `facing
 
 Los marcadores interactivos del panel RQT definen distancia y roll arrastrando las herramientas; el apuntado se mantiene siempre encarado.
 
-## Método y resolución de validación
-
-Las seis filas son: apuntado izquierdo (2), apuntado derecho (2), roll y distancia. Las angulares usan `planning.orientation_weight` y la distancia `planning.position_weight`. Los módulos separan contexto de modelo/escena, planificación, visualización y transporte; la temporización tiene su módulo propio y el planificador valida los segmentos geométricos. La optimización secuencial usa Eigen y OSQP (`osqp_vendor`), FK y jacobianos de MoveIt, transformados desde el marco de cada cadena al marco común del modelo. Minimiza error de facing, cambios entre waypoints, movimiento articular ponderado respecto al inicio y distancia a la postura nominal. Los pesos no sustituyen la aceptación por límites articulares, tolerancias de facing y colisiones.
-
-Se usa la solución anterior como semilla, hasta 100 iteraciones, ocho semillas locales deterministas y seis niveles de subdivisión; el máximo es 2.000 waypoints y se respeta el presupuesto del goal. El suavizado mantiene bloqueado el primer punto y solo acepta cambios que conservan restricciones. Se temporiza con `IterativeParabolicTimeParameterization` y los factores efectivos del goal (defaults Alpha `0.1 / 0.1`); después se valida la curva quíntica que se ejecutará. Puede subdividir, volver a temporizar y dilatar uniformemente el tiempo para cumplir los límites dinámicos. Los puntos incluyen q/v/a y tiempos estrictamente crecientes desde cero.
-
-Antes de temporizar, cada segmento articular se muestrea con al menos cuatro subdivisiones, aumentando según el desplazamiento máximo por joint (`0.01 rad` o `0.001 m`). En la curva quíntica se comprueban analíticamente extremos de posición, velocidad y aceleración. FK, restricciones cartesianas y colisiones se muestrean con al menos cuatro subdivisiones, con intervalos máximos de `0.01 s` y desplazamientos por joint acotados por la velocidad máxima analítica y las resoluciones anteriores. Los límites de muestras por segmento son 4.096 y 20.000 respectivamente; superarlos produce fallo. Estos parámetros son configurables.
-
-La validación geométrica tiene resolución numérica finita, no constituye una prueba de colisión continua. Un fallo de búsqueda significa que no se encontró una solución válida dentro del presupuesto, no que la pose sea globalmente inalcanzable. Los obstáculos que cambien después del despacho requieren la supervisión de ejecución del sistema existente.
-
 ## Pruebas
 
-Las suites C++ cubren la geometría compartida (jacobiano por diferencias finitas y feedforward), el planner de facing (error inicial cero, roll, rechazos, base fija, revalidación), el servidor, la tarea (`FacingReference` y caducidad) y la simulación STPIK. Las pruebas de postura inicial cubren la selección por coste, los límites durante el reposicionamiento, la ejecución continua, los cambios de estado inicial y offsets, y la cancelación. Desde la raíz del workspace:
+Las suites C++ cubren la geometría compartida (jacobiano por diferencias finitas y feedforward), el plan geométrico (fases, límites, offsets), el servidor, la tarea (`FacingReference` y caducidad) y la simulación STPIK. Las pruebas de postura inicial cubren la selección por coste, los límites durante el reposicionamiento, la ejecución continua, los cambios de estado inicial y offsets, y la cancelación. Desde la raíz del workspace:
 
 ```bash
-cd /home/salva/sura_ws_new_new
 colcon test --packages-select sura_manipulation_actions task_priority_kinematic_control task_priority_kinematic_control_rqt
 colcon test-result --verbose
 ```
 
-## Backend `facing`
+## Ejecución
 
-Se elige por goal (`execution_backend:=facing`) o como valor del servidor.
-El valor `pose` del launch común se trata como `facing`. El servicio
+El servicio
 `.../task_priority/check_facing_execution` comprueba cada tarea configurada
 sin cambiar la jerarquía. Con `task_priority_controller` activo, habilita
 `Facing_max_distance`, `Facing_pointing`, `Facing_roll` y `Facing_distance`

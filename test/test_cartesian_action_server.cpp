@@ -11,19 +11,14 @@
 #include <future>
 #include <limits>
 #include <mutex>
-#include <set>
 #include <thread>
 #include <vector>
 
 #include "controller_manager_msgs/srv/switch_controller.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "lifecycle_msgs/msg/state.hpp"
-#include "moveit_msgs/msg/display_trajectory.hpp"
-#include "rcl_interfaces/srv/get_parameters.hpp"
 #include "rcl/time.h"
 #include "sensor_msgs/msg/joint_state.hpp"
-#include "sura_manipulation_actions/action/follow_cartesian_trajectory.hpp"
-#include "sura_manipulation_actions/cartesian_trajectory_timing.hpp"
 #include "sura_manipulation_actions/msg/local_prediction_visualization.hpp"
 #include "tf2_ros/static_transform_broadcaster.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -36,10 +31,6 @@ namespace
 {
 using PlanAction = sura_manipulation_actions::action::PlanCartesianTrajectory;
 using PlanHandle = rclcpp_action::ClientGoalHandle<PlanAction>;
-using FollowAction = control_msgs::action::FollowJointTrajectory;
-using FollowHandle = rclcpp_action::ServerGoalHandle<FollowAction>;
-using CartesianFollowAction = sura_manipulation_actions::action::FollowCartesianTrajectory;
-using CartesianFollowHandle = rclcpp_action::ServerGoalHandle<CartesianFollowAction>;
 using CheckAction = sura_manipulation_actions::action::CheckCartesianTrajectory;
 using CheckServerHandle = rclcpp_action::ServerGoalHandle<CheckAction>;
 using Trigger = std_srvs::srv::Trigger;
@@ -114,48 +105,30 @@ protected:
       rclcpp::Parameter("robot_description", std::string(kUrdf)),
       rclcpp::Parameter("robot_description_semantic", std::string(kSrdf)),
       rclcpp::Parameter("joint_states_topic", ns_ + "/joint_states"),
-      rclcpp::Parameter("execution_backend", "controller"),
       rclcpp::Parameter("pose.stpik_timeout", 1.0),
       // Apply predictive replies before the short fixture trajectory ends.
       rclcpp::Parameter("local_planner.lookahead", 0.04),
-      rclcpp::Parameter("execution.coordinated_action", ns_ + "/follow_cartesian_trajectory"),
-      rclcpp::Parameter("execution.base_manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arm_names", std::vector<std::string>{"A", "B"}),
       rclcpp::Parameter("arms.A.group", "left"),
       rclcpp::Parameter("arms.A.tip_frame", "left_tip"),
-      rclcpp::Parameter("arms.A.task_action", ns_ + "/left_task/follow_joint_trajectory"),
       rclcpp::Parameter("arms.A.task_controller_name", "task_priority_controller"),
       rclcpp::Parameter("arms.A.task_manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arms.A.pose_controller_node", std::string(fake_->get_fully_qualified_name())),
       rclcpp::Parameter("arms.A.pose_task", "left_pose"),
       rclcpp::Parameter("arms.A.pose_target_topic", ns_ + "/task_priority/tasks/left_pose/target"),
-      rclcpp::Parameter("arms.A.controller_action", ns_ + "/left/follow_joint_trajectory"),
-      rclcpp::Parameter("arms.A.controller_name", "left_controller"),
-      rclcpp::Parameter("arms.A.manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arms.B.group", "right"),
       rclcpp::Parameter("arms.B.tip_frame", "right_tip"),
-      rclcpp::Parameter("arms.B.task_action", ns_ + "/right_task/follow_joint_trajectory"),
       rclcpp::Parameter("arms.B.task_controller_name", "task_priority_controller"),
       rclcpp::Parameter("arms.B.task_manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("arms.B.pose_controller_node", std::string(fake_->get_fully_qualified_name())),
       rclcpp::Parameter("arms.B.pose_task", "right_pose"),
       rclcpp::Parameter("arms.B.pose_target_topic", ns_ + "/task_priority/tasks/right_pose/target"),
-      rclcpp::Parameter("arms.B.controller_action", ns_ + "/right/follow_joint_trajectory"),
-      rclcpp::Parameter("arms.B.controller_name", "right_controller"),
-      rclcpp::Parameter("arms.B.manager_service", ns_ + "/controller_manager/list_controllers"),
       rclcpp::Parameter("visualization.fixed_frame", "base"),
       rclcpp::Parameter("reference_frame", "base"),
       rclcpp::Parameter("planning_frame", "base"),
       rclcpp::Parameter("base_frame", "base"),
-      rclcpp::Parameter("planning.default_planning_time", 3.0),
-      rclcpp::Parameter("planning.optimize_trajectory", false),
-      // Untyped empty YAML arrays may arrive as another ROS array type.
-      rclcpp::Parameter("planning.limit_joint_names", std::vector<uint8_t>{}),
-      rclcpp::Parameter("planning.lower_limits", std::vector<uint8_t>{}),
-      rclcpp::Parameter("planning.upper_limits", std::vector<uint8_t>{}),
       rclcpp::Parameter("execution.controller_wait_timeout", 0.5),
       rclcpp::Parameter("execution.acceptance_timeout", 0.5),
-      rclcpp::Parameter("execution.start_delay", 1.0),
       rclcpp::Parameter("pose.max_linear_velocity", 0.5),
       rclcpp::Parameter("pose.max_angular_velocity", 1.0),
       rclcpp::Parameter("pose.max_linear_acceleration", 1.0),
@@ -168,7 +141,6 @@ protected:
     server_ = std::make_shared<PlanCartesianTrajectoryActionServer>(node_options);
     joint_pub_ = fake_->create_publisher<sensor_msgs::msg::JointState>(ns_ + "/joint_states", rclcpp::SensorDataQoS());
     state_timer_ = fake_->create_wall_timer(std::chrono::milliseconds(5), [this]() {
-      updateBackendState();
       publishMeasuredPoses();
       sensor_msgs::msg::JointState state;
       state.header.stamp = fake_->now();
@@ -180,12 +152,10 @@ protected:
       ns_ + "/controller_manager/list_controllers",
       [this](std::shared_ptr<controller_manager_msgs::srv::ListControllers::Request>,
       std::shared_ptr<controller_manager_msgs::srv::ListControllers::Response> response) {
-        for (const auto & name : {"left_controller", "right_controller", "task_priority_controller", "body_velocity"}) {
-          controller_manager_msgs::msg::ControllerState state;
-          state.name = name;
-          state.state = backend_active_.load() ? "active" : "inactive";
-          response->controller.push_back(state);
-        }
+        controller_manager_msgs::msg::ControllerState state;
+        state.name = "task_priority_controller";
+        state.state = controller_active_.load() ? "active" : "inactive";
+        response->controller.push_back(state);
       });
     switch_service_ = fake_->create_service<controller_manager_msgs::srv::SwitchController>(
       ns_ + "/controller_manager/switch_controller",
@@ -193,38 +163,6 @@ protected:
       std::shared_ptr<controller_manager_msgs::srv::SwitchController::Response> response) {
         switch_requests_.fetch_add(1);
         response->ok = true;
-      });
-    for (const auto & arm : {"left", "right"}) {
-      const auto endpoint = ns_ + "/" + arm + "/follow_joint_trajectory";
-      backends_.push_back(rclcpp_action::create_server<FollowAction>(fake_, endpoint,
-        [this, endpoint](const rclcpp_action::GoalUUID &, std::shared_ptr<const FollowAction::Goal> goal) {
-          backend_requests_.fetch_add(1);
-          {std::lock_guard<std::mutex> lock(observation_mutex_);
-            endpoint_ = endpoint; dispatched_ = goal->trajectory;}
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        },
-        [this](std::shared_ptr<FollowHandle>) {
-          backend_cancels_.fetch_add(1); return rclcpp_action::CancelResponse::ACCEPT;
-        },
-        [this](std::shared_ptr<FollowHandle> handle) {
-          std::lock_guard<std::mutex> lock(observation_mutex_); controller_handle_ = handle;
-        }));
-    }
-    coordinated_backend_ = rclcpp_action::create_server<CartesianFollowAction>(fake_,
-      ns_ + "/follow_cartesian_trajectory",
-      [this](const rclcpp_action::GoalUUID &, std::shared_ptr<const CartesianFollowAction::Goal> goal) {
-        backend_requests_.fetch_add(1);
-        {std::lock_guard<std::mutex> lock(observation_mutex_);
-          endpoint_ = ns_ + "/follow_cartesian_trajectory";
-          dispatched_ = goal->joint_trajectory; coordinated_goal_ = *goal;}
-        return task_enabled_.load() ? rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE :
-          rclcpp_action::GoalResponse::REJECT;
-      },
-      [this](std::shared_ptr<CartesianFollowHandle>) {
-        backend_cancels_.fetch_add(1); return rclcpp_action::CancelResponse::ACCEPT;
-      },
-      [this](std::shared_ptr<CartesianFollowHandle> handle) {
-        std::lock_guard<std::mutex> lock(observation_mutex_); coordinated_handle_ = handle;
       });
     const auto checker_name = ns_ + "/task_priority/check_cartesian_trajectory";
     const auto prediction_visualization = fake_->create_publisher<msg::LocalPredictionVisualization>(
@@ -314,28 +252,10 @@ protected:
           pose_feedforwards_[side].push_back(*msg);
         }));
     }
-    const auto qos = rclcpp::QoS(1).reliable().transient_local();
-    trajectory_sub_ = fake_->create_subscription<trajectory_msgs::msg::JointTrajectory>(
-      ns_ + "/cartesian_planner/joint_trajectory", qos,
-      [this](trajectory_msgs::msg::JointTrajectory::ConstSharedPtr msg) {
-        std::lock_guard<std::mutex> lock(observation_mutex_); published_ = *msg;
-      });
-    relative_sub_ = fake_->create_subscription<nav_msgs::msg::Path>(
-      ns_ + "/cartesian_planner/path", qos,
-      [this](nav_msgs::msg::Path::ConstSharedPtr msg) {
-        std::lock_guard<std::mutex> lock(observation_mutex_);
-        relative_view_ = *msg;
-        visual_refreshes_.fetch_add(1);
-      });
     markers_sub_ = fake_->create_subscription<visualization_msgs::msg::MarkerArray>(
       ns_ + "/manipulation/marker_plans", rclcpp::QoS(10).reliable(),
       [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) {
         std::lock_guard<std::mutex> lock(observation_mutex_); markers_ = *msg;
-      });
-    display_sub_ = fake_->create_subscription<moveit_msgs::msg::DisplayTrajectory>(
-      ns_ + "/moveit/display_planned_path", qos,
-      [this](moveit_msgs::msg::DisplayTrajectory::ConstSharedPtr msg) {
-        std::lock_guard<std::mutex> lock(observation_mutex_); display_ = *msg;
       });
     client_ = rclcpp_action::create_client<PlanAction>(fake_, ns_ + "/manipulation/plan_cartesian_trajectory");
     execute_ = fake_->create_client<Trigger>("/" + server_name_ + "/execute_pending_trajectory");
@@ -361,7 +281,7 @@ protected:
     fake_.reset();
   }
 
-  PlanAction::Goal goal(bool execute = false, bool right = false, const std::string & backend = "") const
+  PlanAction::Goal goal(bool execute = false, bool right = false) const
   {
     PlanAction::Goal result;
     result.arm = right ? "B" : "A";
@@ -371,7 +291,6 @@ protected:
     result.position_tolerance.x = 0.001;
     result.cartesian_step = 0.005;
     result.planning_time = 3.0;
-    result.execution_backend = backend;
     result.execute = execute;
     return result;
   }
@@ -391,7 +310,7 @@ protected:
 
   PlanAction::Goal poseGoal(bool execute = false, bool right = false) const
   {
-    auto result = goal(execute, right, "pose");
+    auto result = goal(execute, right);
     result.velocity_scaling = result.acceleration_scaling = 1.0;
     return result;
   }
@@ -440,76 +359,6 @@ protected:
     return response.get();
   }
 
-  void setMeasuredJoints(const trajectory_msgs::msg::JointTrajectory & trajectory,
-    const std::vector<double> & positions)
-  {
-    for (std::size_t i = 0; i < trajectory.joint_names.size(); ++i) {
-      if (trajectory.joint_names[i] == "left_joint") {left_position_.store(positions.at(i));}
-      if (trajectory.joint_names[i] == "right_joint") {right_position_.store(positions.at(i));}
-    }
-  }
-
-  void updateBackendState()
-  {
-    std::shared_ptr<FollowHandle> controller;
-    std::shared_ptr<CartesianFollowHandle> coordinated;
-    {std::lock_guard<std::mutex> lock(observation_mutex_);
-      controller = controller_handle_; coordinated = coordinated_handle_;}
-    if (controller) {
-      auto result = std::make_shared<FollowAction::Result>();
-      if (controller->is_canceling()) {
-        result->error_code = FollowAction::Result::SUCCESSFUL;
-        controller->canceled(result);
-        std::lock_guard<std::mutex> lock(observation_mutex_); controller_handle_.reset();
-      } else if (controller->is_active()) {
-        const auto & trajectory = controller->get_goal()->trajectory;
-        const double elapsed = (fake_->now() - rclcpp::Time(
-          trajectory.header.stamp, fake_->get_clock()->get_clock_type())).seconds();
-        const auto & points = trajectory.points;
-        if (!points.empty() && elapsed >= 0.0 && controller_tracks_.load()) {
-          auto sample = points.back();
-          for (std::size_t i = 1; i < points.size(); ++i) {
-            const double begin = bimanual_cartesian::timing::seconds(points[i - 1].time_from_start);
-            const double end = bimanual_cartesian::timing::seconds(points[i].time_from_start);
-            if (elapsed <= end) {
-              bimanual_cartesian::timing::interpolateSegment(points[i - 1], points[i],
-                std::clamp((elapsed - begin) / (end - begin), 0.0, 1.0), end - begin, sample);
-              break;
-            }
-          }
-          setMeasuredJoints(trajectory, sample.positions);
-        }
-        // Let the state publication at the final waypoint reach MoveIt before success.
-        if (!points.empty() && elapsed >= bimanual_cartesian::timing::seconds(
-            points.back().time_from_start) + 0.1) {
-          result->error_code = FollowAction::Result::SUCCESSFUL;
-          controller->succeed(result);
-          std::lock_guard<std::mutex> lock(observation_mutex_); controller_handle_.reset();
-        }
-      }
-    }
-    if (coordinated && coordinated->is_active()) {
-      auto result = std::make_shared<CartesianFollowAction::Result>();
-      if (coordinated->is_canceling()) {
-        result->message = "Fake coordinated execution canceled";
-        coordinated->canceled(result);
-        std::lock_guard<std::mutex> lock(observation_mutex_); coordinated_handle_.reset();
-      } else if (!hold_coordinated_.load()) {
-        const auto & joints = coordinated->get_goal()->joint_trajectory;
-        if (!joints.points.empty()) {setMeasuredJoints(joints, joints.points.back().positions);}
-        result->success = true; result->message = "Fake synchronized execution completed";
-        coordinated->succeed(result);
-        std::lock_guard<std::mutex> lock(observation_mutex_); coordinated_handle_.reset();
-      } else {
-        auto feedback = std::make_shared<CartesianFollowAction::Feedback>();
-        feedback->progress = 0.5F; feedback->current_stage = "tracking";
-        feedback->message = "Fake synchronized tracking";
-        feedback->base_error[0] = 0.01; feedback->joint_error = {0.02}; feedback->tip_error[1] = 0.03;
-        coordinated->publish_feedback(feedback);
-      }
-    }
-  }
-
   std::string suffix_, ns_, server_name_;
   std::shared_ptr<PlanCartesianTrajectoryActionServer> server_;
   rclcpp::Node::SharedPtr fake_;
@@ -521,8 +370,6 @@ protected:
   rclcpp::TimerBase::SharedPtr state_timer_;
   rclcpp::Service<controller_manager_msgs::srv::ListControllers>::SharedPtr list_service_;
   rclcpp::Service<controller_manager_msgs::srv::SwitchController>::SharedPtr switch_service_;
-  std::vector<rclcpp_action::Server<FollowAction>::SharedPtr> backends_;
-  rclcpp_action::Server<CartesianFollowAction>::SharedPtr coordinated_backend_;
   rclcpp_action::Server<CheckAction>::SharedPtr checker_;
   std::shared_ptr<CheckServerHandle> check_handle_;
   rclcpp::TimerBase::SharedPtr check_timer_;
@@ -535,29 +382,17 @@ protected:
   std::unique_ptr<tf2_ros::TransformBroadcaster> dynamic_tf_broadcaster_;
   std::vector<rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr> pose_target_subs_;
   std::vector<rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr> pose_feedforward_subs_;
-  std::shared_ptr<FollowHandle> controller_handle_;
-  std::shared_ptr<CartesianFollowHandle> coordinated_handle_;
-  rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr trajectory_sub_;
-  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr relative_sub_;
   rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr markers_sub_;
-  rclcpp::Subscription<moveit_msgs::msg::DisplayTrajectory>::SharedPtr display_sub_;
-  std::atomic_bool backend_active_{false}, task_enabled_{true};
-  std::atomic_bool controller_tracks_{true}, hold_coordinated_{false};
+  std::atomic_bool controller_active_{false};
   std::atomic_int local_requests_{0};
   std::atomic_bool reject_local_{false};
   std::atomic_bool pose_tracks_{true};
-  std::atomic_int backend_requests_{0}, switch_requests_{0}, backend_cancels_{0};
-  std::atomic_int visual_refreshes_{0};
+  std::atomic_int switch_requests_{0};
   std::atomic<double> left_position_{0.0}, right_position_{0.0};
   mutable std::mutex observation_mutex_;
   std::string stage_, message_;
   std::vector<std::string> diagnostic_feedback_;
-  trajectory_msgs::msg::JointTrajectory published_, dispatched_;
-  std::string endpoint_;
-  nav_msgs::msg::Path relative_view_;
   visualization_msgs::msg::MarkerArray markers_;
-  moveit_msgs::msg::DisplayTrajectory display_;
-  CartesianFollowAction::Goal coordinated_goal_;
   PlanAction::Feedback last_feedback_;
   std::array<geometry_msgs::msg::Pose, 2> measured_poses_ = []() {
       std::array<geometry_msgs::msg::Pose, 2> poses;
@@ -569,89 +404,12 @@ protected:
   std::vector<geometry_msgs::msg::TwistStamped> pose_feedforwards_[2];
 };
 
-TEST_F(SingleCartesianActionServerTest, PendingPlanHasOnlySelectedArmAndAbsoluteFkPath)
-{
-  auto handle = sendGoal(goal());
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  EXPECT_EQ(backend_requests_.load(), 0);
-  ASSERT_TRUE(waitUntil([this]() {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    return !markers_.markers.empty() && visual_refreshes_.load() >= 2;
-  }));
-  auto cancel = client_->async_cancel_goal(handle);
-  ASSERT_EQ(cancel.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  const auto finished = result.get();
-  ASSERT_TRUE(finished.result);
-  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
-  EXPECT_EQ(finished.result->joint_trajectory.joint_names, (std::vector<std::string>{"left_joint"}));
-  ASSERT_FALSE(finished.result->path.poses.empty());
-  EXPECT_EQ(finished.result->path.header.frame_id, "base");
-  EXPECT_NEAR(finished.result->path.poses.back().pose.position.x, -0.99, 0.001001);
-  EXPECT_EQ(finished.result->desired_path.poses.size(), finished.result->path.poses.size());
-  std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_EQ(std::count_if(markers_.markers.begin(), markers_.markers.end(),
-    [](const auto & marker) {return marker.action == visualization_msgs::msg::Marker::ADD &&
-      marker.type == visualization_msgs::msg::Marker::ARROW;}), 6);
-  ASSERT_EQ(markers_.markers.size(), 9u);  // Base/tool paths and XYZ triads.
-  std::set<std::pair<std::string, int>> marker_keys;
-  for (const auto & marker : markers_.markers) {
-    EXPECT_TRUE(marker_keys.emplace(marker.ns, marker.id).second)
-      << "Duplicate marker in the same message: " << marker.ns << "/" << marker.id;
-    EXPECT_NE(marker.action, visualization_msgs::msg::Marker::DELETEALL);
-    EXPECT_EQ(marker.ns.find("cartesian/"), 0u);
-    EXPECT_EQ(marker.header.frame_id, "base");
-    EXPECT_TRUE(marker.frame_locked);
-    if (marker.action != visualization_msgs::msg::Marker::ADD ||
-      marker.type != visualization_msgs::msg::Marker::ARROW) {continue;}
-    EXPECT_EQ(marker.type, visualization_msgs::msg::Marker::ARROW);
-    ASSERT_EQ(marker.points.size(), 2u);
-    EXPECT_FLOAT_EQ(marker.color.r, marker.id == 0 ? 1.0F : 0.0F);
-    EXPECT_FLOAT_EQ(marker.color.g, marker.id == 1 ? 1.0F : 0.0F);
-    EXPECT_FLOAT_EQ(marker.color.b, marker.id == 2 ? 1.0F : 0.0F);
-    const auto & pose = marker.ns == "cartesian/target" ?
-      goal().target_pose.pose : finished.result->path.poses.back().pose;
-    EXPECT_EQ(marker.points.front(), pose.position);
-    const double length = marker.ns == "cartesian/target" ? 0.06 : 0.04;
-    // This fixture has identity orientation: the triad endpoints must be XYZ.
-    EXPECT_NEAR(marker.points.back().x - pose.position.x, marker.id == 0 ? length : 0.0, 1e-9);
-    EXPECT_NEAR(marker.points.back().y - pose.position.y, marker.id == 1 ? length : 0.0, 1e-9);
-    EXPECT_NEAR(marker.points.back().z - pose.position.z, marker.id == 2 ? length : 0.0, 1e-9);
-  }
-  EXPECT_EQ(std::count_if(markers_.markers.begin(), markers_.markers.end(),
-    [](const auto & marker) {return marker.action == visualization_msgs::msg::Marker::ADD &&
-      marker.type == visualization_msgs::msg::Marker::LINE_STRIP;}), 3);
-  for (const auto & path : markers_.markers) {
-    EXPECT_NE(path.action, visualization_msgs::msg::Marker::DELETEALL);
-    EXPECT_EQ(path.ns.find("cartesian/"), 0u);
-    EXPECT_TRUE(path.frame_locked);
-    if (path.action != visualization_msgs::msg::Marker::ADD ||
-      path.type != visualization_msgs::msg::Marker::LINE_STRIP) {continue;}
-    EXPECT_EQ(path.type, visualization_msgs::msg::Marker::LINE_STRIP);
-    const auto & poses = path.ns == "cartesian/base_path" ? finished.result->base_path.poses :
-      path.ns == "cartesian/planned_path" ? finished.result->path.poses : finished.result->desired_path.poses;
-    ASSERT_EQ(path.points.size(), poses.size());
-    for (std::size_t i = 0; i < poses.size(); ++i) {
-      EXPECT_EQ(path.points[i], poses[i].pose.position);
-    }
-    if (path.ns == "cartesian/planned_path") {EXPECT_FLOAT_EQ(path.color.g, 1.0F);}
-    else if (path.ns == "cartesian/desired_path") {
-      EXPECT_FLOAT_EQ(path.color.r, 0.7F);
-      EXPECT_FLOAT_EQ(path.color.b, 1.0F);
-      EXPECT_DOUBLE_EQ(path.scale.x, 0.006);
-    }
-  }
-}
-
 TEST_F(SingleCartesianActionServerTest, PendingPosePlanContainsOnlyCartesianReferences)
 {
   auto handle = sendGoal(poseGoal());
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_TRUE(automaticTarget());
   ASSERT_TRUE(waitUntil([this]() {
     std::lock_guard<std::mutex> lock(observation_mutex_);
@@ -690,7 +448,7 @@ TEST_F(SingleCartesianActionServerTest, PendingPosePlanContainsOnlyCartesianRefe
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionSelectsEachArmAndRestoresAutomaticTargets)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   for (std::size_t side = 0; side < 2; ++side) {
     SCOPED_TRACE(side == 0 ? "left_pose" : "right_pose");
     auto request = poseGoal(false, side == 1);
@@ -745,13 +503,12 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionSelectsEachArmAndRestoresAu
     EXPECT_TRUE(moving);
     if (side == 0) {EXPECT_TRUE(pose_targets_[1].empty());}
   }
-  EXPECT_EQ(backend_requests_.load(), 0);
   EXPECT_EQ(switch_requests_.load(), 0);
 }
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionRetriesBusyParameterPreparationAndRestoration)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   const std::array<std::string, 2> reasons = {
     "Task priority is busy; retry the parameter update",
     "A controller update is in progress; retry the parameter change"};
@@ -795,7 +552,7 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionRetriesBusyParameterPrepara
 
 TEST_F(SingleCartesianActionServerTest, StpikFailureRejectsPosePlanningWithoutWritingToTask)
 {
-  backend_active_.store(true); check_outcome_.store(CheckAction::Result::FAIL);
+  controller_active_.store(true); check_outcome_.store(CheckAction::Result::FAIL);
   for (bool immediate : {false, true}) {
     const int before = check_requests_.load();
     auto handle = sendGoal(poseGoal(immediate)); ASSERT_TRUE(handle);
@@ -815,7 +572,7 @@ TEST_F(SingleCartesianActionServerTest, StpikFailureRejectsPosePlanningWithoutWr
 TEST_F(SingleCartesianActionServerTest, StpikDefaultsToEnabledAndReceivesTheGoalTrackingTolerances)
 {
   EXPECT_TRUE(PlanAction::Goal().use_stpik);
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto request = poseGoal(true);
   request.tracking_tolerances.tip_path = {0.02, 0.02, 0.21, 0.3, 0.3, 0.3};
   request.tracking_tolerances.tip_goal = {0.02, 0.02, 0.22, 0.3, 0.3, 0.3};
@@ -860,7 +617,7 @@ TEST_F(SingleCartesianActionServerTest, PostureProposalIsPreviewedRecheckedAndAp
       }
       handle->succeed(response);
     });
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto request = poseGoal();
   request.optimize_initial_posture = true;
   auto handle = sendGoal(request);
@@ -913,7 +670,7 @@ TEST_F(SingleCartesianActionServerTest, APostureRejectedBeforeMotionKeepsStpik)
       response->proposal.cost = 1.0;
       handle->succeed(response);
     });
-  backend_active_ = true;
+  controller_active_ = true;
   auto request = poseGoal(true);
   request.optimize_initial_posture = true;
   auto handle = sendGoal(request);
@@ -972,7 +729,7 @@ TEST_F(SingleCartesianActionServerTest, WholeBodyNominalIsPlannedCheckedAndStrea
     [&](sura_manipulation_actions::msg::RobotNominalReference::ConstSharedPtr msg) {
       std::lock_guard<std::mutex> lock(nominal_mutex); references.push_back(*msg);
     });
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto request = poseGoal();
   request.optimize_trajectory_nominal = true;
   request.optimize_initial_posture = true;
@@ -1054,7 +811,7 @@ protected:
       });
     auto sub = fake_->create_subscription<sura_manipulation_actions::msg::RobotNominalReference>(
       ns_ + "/task_priority/tasks/robot_nominal/reference",10,[](sura_manipulation_actions::msg::RobotNominalReference::ConstSharedPtr) {});
-    backend_active_.store(true);
+    controller_active_.store(true);
     auto request = poseGoal(true);
     request.optimize_trajectory_nominal = true;
     request.use_predictive_local_planner = true;
@@ -1084,7 +841,6 @@ protected:
     if (reject) {
       EXPECT_NE(result->message.find("No sustained local recovery"), std::string::npos);
     }
-    EXPECT_EQ(backend_requests_.load(),0);
   }
 };
 TEST_F(PredictivePoseExecution, StreamsValidatedSegment) {runPredictiveGoal(false);}
@@ -1097,7 +853,7 @@ TEST_F(SingleCartesianActionServerTest, PredictiveGoalRequiresWholeBodyNominal)
   EXPECT_FALSE(sendGoal(request));
 }
 
-TEST_F(SingleCartesianActionServerTest, WholeBodyNominalRequiresPoseAndStpik)
+TEST_F(SingleCartesianActionServerTest, WholeBodyNominalRequiresStpik)
 {
   auto request = poseGoal();
   request.optimize_trajectory_nominal = true;
@@ -1128,7 +884,7 @@ TEST_F(SingleCartesianActionServerTest, AValidatedPostureCanReplaceARejectedPose
       response->proposal.baseline_cost = std::numeric_limits<double>::infinity();
       handle->succeed(response);
     });
-  backend_active_ = true;
+  controller_active_ = true;
   check_outcome_ = CheckAction::Result::FAIL;
   auto request = poseGoal(true);
   request.optimize_initial_posture = true;
@@ -1157,7 +913,7 @@ TEST_F(SingleCartesianActionServerTest, FailedPosturePreparationKeepsTheStpikPla
       response->message = "Posture budget exhausted";
       handle->abort(response);
     });
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto request = poseGoal(true);
   request.optimize_trajectory_nominal = true;
   auto handle = sendGoal(request);
@@ -1175,7 +931,7 @@ TEST_F(SingleCartesianActionServerTest, FailedPosturePreparationKeepsTheStpikPla
 
 TEST_F(SingleCartesianActionServerTest, PoseCanSkipStpikForImmediateAndPendingExecutionWithoutAChecker)
 {
-  backend_active_.store(true); checker_.reset();
+  controller_active_.store(true); checker_.reset();
   for (bool immediate : {false, true}) {
     auto request = poseGoal(immediate); request.use_stpik = false;
     auto handle = sendGoal(request); ASSERT_TRUE(handle);
@@ -1188,14 +944,14 @@ TEST_F(SingleCartesianActionServerTest, PoseCanSkipStpikForImmediateAndPendingEx
     EXPECT_TRUE(result.get().result->success);
   }
   EXPECT_EQ(check_requests_.load(), 0);
-  EXPECT_EQ(backend_requests_.load(), 0); EXPECT_EQ(switch_requests_.load(), 0);
+  EXPECT_EQ(switch_requests_.load(), 0);
   std::lock_guard<std::mutex> lock(observation_mutex_);
   EXPECT_FALSE(pose_targets_[0].empty()); EXPECT_FALSE(pose_feedforwards_[0].empty());
 }
 
 TEST_F(SingleCartesianActionServerTest, StalledReasonAndSimulatedErrorArePublishedInActionFeedback)
 {
-  backend_active_.store(true); check_outcome_.store(CheckAction::Result::FAIL); stalled_check_.store(true);
+  controller_active_.store(true); check_outcome_.store(CheckAction::Result::FAIL); stalled_check_.store(true);
   auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
@@ -1213,7 +969,7 @@ TEST_F(SingleCartesianActionServerTest, StalledReasonAndSimulatedErrorArePublish
 
 TEST_F(SingleCartesianActionServerTest, DisablingStpikPreservesExecutionTrackingChecks)
 {
-  backend_active_.store(true); checker_.reset(); pose_tracks_.store(false);
+  controller_active_.store(true); checker_.reset(); pose_tracks_.store(false);
   auto request = poseGoal(true); request.use_stpik = false;
   request.target_pose.pose.position.x = -0.8;
   request.tracking_tolerances.tip_path = std::vector<double>(6, 0.002);
@@ -1229,7 +985,7 @@ TEST_F(SingleCartesianActionServerTest, DisablingStpikPreservesExecutionTracking
 
 TEST_F(SingleCartesianActionServerTest, StpikUnavailableRetainsThePlanAndRetryChecksAgain)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto handle = sendGoal(poseGoal()); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
@@ -1249,7 +1005,7 @@ TEST_F(SingleCartesianActionServerTest, StpikUnavailableRetainsThePlanAndRetryCh
 
 TEST_F(SingleCartesianActionServerTest, StaleStpikTokenBlocksReferencesAndParameterChanges)
 {
-  backend_active_.store(true); stale_check_.store(true);
+  controller_active_.store(true); stale_check_.store(true);
   auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting("CHECK_UNAVAILABLE");}));
@@ -1262,7 +1018,7 @@ TEST_F(SingleCartesianActionServerTest, StaleStpikTokenBlocksReferencesAndParame
 
 TEST_F(SingleCartesianActionServerTest, MissingStpikServerRetainsThePlanWithoutTaskWrites)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto handle = sendGoal(poseGoal()); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
@@ -1279,7 +1035,7 @@ TEST_F(SingleCartesianActionServerTest, MissingStpikServerRetainsThePlanWithoutT
 
 TEST_F(SingleCartesianActionServerTest, CancelDuringStpikCancelsTheCheckerAndPublishesNoMotionReferences)
 {
-  backend_active_.store(true); hold_check_.store(true);
+  controller_active_.store(true); hold_check_.store(true);
   auto handle = sendGoal(poseGoal(true)); ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
   ASSERT_TRUE(waitUntil([this]() {return check_requests_.load() == 1;}));
@@ -1295,7 +1051,7 @@ TEST_F(SingleCartesianActionServerTest, CancelDuringStpikCancelsTheCheckerAndPub
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionPreservesInitiallyDisabledAutomaticTarget)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   ASSERT_TRUE(fake_->set_parameter(rclcpp::Parameter(
     "tasks.right_pose.auto_update_target_pose", false)).successful);
   auto handle = sendGoal(poseGoal(true, true));
@@ -1307,12 +1063,11 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionPreservesInitiallyDisabledA
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_FALSE(automaticTarget(true));
   EXPECT_TRUE(automaticTarget());
-  EXPECT_EQ(backend_requests_.load(), 0);
 }
 
 TEST_F(SingleCartesianActionServerTest, CancelingPoseExecutionHoldsMeasuredPoseAndRestoresTask)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   pose_tracks_.store(false);
   auto request = poseGoal(true);
   request.target_pose.pose.position.x = -0.8;
@@ -1338,13 +1093,11 @@ TEST_F(SingleCartesianActionServerTest, CancelingPoseExecutionHoldsMeasuredPoseA
     return !pose_targets_[0].empty() && pose_targets_[0].back().pose == measured_poses_[0] &&
            !pose_feedforwards_[0].empty() && zeroTwist(pose_feedforwards_[0].back().twist);
   }));
-  EXPECT_EQ(backend_requests_.load(), 0);
-  EXPECT_EQ(backend_cancels_.load(), 0);
 }
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionRetainsPendingPlanWhenTaskFrameDoesNotMatch)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   ASSERT_TRUE(fake_->set_parameter(rclcpp::Parameter(
     "tasks.left_pose.frame_id", "wrong_controlled_frame")).successful);
   auto handle = sendGoal(poseGoal(true));
@@ -1366,7 +1119,6 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionRetainsPendingPlanWhenTaskF
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
   EXPECT_TRUE(automaticTarget());
-  EXPECT_EQ(backend_requests_.load(), 0);
 }
 
 // With use_offset on the pose task, the pose path starts at the tip (tool pose * offset) and ends at the
@@ -1424,7 +1176,7 @@ TEST_F(SingleCartesianActionServerTest, PosePlanFailsWithoutAnOffsetWhenThePoseT
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionRefusesWhenUseOffsetChangedSincePlanning)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   auto handle = sendGoal(poseGoal());
   ASSERT_TRUE(handle);
   auto result = client_->async_get_result(handle);
@@ -1444,7 +1196,7 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionRefusesWhenUseOffsetChanged
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionIgnoresMaskedOrientationForBothArms)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   pose_tracks_.store(false);
   for (const bool right : {false, true}) {
     SCOPED_TRACE(right);
@@ -1471,7 +1223,7 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionIgnoresMaskedOrientationFor
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionAbortsOnCartesianTrackingErrorAndRestoresTask)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   pose_tracks_.store(false);
   auto request = poseGoal(true);
   request.target_pose.pose.position.x = -0.8;
@@ -1490,12 +1242,11 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionAbortsOnCartesianTrackingEr
     return !pose_targets_[0].empty() && pose_targets_[0].back().pose == measured_poses_[0] &&
            !pose_feedforwards_[0].empty() && zeroTwist(pose_feedforwards_[0].back().twist);
   }));
-  EXPECT_EQ(backend_requests_.load(), 0);
 }
 
 TEST_F(SingleCartesianActionServerTest, PoseExecutionPausesWithRosTimeAndCanStillBeCanceled)
 {
-  backend_active_.store(true);
+  controller_active_.store(true);
   const auto initial_ns = fake_->now().nanoseconds();
   ASSERT_TRUE(overrideClock(fake_->get_clock(), initial_ns));
   ASSERT_TRUE(overrideClock(server_->get_clock(), initial_ns));
@@ -1548,184 +1299,16 @@ TEST_F(SingleCartesianActionServerTest, PoseExecutionPausesWithRosTimeAndCanStil
   ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
   EXPECT_EQ(result.get().code, rclcpp_action::ResultCode::CANCELED);
   EXPECT_TRUE(automaticTarget());
-  EXPECT_EQ(backend_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, SelectedControllerReceivesOnlyLeftTrajectory)
-{
-  backend_active_.store(true);
-  auto request = goal(true, false, "controller");
-  request.velocity_scaling = request.acceleration_scaling = 0.5;
-  auto handle = sendGoal(request);
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  ASSERT_TRUE(result.get().result->success);
-  EXPECT_EQ(backend_requests_.load(), 1);
-  std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_EQ(endpoint_, ns_ + "/left/follow_joint_trajectory");
-  EXPECT_EQ(dispatched_.joint_names, (std::vector<std::string>{"left_joint"}));
-  EXPECT_GT(dispatched_.header.stamp.sec, 0);
-  EXPECT_EQ(switch_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, SelectedTaskReceivesRightArmAndFixedBaseWithCommonFutureStart)
-{
-  backend_active_.store(true);
-  auto handle = sendGoal(goal(false, true, "task"));
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  auto executed = trigger(execute_);
-  ASSERT_TRUE(executed);
-  EXPECT_TRUE(executed->success);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  ASSERT_TRUE(result.get().result->success);
-  EXPECT_EQ(backend_requests_.load(), 1);
-  std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_EQ(endpoint_, ns_ + "/follow_cartesian_trajectory");
-  EXPECT_EQ(dispatched_.joint_names, (std::vector<std::string>{"right_joint"}));
-  EXPECT_GT(dispatched_.header.stamp.sec, 0);
-  EXPECT_EQ(coordinated_goal_.base_trajectory.header.stamp, dispatched_.header.stamp);
-  EXPECT_EQ(coordinated_goal_.available_dofs, (std::vector<bool>{false, false, false, false, false, false, true}));
-  EXPECT_EQ(coordinated_goal_.arm, "B");
-  EXPECT_EQ(coordinated_goal_.tip_frame, "right_tip");
-  EXPECT_EQ(coordinated_goal_.target_pose.header.frame_id, "base");
-  EXPECT_EQ(coordinated_goal_.base_trajectory.header.frame_id, "base");
-  ASSERT_EQ(coordinated_goal_.base_trajectory.points.size(), dispatched_.points.size());
-  for (std::size_t i = 0; i < dispatched_.points.size(); ++i) {
-    EXPECT_EQ(coordinated_goal_.base_trajectory.points[i].time_from_start, dispatched_.points[i].time_from_start);
-    ASSERT_EQ(coordinated_goal_.base_trajectory.points[i].transforms.size(), 1u);
-    EXPECT_DOUBLE_EQ(coordinated_goal_.base_trajectory.points[i].transforms[0].translation.x, 0.0);
-  }
-  EXPECT_EQ(switch_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, DisabledTaskRetainsPlanUntilManualRetry)
-{
-  backend_active_.store(true);
-  task_enabled_.store(false);
-  auto handle = sendGoal(goal(true, true, "task"));
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting("plan retained");}));
-  EXPECT_EQ(backend_requests_.load(), 1);
-  task_enabled_.store(true);
-  EXPECT_EQ(result.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
-  EXPECT_EQ(backend_requests_.load(), 1);
-  auto retry = trigger(execute_);
-  ASSERT_TRUE(retry);
-  EXPECT_TRUE(retry->success);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  EXPECT_TRUE(result.get().result->success);
-  EXPECT_EQ(backend_requests_.load(), 2);
-}
-
-TEST_F(SingleCartesianActionServerTest, RejectsUnknownBackendAndObsoleteStart)
-{
-  auto invalid = client_->async_send_goal(goal(false, true, "unknown"));
-  ASSERT_EQ(invalid.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  EXPECT_FALSE(invalid.get());
-  backend_active_.store(true);
-  auto handle = sendGoal(goal(false, true, "controller"));
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {return waiting();}));
-  right_position_.store(0.02);
-  std::this_thread::sleep_for(std::chrono::milliseconds(150));
-  ASSERT_TRUE(trigger(execute_));
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  const auto finished = result.get();
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_NE(finished.result->message.find("Plan obsolete"), std::string::npos);
-  EXPECT_EQ(backend_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, JointOrderMetadataIsReadableAndImmutable)
-{
-  auto parameters = fake_->create_client<rcl_interfaces::srv::GetParameters>(
-    "/" + server_name_ + "/get_parameters");
-  ASSERT_TRUE(parameters->wait_for_service(std::chrono::seconds(1)));
-  auto request = std::make_shared<rcl_interfaces::srv::GetParameters::Request>();
-  request->names = {"arms.A.joint_names", "arms.B.joint_names"};
-  auto future = parameters->async_send_request(request);
-  ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  const auto response = future.get();
-  ASSERT_EQ(response->values.size(), 2u);
-  EXPECT_EQ(response->values[0].string_array_value, (std::vector<std::string>{"left_joint"}));
-  EXPECT_EQ(response->values[1].string_array_value, (std::vector<std::string>{"right_joint"}));
-  EXPECT_FALSE(server_->set_parameter(rclcpp::Parameter(
-    "arms.A.joint_names", std::vector<std::string>{"wrong_joint"})).successful);
-}
-
-TEST_F(SingleCartesianActionServerTest, RejectsWrongMaskLengthsAndUnavailableBase)
-{
-  for (const std::size_t count : {1u, 6u, 8u}) {
-    auto request = goal();
-    request.available_dofs.assign(count, false);
-    auto sent = client_->async_send_goal(request);
-    ASSERT_EQ(sent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_FALSE(sent.get()) << "Accepted a mask with " << count << " entries";
-  }
-  for (const auto & backend : {"controller", "task", ""}) {
-    auto request = goal(false, false, backend);
-    request.available_dofs = {true, false, false, false, false, false, true};
-    auto sent = client_->async_send_goal(request);
-    ASSERT_EQ(sent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_FALSE(sent.get()) << "Fixed-root model accepted base planning with " << backend;
-  }
-  EXPECT_EQ(backend_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, LockedArmCannotReachDifferentTarget)
-{
-  auto request = goal();
-  request.available_dofs = {false, false, false, false, false, false, false};
-  auto handle = sendGoal(request);
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  const auto finished = result.get();
-  ASSERT_TRUE(finished.result);
-  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_EQ(backend_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, RejectsInvalidBaseBoundsAndDynamicLimits)
-{
-  std::vector<PlanAction::Goal> invalid;
-  invalid.push_back(goal()); invalid.back().base_limits.lower_limits = std::vector<double>(6, -1.0);
-  invalid.push_back(goal()); invalid.back().base_limits.lower_limits = {-1.0};
-  invalid.back().base_limits.upper_limits = {1.0};
-  invalid.push_back(goal()); invalid.back().base_limits.lower_limits = std::vector<double>(6, -1.0);
-  invalid.back().base_limits.upper_limits = std::vector<double>(6, 1.0);
-  invalid.back().base_limits.lower_limits[2] = 2.0;
-  invalid.push_back(goal()); invalid.back().base_limits.lower_limits = std::vector<double>(6, -1.0);
-  invalid.back().base_limits.upper_limits = std::vector<double>(6, 1.0);
-  invalid.back().base_limits.upper_limits[4] = std::numeric_limits<double>::infinity();
-  invalid.push_back(goal()); invalid.back().base_limits.max_velocity = {0.2};
-  invalid.push_back(goal()); invalid.back().base_limits.max_velocity = std::vector<double>(6, 0.2);
-  invalid.back().base_limits.max_velocity[0] = 0.0;
-  invalid.push_back(goal()); invalid.back().base_limits.max_acceleration = std::vector<double>(6, 0.2);
-  invalid.back().base_limits.max_acceleration[3] = std::numeric_limits<double>::quiet_NaN();
-  for (const auto & request : invalid) {
-    auto sent = client_->async_send_goal(request);
-    ASSERT_EQ(sent.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_FALSE(sent.get());
-  }
-  EXPECT_EQ(backend_requests_.load(), 0);
 }
 
 TEST_F(SingleCartesianActionServerTest, RejectsInvalidTrackingToleranceDimensionsAndValues)
 {
   std::vector<PlanAction::Goal> invalid;
-  invalid.push_back(goal()); invalid.back().tracking_tolerances.base_path = {0.05};
-  invalid.push_back(goal()); invalid.back().tracking_tolerances.joint_goal = {0.05, 0.05};
+  invalid.push_back(goal()); invalid.back().tracking_tolerances.tip_path = {0.05};
   invalid.push_back(goal()); invalid.back().tracking_tolerances.tip_goal = std::vector<double>(6, 0.03);
   invalid.back().tracking_tolerances.tip_goal[2] = -0.01;
-  invalid.push_back(goal()); invalid.back().tracking_tolerances.base_goal = std::vector<double>(6, 0.05);
-  invalid.back().tracking_tolerances.base_goal[0] = std::numeric_limits<double>::quiet_NaN();
+  invalid.push_back(goal()); invalid.back().tracking_tolerances.tip_goal = std::vector<double>(6, 0.05);
+  invalid.back().tracking_tolerances.tip_goal[0] = std::numeric_limits<double>::quiet_NaN();
   invalid.push_back(goal()); invalid.back().tracking_tolerances.goal_time_tolerance.sec = -1;
   invalid.push_back(goal()); invalid.back().tracking_tolerances.goal_time_tolerance.nanosec = 1000000000U;
   for (const auto & request : invalid) {
@@ -1735,7 +1318,7 @@ TEST_F(SingleCartesianActionServerTest, RejectsInvalidTrackingToleranceDimension
   }
 }
 
-TEST_F(SingleCartesianActionServerTest, MissingTargetTfAbortsAcceptedGoalWithoutDispatch)
+TEST_F(SingleCartesianActionServerTest, MissingTargetTfAbortsAcceptedGoalWithoutReferences)
 {
   auto request = goal();
   request.target_pose.header.frame_id = "missing_target_frame_" + suffix_;
@@ -1747,8 +1330,10 @@ TEST_F(SingleCartesianActionServerTest, MissingTargetTfAbortsAcceptedGoalWithout
   EXPECT_EQ(finished.code, rclcpp_action::ResultCode::ABORTED);
   ASSERT_TRUE(finished.result);
   EXPECT_FALSE(finished.result->success);
-  EXPECT_NE(finished.result->message.find("frames"), std::string::npos);
-  EXPECT_EQ(backend_requests_.load(), 0);
+  EXPECT_NE(finished.result->message.find(request.target_pose.header.frame_id), std::string::npos)
+    << finished.result->message;
+  std::lock_guard<std::mutex> lock(observation_mutex_);
+  EXPECT_TRUE(pose_targets_[0].empty());
 }
 
 TEST_F(SingleCartesianActionServerTest, ArbitraryTargetFrameIsTransformedAndFrozenBeforeExecution)
@@ -1767,7 +1352,7 @@ TEST_F(SingleCartesianActionServerTest, ArbitraryTargetFrameIsTransformedAndFroz
   ASSERT_TRUE(waitUntil([&]() {
     return buffer.canTransform("base", transform.child_frame_id, tf2::TimePointZero);
   }));
-  auto request = goal(false, false, "task");
+  auto request = poseGoal();
   request.target_pose.header.frame_id = transform.child_frame_id;
   request.target_pose.pose.position.x = -2.0;
   request.target_pose.pose.position.y = 1.99;
@@ -1779,89 +1364,20 @@ TEST_F(SingleCartesianActionServerTest, ArbitraryTargetFrameIsTransformedAndFroz
   ASSERT_TRUE(waitUntil([this]() {return waiting();}));
   transform.transform.translation.x = 3.0;
   tf_broadcaster_->sendTransform(transform);
-  backend_active_.store(true);
+  controller_active_.store(true);
   ASSERT_TRUE(trigger(execute_));
   ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
   const auto finished = result.get();
   ASSERT_TRUE(finished.result);
   EXPECT_TRUE(finished.result->success) << finished.result->message;
-  ASSERT_FALSE(finished.result->path.poses.empty());
-  EXPECT_EQ(finished.result->path.header.frame_id, "base");
-  EXPECT_NEAR(finished.result->path.poses.back().pose.position.x, -0.99, 1e-6);
+  const auto & path = finished.result->desired_path;
+  ASSERT_FALSE(path.poses.empty());
+  EXPECT_EQ(path.header.frame_id, "base");
+  EXPECT_NEAR(path.poses.back().pose.position.x, -0.99, 1e-12);
+  EXPECT_NEAR(path.poses.back().pose.position.y, 0.0, 1e-12);
+  EXPECT_NEAR(path.poses.back().pose.orientation.w, 1.0, 1e-12);
   std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_NEAR(coordinated_goal_.target_pose.pose.position.x, -0.99, 1e-12);
-  EXPECT_NEAR(coordinated_goal_.target_pose.pose.position.y, 0.0, 1e-12);
-  EXPECT_NEAR(coordinated_goal_.target_pose.pose.orientation.w, 1.0, 1e-12);
-  EXPECT_NEAR(coordinated_goal_.tolerance_reference_pose.pose.orientation.z, std::sqrt(0.5), 1e-12);
-}
-
-TEST_F(SingleCartesianActionServerTest, CoordinatedExecutionForwardsToleranceAndLimitOverrides)
-{
-  backend_active_.store(true);
-  auto request = goal(true, false, "task");
-  request.base_limits.max_velocity = std::vector<double>(6, 0.12);
-  request.base_limits.max_acceleration = std::vector<double>(6, 0.18);
-  request.tracking_tolerances.base_path = std::vector<double>(6, 0.08);
-  request.tracking_tolerances.joint_goal = {0.015};
-  request.tracking_tolerances.tip_goal = std::vector<double>(6, 0.02);
-  request.tracking_tolerances.goal_time_tolerance.sec = 1;
-  request.tracking_tolerances.goal_time_tolerance.nanosec = 250000000U;
-  auto handle = sendGoal(request);
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  ASSERT_TRUE(result.get().result->success);
-  std::lock_guard<std::mutex> lock(observation_mutex_);
-  EXPECT_EQ(coordinated_goal_.base_limits.max_velocity, request.base_limits.max_velocity);
-  EXPECT_EQ(coordinated_goal_.base_limits.max_acceleration, request.base_limits.max_acceleration);
-  EXPECT_EQ(coordinated_goal_.tracking_tolerances.base_path, request.tracking_tolerances.base_path);
-  EXPECT_EQ(coordinated_goal_.tracking_tolerances.joint_goal, request.tracking_tolerances.joint_goal);
-  EXPECT_EQ(coordinated_goal_.tracking_tolerances.tip_goal, request.tracking_tolerances.tip_goal);
-  EXPECT_EQ(coordinated_goal_.tracking_tolerances.goal_time_tolerance,
-    request.tracking_tolerances.goal_time_tolerance);
-}
-
-TEST_F(SingleCartesianActionServerTest, CancelingCoordinatedExecutionCancelsBackendAndForwardsErrors)
-{
-  backend_active_.store(true); hold_coordinated_.store(true);
-  auto handle = sendGoal(goal(true, false, "task"));
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_TRUE(waitUntil([this]() {
-    std::lock_guard<std::mutex> lock(observation_mutex_); return stage_ == "tracking";
-  }));
-  {
-    std::lock_guard<std::mutex> lock(observation_mutex_);
-    EXPECT_DOUBLE_EQ(last_feedback_.base_error[0], 0.01);
-    ASSERT_EQ(last_feedback_.joint_error.size(), 1u);
-    EXPECT_DOUBLE_EQ(last_feedback_.joint_error[0], 0.02);
-    EXPECT_DOUBLE_EQ(last_feedback_.tip_error[1], 0.03);
-  }
-  auto canceled = client_->async_cancel_goal(handle);
-  ASSERT_EQ(canceled.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(3)), std::future_status::ready);
-  const auto finished = result.get();
-  EXPECT_EQ(finished.code, rclcpp_action::ResultCode::CANCELED);
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_TRUE(waitUntil([this]() {return backend_cancels_.load() > 0;}));
-  EXPECT_EQ(switch_requests_.load(), 0);
-}
-
-TEST_F(SingleCartesianActionServerTest, ControllerSuccessRequiresMeasuredToolTracking)
-{
-  backend_active_.store(true); controller_tracks_.store(false);
-  auto request = goal(true, false, "controller");
-  // The fixture commands 10 mm of travel. Make a stationary tool fail the tracking check.
-  request.tracking_tolerances.tip_goal = std::vector<double>(6, 0.001);
-  request.velocity_scaling = request.acceleration_scaling = 0.5;
-  auto handle = sendGoal(request);
-  ASSERT_TRUE(handle);
-  auto result = client_->async_get_result(handle);
-  ASSERT_EQ(result.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-  const auto finished = result.get();
-  ASSERT_TRUE(finished.result);
-  EXPECT_FALSE(finished.result->success);
-  EXPECT_NE(finished.result->message.find("tolerance"), std::string::npos);
+  EXPECT_NEAR(checked_goal_.tolerance_orientation.z, std::sqrt(0.5), 1e-12);
 }
 
 }  // namespace

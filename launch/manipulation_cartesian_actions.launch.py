@@ -28,13 +28,9 @@ def _setup(context):
     config_name = "bimanual_cartesian_planner" if bimanual else "single_arm_cartesian_planner"
     config_file = argument("planner_config_file") or settings.config_path(config_name)
     config = settings.planner_config(config_file)
-    backend = argument("execution_backend")
-    if not backend:
-        backend = config["execution_backend"] if settings.description_package == "g1_bringup" else "controller"
     config.update(
         robot_namespace=settings.namespace,
         moveit_namespace=argument("moveit_namespace"),
-        execution_backend=backend,
         arm_manager_namespace=settings.manager_namespace,
         arm_topic_prefix=settings.arm_topic_prefix,
         use_sim_time=argument("use_sim_time").lower() == "true",
@@ -143,7 +139,6 @@ def generate_launch_description():
         **DESCRIPTION_ARGUMENTS,
         "robot_namespace": "cirtesub",
         "moveit_namespace": "moveit",
-        "execution_backend": "",
         "planner_mode": "auto",
         "autostart": "false",
         "planner_config_file": "",

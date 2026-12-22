@@ -8,29 +8,27 @@ geometry_msgs/Vector3 right_pointing_axis
 float64 roll_angle
 # Distance between both tools [m].
 float64 distance
-# Tolerances along the whole path; zero remains strict. pointing_tolerance is the
-# angle between each tool axis and its reference direction.
+# Validated but not used: the server's execution.facing_*_tolerance apply.
 float64 pointing_tolerance
 float64 roll_tolerance
 float64 distance_tolerance
-# Non-positive step/time select the configured defaults.
+# A non-positive step selects the configured default.
 float64 cartesian_step
+# Validated but not used: planning.budget and planning.wt_budget bound the planning time.
 float64 planning_time
 # false keeps the goal pending until execute_pending_trajectory is called.
 bool execute
-# Joint or geometric facing velocity/acceleration factors in (0, 1]; zero uses server defaults.
+# Facing velocity/acceleration factors in (0, 1]; zero uses server defaults.
 # These determine trajectory timing, not the planning computation budget.
 float64 velocity_scaling
 float64 acceleration_scaling
-# Execution backend: controller, task or facing. Empty uses the server's execution_backend.
-string execution_backend
-# Facing execution only: validate with STPIK before streaming. Other backends ignore this.
+# Validate with STPIK before streaming.
 bool use_stpik true
 # Optimize the whole trajectory with the controller's Task Priority hierarchy (the same
-# optimizer as the single-arm robot_nominal mode). Requires facing and STPIK.
+# optimizer as the single-arm robot_nominal mode). Requires STPIK.
 # Uses the server's facing tolerances and the scaled geometric facing timing.
 bool optimize_trajectory_nominal false
-# Propose an arms-only starting posture before the facing path. Requires facing and STPIK.
+# Propose an arms-only starting posture before the facing path. Requires STPIK.
 # Whole-trajectory optimization also runs initial posture optimization.
 bool optimize_initial_posture false
 # Progress share in [0, 1) used to reach the pointing axes and the roll before the
@@ -46,7 +44,7 @@ float64 orientation_phase_distance -1.0
 # to 1 at planning.facing_ramp_far_distance. Zero keeps them equal at every distance.
 float64 tolerance_ramp 0.0
 # Stream validated short local segments using the optimized whole-trajectory nominal.
-# Requires the facing backend, use_stpik and optimize_trajectory_nominal.
+# Requires use_stpik and optimize_trajectory_nominal.
 bool use_predictive_local_planner false
 
 ---
