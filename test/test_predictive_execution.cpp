@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <tuple>
 
 #include "sura_manipulation_actions/predictive_execution.hpp"
 
@@ -51,6 +52,26 @@ TEST(LocalPlannerBaselineTest, StopsUntilBothTolerancesAreMetAndThenResumes)
   EXPECT_DOUBLE_EQ(rate, 1.0);
   diagnostics.e_h_norm = std::numeric_limits<double>::quiet_NaN();
   EXPECT_DOUBLE_EQ(settings.baselineRate(diagnostics, rate), 0.0);
+}
+
+TEST(LocalPlannerRejoinTest, BlendKeepsThePeakReferenceSpeedBelowTheLimit)
+{
+  LocalPlannerSettings settings;
+  // Without speed limits the configured blend time is kept.
+  EXPECT_DOUBLE_EQ(settings.rejoinBlendTime(0.066, 0.2, 0.3, 0.2), 0.2);
+  settings.rejoin_joint_speed = 0.2;
+  settings.rejoin_linear_speed = 0.1;
+  settings.rejoin_angular_speed = 0.2;
+  EXPECT_DOUBLE_EQ(settings.rejoinBlendTime(0.005, 0.0, 0.0, 0.2), 0.2);
+  for (const auto & [joint, position, orientation] : {
+      std::make_tuple(0.066, 0.0, 0.0), std::make_tuple(0.35, 0.0, 0.0),
+      std::make_tuple(0.01, 0.2, 0.0), std::make_tuple(0.01, 0.02, 0.4)})
+  {
+    const double duration = settings.rejoinBlendTime(joint, position, orientation, 0.2);
+    EXPECT_LE(1.5 * joint / duration, 0.2 + 1e-12);
+    EXPECT_LE(1.5 * position / duration, 0.1 + 1e-12);
+    EXPECT_LE(1.5 * orientation / duration, 0.2 + 1e-12);
+  }
 }
 
 TEST(LocalDiagnosticsTest, EmitsNominalDecisionAndRolloutWithoutASelectedRecoverySegment)
@@ -148,6 +169,25 @@ TEST_F(LocalPlannerParameterTest, EveryBaselineDisablesExploration)
     EXPECT_EQ(settings.baseline, baseline);
     EXPECT_FALSE(settings.prediction.explore);
   }
+}
+
+TEST_F(LocalPlannerParameterTest, RejoinLimitsInheritByDefaultAndRejectNegativeValues)
+{
+  LocalPlannerSettings settings;
+  std::string error;
+  ASSERT_TRUE(load({}, settings, error)) << error;
+  for (double value : {settings.rejoin_joint_tolerance, settings.rejoin_base_position_tolerance,
+      settings.rejoin_base_orientation_tolerance, settings.rejoin_joint_speed,
+      settings.rejoin_linear_speed, settings.rejoin_angular_speed, settings.recovery_timeout})
+  {
+    EXPECT_DOUBLE_EQ(value, 0.0);
+  }
+  ASSERT_TRUE(load({rclcpp::Parameter("local_planner.rejoin_joint_tolerance", 0.35),
+    rclcpp::Parameter("local_planner.recovery_timeout", 90.0)}, settings, error)) << error;
+  EXPECT_DOUBLE_EQ(settings.rejoin_joint_tolerance, 0.35);
+  EXPECT_DOUBLE_EQ(settings.recovery_timeout, 90.0);
+  EXPECT_FALSE(load({rclcpp::Parameter("local_planner.rejoin_joint_tolerance", -0.1)}, settings, error));
+  EXPECT_NE(error.find("rejoin_joint_tolerance"), std::string::npos);
 }
 
 TEST_F(LocalPlannerParameterTest, RejectsUnknownPoliciesAndBaselinesAndInvalidScale)

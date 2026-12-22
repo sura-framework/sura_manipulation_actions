@@ -31,11 +31,24 @@ struct LocalPlannerSettings
   double slowed_error_threshold = 0.15;
   double nominal_tolerance = 0.15;
   double operational_tolerance = 0.05;
+  // Largest reference offset that may be blended back into the global trajectory.
+  // Zero inherits the execution start tolerance of the corresponding coordinate.
+  double rejoin_joint_tolerance = 0.0;
+  double rejoin_base_position_tolerance = 0.0;
+  double rejoin_base_orientation_tolerance = 0.0;
+  // Peak speed added to the reference by that blend. Zero keeps blend_time.
+  double rejoin_joint_speed = 0.0;
+  double rejoin_linear_speed = 0.0;
+  double rejoin_angular_speed = 0.0;
+  // Longest recovery without new progress. Zero inherits the check timeout.
+  double recovery_timeout = 0.0;
   msg::LocalPrediction prediction;
   // A timed-out request retains the slot across executions until it reaches a terminal state.
   std::shared_ptr<std::atomic_bool> prediction_in_flight = std::make_shared<std::atomic_bool>(false);
   bool load(rclcpp_lifecycle::LifecycleNode & node, std::string & error);
   double baselineRate(const msg::RecoveryDiagnostics & diagnostics, double current_rate) const;
+  // Duration of the blend that removes the given reference offsets (rad, m, rad).
+  double rejoinBlendTime(double joint, double position, double orientation, double minimum) const;
 };
 
 struct PredictivePaths

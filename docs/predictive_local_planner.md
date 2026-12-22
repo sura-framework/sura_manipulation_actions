@@ -117,3 +117,15 @@ La simulación de recuperación usa `local_planner.visualization_budget` en segu
 Cuando cambia el estado o la configuración del controlador, el ejecutor predictivo solicita una nueva simulación. Sigue el segmento ya aceptado y, si se agota, mantiene la última referencia segura. Cada reintento emite `local_prediction_retry` con su número y motivo. `local_planner.stale_retry_timeout` (5 s de reloj desde el primer rechazo transitorio) y `local_planner.stale_retries` (10 reintentos) acotan la espera antes de emitir `local_replan_required`. El valor cero de `stale_retries` deshabilita los reintentos.
 
 `facing.start_joint_tolerance` (0,02 rad para revolutas y 0,02 m para prismáticas) se aplica al inicio de la ejecución de facing y al empalme de sus segmentos predictivos. `facing.transition_joint_tolerance` regula la convergencia durante la transición de postura.
+
+## Reenganche tras una perturbación grande
+
+Un tramo local puede terminar en una postura distinta de la nominal global. El ejecutor vuelve a la trayectoria global con una mezcla que elimina esa diferencia. Estos parámetros la regulan. El valor cero, por defecto, conserva las tolerancias de inicio, `blend_time` y `pose.stpik_timeout`.
+
+- `local_planner.rejoin_joint_tolerance` (rad), `rejoin_base_position_tolerance` (m) y `rejoin_base_orientation_tolerance` (rad) fijan la mayor diferencia que se puede mezclar.
+- `local_planner.rejoin_joint_speed`, `rejoin_linear_speed` y `rejoin_angular_speed` limitan la velocidad que la mezcla añade a la referencia. La mezcla se alarga lo necesario, con `blend_time` como mínimo.
+- `local_planner.recovery_timeout` (s) limita la recuperación sin progreso nuevo.
+
+La aceptación de tramos locales sigue usando las tolerancias de inicio de la ejecución.
+
+En `inject_disturbance`, `tool_displacement` (m) pide la distancia que se desplaza la herramienta en lugar de `normal_norm`. Requiere `off_manifold` y `relative_to_current: true`. El resultado incluye `applied_tool_displacement` y `achieved_tool_displacement`.

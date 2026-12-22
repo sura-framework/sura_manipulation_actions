@@ -22,6 +22,10 @@ bool relative_to_current
 float64 achieved_tangent_norm
 float64 achieved_normal_norm
 float64 release_residual_norm
+# Tool translation in metres: requested, planned, and measured at release.
+float64 requested_tool_displacement
+float64 applied_tool_displacement
+float64 achieved_tool_displacement
 bool reference_reached
 bool settled_before_capture
 float64 settle_wait_seconds

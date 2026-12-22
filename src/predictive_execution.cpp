@@ -343,14 +343,44 @@ double timeAtProgress(const PredictiveReference & reference, double progress)
   return high;
 }
 
+struct SampleOffset
+{
+  double joint = std::numeric_limits<double>::infinity();
+  double position = 0.0, orientation = 0.0;
+};
+
+SampleOffset sampleOffset(const StreamSample & a, const StreamSample & b, bool facing)
+{
+  SampleOffset offset;
+  if (a.body.joints.size() != b.body.joints.size()) {return offset;}
+  offset.joint = (a.body.joints - b.body.joints).lpNorm<Eigen::Infinity>();
+  if (!facing) {
+    offset.position = (a.body.pose.translation() - b.body.pose.translation()).norm();
+    offset.orientation = Eigen::Quaterniond(a.body.pose.rotation()).angularDistance(
+      Eigen::Quaterniond(b.body.pose.rotation()));
+  }
+  return offset;
+}
+
 bool continuous(const StreamSample & a, const StreamSample & b, const PredictiveExecutionContext & context,
   bool facing)
 {
-  return a.body.joints.size() == b.body.joints.size() &&
-    (a.body.joints - b.body.joints).lpNorm<Eigen::Infinity>() <= context.joint_tolerance &&
-    (facing || ((a.body.pose.translation() - b.body.pose.translation()).norm() <= context.base_position_tolerance &&
-    Eigen::Quaterniond(a.body.pose.rotation()).angularDistance(Eigen::Quaterniond(b.body.pose.rotation())) <=
-    context.base_orientation_tolerance));
+  const auto offset = sampleOffset(a, b, facing);
+  return offset.joint <= context.joint_tolerance && offset.position <= context.base_position_tolerance &&
+    offset.orientation <= context.base_orientation_tolerance;
+}
+
+// A held local endpoint can differ from the global nominal in the null space.
+// The splice removes that offset, so it only has to be small enough to blend.
+bool rejoinable(const StreamSample & a, const StreamSample & b, const PredictiveExecutionContext & context,
+  bool facing)
+{
+  const auto & settings = context.settings;
+  const auto limit = [](double value, double inherited) {return value > 0.0 ? value : inherited;};
+  const auto offset = sampleOffset(a, b, facing);
+  return offset.joint <= limit(settings.rejoin_joint_tolerance, context.joint_tolerance) &&
+    offset.position <= limit(settings.rejoin_base_position_tolerance, context.base_position_tolerance) &&
+    offset.orientation <= limit(settings.rejoin_base_orientation_tolerance, context.base_orientation_tolerance);
 }
 
 }  // namespace
@@ -384,6 +414,14 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   slowed_error_threshold = parameter<double>(node, "local_planner.slowed.error_threshold", 0.15);
   nominal_tolerance = parameter<double>(node, "local_planner.stop_and_recover.nominal_tolerance", 0.15);
   operational_tolerance = parameter<double>(node, "local_planner.stop_and_recover.operational_tolerance", 0.05);
+  rejoin_joint_tolerance = parameter<double>(node, "local_planner.rejoin_joint_tolerance", 0.0);
+  rejoin_base_position_tolerance = parameter<double>(node, "local_planner.rejoin_base_position_tolerance", 0.0);
+  rejoin_base_orientation_tolerance =
+    parameter<double>(node, "local_planner.rejoin_base_orientation_tolerance", 0.0);
+  rejoin_joint_speed = parameter<double>(node, "local_planner.rejoin_joint_speed", 0.0);
+  rejoin_linear_speed = parameter<double>(node, "local_planner.rejoin_linear_speed", 0.0);
+  rejoin_angular_speed = parameter<double>(node, "local_planner.rejoin_angular_speed", 0.0);
+  recovery_timeout = parameter<double>(node, "local_planner.recovery_timeout", 0.0);
   if (!std::isfinite(slowed_rate_scale) || slowed_rate_scale < 0.0 || slowed_rate_scale >= 1.0) {
     error = "local_planner.slowed.rate_scale must be finite and in [0, 1)";
     return false;
@@ -391,7 +429,14 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
   for (const auto & [name, value] : {
       std::make_pair("slowed.error_threshold", slowed_error_threshold),
       std::make_pair("stop_and_recover.nominal_tolerance", nominal_tolerance),
-      std::make_pair("stop_and_recover.operational_tolerance", operational_tolerance)})
+      std::make_pair("stop_and_recover.operational_tolerance", operational_tolerance),
+      std::make_pair("rejoin_joint_tolerance", rejoin_joint_tolerance),
+      std::make_pair("rejoin_base_position_tolerance", rejoin_base_position_tolerance),
+      std::make_pair("rejoin_base_orientation_tolerance", rejoin_base_orientation_tolerance),
+      std::make_pair("rejoin_joint_speed", rejoin_joint_speed),
+      std::make_pair("rejoin_linear_speed", rejoin_linear_speed),
+      std::make_pair("rejoin_angular_speed", rejoin_angular_speed),
+      std::make_pair("recovery_timeout", recovery_timeout)})
   {
     if (!std::isfinite(value) || value < 0.0) {
       error = std::string("local_planner.") + name + " must be finite and nonnegative";
@@ -470,6 +515,19 @@ bool LocalPlannerSettings::load(rclcpp_lifecycle::LifecycleNode & node, std::str
     error = "local_planner.weights requires six or eight finite nonnegative weights"; return false;
   }
   return true;
+}
+
+double LocalPlannerSettings::rejoinBlendTime(
+  double joint, double position, double orientation, double minimum) const
+{
+  // The cubic splice peaks at 1.5 times its mean speed.
+  double duration = minimum;
+  for (const auto & [offset, speed] : {std::make_pair(joint, rejoin_joint_speed),
+      std::make_pair(position, rejoin_linear_speed), std::make_pair(orientation, rejoin_angular_speed)})
+  {
+    if (speed > 0.0) {duration = std::max(duration, 1.5 * offset / speed);}
+  }
+  return duration;
 }
 
 double LocalPlannerSettings::baselineRate(
@@ -702,6 +760,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   double latency = 0.0, since_progress = 0.0;
   const double horizon = history.horizon;
   const double blend_time = std::min(context.settings.blend_time, horizon);
+  const double recovery_timeout = context.settings.recovery_timeout > 0.0 ?
+    context.settings.recovery_timeout : context.check_timeout;
   bool recovering = false, global_valid = true, global_healthy = true, local_valid = false;
   double rejoin_position = 0.005, rejoin_orientation = 0.01;
   Stream stream;
@@ -742,7 +802,13 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
   const auto begin_splice = [&](Stream target, double time, const StreamSample & from) {
       StreamSample to;
       if (!target.sample(time, nominal, reference, to, error)) {return false;}
-      target.splice.start(from, to, blend_time);
+      double duration = blend_time;
+      if (target.source == StreamSource::Nominal) {
+        const auto offset = sampleOffset(from, to, facing);
+        duration = context.settings.rejoinBlendTime(
+          offset.joint, offset.position, offset.orientation, blend_time);
+      }
+      target.splice.start(from, to, duration);
       if (restricted_progress || adaptive_rate) {target.splice.phase = {};}
       stream = std::move(target);
       return true;
@@ -907,7 +973,8 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       else {
         emitLocalDiagnostics(reference, time, pending->requested, pending->in_recovery,
           pending->disturbance_id, pending->has_report ? &pending->report : nullptr,
-          pending->ok, pending->reason);
+          pending->ok, pending->reason.empty() && pending->has_report &&
+          pending->report.outcome != CheckAction::Result::SUCCESS ? pending->report.message : pending->reason);
         if (pending->ok) {
           const double observed = time - pending->dispatched;
           latency = std::max(observed, 0.8 * latency + 0.2 * observed);
@@ -961,7 +1028,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
             auto target = global_at(time, command);
             StreamSample joined;
             if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
-            if (continuous(command, joined, context, facing) &&
+            if (rejoinable(command, joined, context, facing) &&
               reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation))
             {
               if (!begin_splice(std::move(target), time, command)) {return fail(error);}
@@ -1071,7 +1138,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
       auto target = global_at(time, command);
       StreamSample joined;
       if (!target.sample(time, nominal, reference, joined, error)) {return fail(error);}
-      if (continuous(command, joined, context, facing) &&
+      if (rejoinable(command, joined, context, facing) &&
         ((nearing_local_end && !hold_policy) ||
         reference.rejoined(measured, joined.phase, joined.body, rejoin_position, rejoin_orientation)))
       {
@@ -1134,7 +1201,7 @@ bool executePredictive(const PredictiveExecutionContext & context, const Predict
     {
       return fail(stale.reason + "; local prediction retry limit reached");
     }
-    if (recovering && since_progress > context.check_timeout) {
+    if (recovering && since_progress > recovery_timeout) {
       return fail("No sustained local recovery; global replanning required");
     }
 

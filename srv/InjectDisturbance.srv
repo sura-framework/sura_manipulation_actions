@@ -1,6 +1,9 @@
 string mode
 float64 tangent_norm
 float64 normal_norm
+# off_manifold with relative_to_current: tool translation in metres from the captured
+# state. When positive, normal_norm must be zero and is chosen along the seeded ray.
+float64 tool_displacement
 float64 duration
 # Negative requests the current execution progress.
 float64 trigger_progress
