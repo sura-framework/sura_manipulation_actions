@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,9 @@ constexpr double kAlignedEpsilon = 1e-9;
 constexpr double kRollMinSquaredNorm = 1e-4;
 
 using Vector6 = Eigen::Matrix<double, 6, 1>;
+// Stored in place, so that a control cycle does not request memory for it.
+constexpr int kMaxJacobianColumns = 64;
+using Jacobian6 = Eigen::Matrix<double, 6, Eigen::Dynamic, Eigen::ColMajor, 6, kMaxJacobianColumns>;
 
 inline double wrapAngle(double angle) {return std::atan2(std::sin(angle), std::cos(angle));}
 
@@ -201,7 +205,7 @@ struct Rows
   // reference - measured. The roll row is zero when the roll is undefined.
   Vector6 error = Vector6::Zero();
   // 6 x n; empty when no jacobians were supplied.
-  Eigen::MatrixXd jacobian;
+  Jacobian6 jacobian;
 };
 
 inline bool withinTransition(const Rows & rows, const Vector6 & path_tolerance)
@@ -230,26 +234,30 @@ inline Rows evaluate(
   const Eigen::Matrix3d left_rotation = left.rotation();
   const Eigen::Matrix3d right_rotation = right.rotation();
   const bool jacobians = left_jacobian.size() > 0 && right_jacobian.size() > 0;
-  Eigen::MatrixXd left_angular, right_angular, relative_linear, d_jacobian, line_angular;
-  if (jacobians) {
-    const Eigen::Index cols = left_jacobian.cols();
-    left_angular = left_jacobian.middleRows(3, 3);
-    right_angular = right_jacobian.middleRows(3, 3);
-    relative_linear = right_jacobian.topRows(3) - left_jacobian.topRows(3);
-    // d_dot = P (v_right - v_left), P = (I - d d^T) / r.
-    d_jacobian = ((Eigen::Matrix3d::Identity() - d * d.transpose()) / r) * relative_linear;
-    // Angular velocity of the line direction: omega_d = d x d_dot.
-    Eigen::Matrix3d skew;
-    skew << 0.0, -d.z(), d.y(), d.z(), 0.0, -d.x(), -d.y(), d.x(), 0.0;
-    line_angular = skew * d_jacobian;
-    out.jacobian = Eigen::MatrixXd::Zero(6, cols);
+  const Eigen::Index cols = jacobians ? left_jacobian.cols() : 0;
+  if (cols > kMaxJacobianColumns) {
+    throw std::invalid_argument("facing jacobians are limited to 64 columns");
   }
+  out.jacobian.resize(6, cols);
+  // The jacobian is filled column by column from the velocities that each dof gives to both EE
+  // and to the line between them.
+  Eigen::Matrix3d projection, skew;
+  if (jacobians) {
+    // d_dot = P (v_right - v_left), P = (I - d d^T) / r.
+    projection = (Eigen::Matrix3d::Identity() - d * d.transpose()) / r;
+    // Angular velocity of the line direction: omega_d = d x d_dot.
+    skew << 0.0, -d.z(), d.y(), d.z(), 0.0, -d.x(), -d.y(), d.x(), 0.0;
+  }
+  const auto line_rate = [&](Eigen::Index i) -> Eigen::Vector3d {
+      return projection *
+             (right_jacobian.col(i).head<3>() - left_jacobian.col(i).head<3>()).eval();
+    };
 
   // Pointing rows: rotation vector that takes the EE axis a onto the line direction s,
   // projected on two axes normal to a. Current-rate jacobian: u^T (omega_ee - omega_line).
   const auto pointing_rows = [&](
     const Eigen::Matrix3d & rotation, const Eigen::Vector3d & axis, const Eigen::Vector3d & s,
-    const Eigen::MatrixXd & angular, Eigen::Index row, double & angle)
+    const Eigen::MatrixXd & ee_jacobian, Eigen::Index row, double & angle)
     {
       Eigen::Vector3d local_u1, local_u2;
       pointingBasis(axis, local_u1, local_u2);
@@ -268,14 +276,15 @@ inline Rows evaluate(
       }
       out.error(row) = u1.dot(rotation_vector);
       out.error(row + 1) = u2.dot(rotation_vector);
-      if (jacobians) {
-        const Eigen::MatrixXd relative_angular = angular - line_angular;
-        out.jacobian.row(row) = u1.transpose() * relative_angular;
-        out.jacobian.row(row + 1) = u2.transpose() * relative_angular;
+      for (Eigen::Index i = 0; i < cols; ++i) {
+        const Eigen::Vector3d relative_angular =
+          ee_jacobian.col(i).segment<3>(3) - skew * line_rate(i);
+        out.jacobian(row, i) = u1.dot(relative_angular);
+        out.jacobian(row + 1, i) = u2.dot(relative_angular);
       }
     };
-  pointing_rows(left_rotation, reference.left_axis, d, left_angular, 0, out.left_angle);
-  pointing_rows(right_rotation, reference.right_axis, -d, right_angular, 2, out.right_angle);
+  pointing_rows(left_rotation, reference.left_axis, d, left_jacobian, 0, out.left_angle);
+  pointing_rows(right_rotation, reference.right_axis, -d, right_jacobian, 2, out.right_angle);
 
   // Roll row: phi = atan2(y, x), y = d.(bL x bR), x = bL.bR - (d.bL)(d.bR).
   const Eigen::Vector3d b_left = rollReferenceAxis(left_rotation, left_goal);
@@ -289,24 +298,35 @@ inline Rows evaluate(
       const double left_projection = d.dot(b_left);
       const double right_projection = d.dot(b_right);
       const Eigen::Vector3d bl_x_br = b_left.cross(b_right);
-      const Eigen::RowVectorXd dy =
-        bl_x_br.transpose() * d_jacobian +
-        b_left.cross(b_right.cross(d)).transpose() * left_angular +
-        b_right.cross(d.cross(b_left)).transpose() * right_angular;
-      const Eigen::RowVectorXd dx =
-        -(right_projection * b_left + left_projection * b_right).transpose() * d_jacobian +
-        (bl_x_br - right_projection * b_left.cross(d)).transpose() * left_angular +
-        (-bl_x_br - left_projection * b_right.cross(d)).transpose() * right_angular;
-      out.jacobian.row(4) = (roll.x * dy - roll.y * dx) / (roll.x * roll.x + roll.y * roll.y);
+      const Eigen::Vector3d y_left = b_left.cross(b_right.cross(d));
+      const Eigen::Vector3d y_right = b_right.cross(d.cross(b_left));
+      const Eigen::Vector3d x_line = -(right_projection * b_left + left_projection * b_right);
+      const Eigen::Vector3d x_left = bl_x_br - right_projection * b_left.cross(d);
+      const Eigen::Vector3d x_right = -bl_x_br - left_projection * b_right.cross(d);
+      const double scale = roll.x * roll.x + roll.y * roll.y;
+      for (Eigen::Index i = 0; i < cols; ++i) {
+        const Eigen::Vector3d line = line_rate(i);
+        const Eigen::Vector3d left_angular = left_jacobian.col(i).segment<3>(3);
+        const Eigen::Vector3d right_angular = right_jacobian.col(i).segment<3>(3);
+        const double dy =
+          bl_x_br.dot(line) + y_left.dot(left_angular) + y_right.dot(right_angular);
+        const double dx = x_line.dot(line) + x_left.dot(left_angular) + x_right.dot(right_angular);
+        out.jacobian(4, i) = (roll.x * dy - roll.y * dx) / scale;
+      }
     }
   } else if (jacobians) {
     // Roll undefined while a reference axis is parallel to the line: hold, keep the main term.
-    out.jacobian.row(4) = d.transpose() * (right_angular - left_angular);
+    for (Eigen::Index i = 0; i < cols; ++i) {
+      out.jacobian(4, i) =
+        d.dot(right_jacobian.col(i).segment<3>(3) - left_jacobian.col(i).segment<3>(3));
+    }
   }
 
   // Distance row.
   out.error(5) = reference.distance - r;
-  if (jacobians) {out.jacobian.row(5) = d.transpose() * relative_linear;}
+  for (Eigen::Index i = 0; i < cols; ++i) {
+    out.jacobian(5, i) = d.dot(right_jacobian.col(i).head<3>() - left_jacobian.col(i).head<3>());
+  }
   return out;
 }
 
